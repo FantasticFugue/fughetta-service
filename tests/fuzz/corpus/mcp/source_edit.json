@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"source_edit","arguments":{"operation_id":"change-parent","changes":[{"kind":"replace","path":"parent.txt","old_text":"parent fixture","new_text":"parent complete"}],"session":"unfair-valid-curtain","observed":"@1"}}}

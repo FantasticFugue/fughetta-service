@@ -7,6 +7,7 @@ import ctypes
 import dis
 import functools
 import importlib
+from importlib.machinery import EXTENSION_SUFFIXES
 import inspect
 import json
 import os
@@ -1277,12 +1278,17 @@ def main():
     parser.add_argument("--native-host", default=shutil.which("fughetta-llvm"), metavar="PATH",
                         help="Read wrapper capture layouts from the extension's native debug information.")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--native-artifact", type=Path,
+                        help="Prefer the installed extension and copy it for native symbol analysis.")
     args = parser.parse_args()
     if not all(part.isidentifier() for module in [args.module, *args.trace_import] for part in module.split(".")):
         parser.error("Supply a qualified Python module name.")
 
     lookup = native_address_lookup()
-    sys.path.insert(0, os.getcwd())
+    if args.native_artifact:
+        sys.path.append(os.getcwd())
+    else:
+        sys.path.insert(0, os.getcwd())
     with contextlib.ExitStack() as resources, contextlib.redirect_stdout(sys.stderr):
         memory = None
         if args.native_host and sys.platform == "linux":
@@ -1293,6 +1299,11 @@ def main():
         captures = BindingCaptures(args.native_host, lookup, memory)
         module = importlib.import_module(args.module)
         members = types.ModuleType.__getattribute__(module, "__dict__")
+        library = members.get("__file__")
+        if args.native_artifact:
+            if not isinstance(library, str) or not library.endswith(tuple(EXTENSION_SUFFIXES)):
+                parser.error(f"{args.module} is not a native extension. Select the importable extension module.")
+            shutil.copyfile(library, args.native_artifact)
         names = sorted(
             set(args.member)
             if args.member
@@ -1362,7 +1373,10 @@ def main():
                 if entry := method_entries.get(symbol["name"]):
                     symbol["native_entry"] = entry
     with args.output.open("w", encoding="utf-8") as output:
-        json.dump({"domain": "python", "module": args.module, "library": members.get("__file__"), "symbols": symbols, "calls": calls}, output)
+        report = {"domain": "python", "module": args.module, "library": library, "symbols": symbols, "calls": calls}
+        if args.native_artifact:
+            report["extension"] = Path(library).name
+        json.dump(report, output)
         output.write("\n")
 
 

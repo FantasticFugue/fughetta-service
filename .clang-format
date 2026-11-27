@@ -2,7 +2,7 @@ BasedOnStyle: LLVM
 BreakBeforeBraces: Attach
 IndentWidth: 4
 AccessModifierOffset: -4
-NamespaceIndentation: All
+NamespaceIndentation: None
 PointerAlignment: Left
 ColumnLimit: 160
 SortIncludes: Never

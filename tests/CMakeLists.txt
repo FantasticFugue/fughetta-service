@@ -25,6 +25,15 @@ set(TEST_ENVIRONMENT
   "SOURCE_TOKEN=source-test-secret"
   "TMPDIR=${CMAKE_BINARY_DIR}" "TEMP=${CMAKE_BINARY_DIR}" "TMP=${CMAKE_BINARY_DIR}"
   "TEST_PYTHON=${Python3_EXECUTABLE}")
+# Sanitized builds run the tests, and the services and helpers they start,
+# with the stricter checks on; LeakSanitizer runs only on Linux.
+if(CLANG_SANITIZER)
+  set(ASAN_OPTIONS "detect_stack_use_after_return=1:check_initialization_order=1:strict_init_order=1")
+  if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
+    string(APPEND ASAN_OPTIONS ":detect_leaks=1")
+  endif()
+  list(APPEND TEST_ENVIRONMENT "ASAN_OPTIONS=${ASAN_OPTIONS}" "UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1")
+endif()
 
 add_layer(testing)
 add_modules(testing testing support fixture launch)
@@ -99,12 +108,13 @@ add_suite(worker.backend worker/backend.cpp worker)
 # The language-server suites drive clice when it is found.
 find_program(CLICE_TOOL clice)
 if(CLICE_TOOL)
-  set(CLICE_ENVIRONMENT "TEST_CLICE=${CLICE_TOOL}")
+  set(CLICE_ENVIRONMENT "TEST_CLICE=${CLICE_TOOL}" "TEST_CXX=${CMAKE_CXX_COMPILER}")
+  add_suite(languages.clice languages/clice.cpp ENVIRONMENT ${CLICE_ENVIRONMENT})
 endif()
 add_suite(languages.lsp languages/lsp.cpp ENVIRONMENT ${CLICE_ENVIRONMENT})
 add_suite(source.server source/server.cpp source)
 
-add_suite(system.analysis system/analysis.cpp SERVICE TIMEOUT 360 ENVIRONMENT ${CLICE_ENVIRONMENT})
+add_suite(system.analysis system/analysis.cpp source SERVICE TIMEOUT 600 ENVIRONMENT ${CLICE_ENVIRONMENT})
 
 add_suite(system.workflow system/workflow.cpp SERVICE)
 add_suite(system.lifecycle system/lifecycle.cpp SERVICE)
@@ -113,6 +123,71 @@ add_suite(system.recovery system/recovery.cpp SERVICE)
 add_suite(system.projects system/projects.cpp SERVICE unofficial::sqlite3::sqlite3)
 
 include("${CMAKE_CURRENT_SOURCE_DIR}/platform/${CMAKE_SYSTEM_NAME}.cmake")
+
+## Data-driven replays
+
+set(REPLAY_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/replay")
+add_executable(mcp-replay-test replay/mcp.cpp)
+target_link_libraries(mcp-replay-test PRIVATE testing re2::re2)
+target_compile_definitions(mcp-replay-test PRIVATE REPLAY_ROOT="${REPLAY_ROOT}" REPLAY_BUILD_ROOT="${CMAKE_BINARY_DIR}"
+  SERVICE_EXECUTABLE="$<TARGET_FILE:fughetta-service>")
+add_dependencies(mcp-replay-test fughetta-service)
+
+function(add_replay NAME TARGET)
+  add_test(NAME "${NAME}" COMMAND "${TARGET}" ${ARGN})
+  set_tests_properties("${NAME}" PROPERTIES LABELS replay ENVIRONMENT "${TEST_ENVIRONMENT}" TIMEOUT 180)
+endfunction()
+
+add_replay(system.replay.tokenizer mcp-replay-test "${REPLAY_ROOT}" tokens)
+file(GLOB MCP_TRACES CONFIGURE_DEPENDS "${REPLAY_ROOT}/mcp/*/trace.jsonl")
+foreach(TRACE IN LISTS MCP_TRACES)
+  cmake_path(GET TRACE PARENT_PATH DIRECTORY)
+  cmake_path(GET DIRECTORY FILENAME SCENARIO)
+  file(STRINGS "${TRACE}" HEADER LIMIT_COUNT 1 ENCODING UTF-8)
+  string(JSON SCENARIO_PLATFORM ERROR_VARIABLE NO_PLATFORM GET "${HEADER}" platform)
+  if(NOT NO_PLATFORM AND NOT CMAKE_SYSTEM_NAME STREQUAL SCENARIO_PLATFORM)
+    continue()
+  endif()
+  add_replay("system.replay.${SCENARIO}" mcp-replay-test "${DIRECTORY}")
+endforeach()
+
+add_executable(source-replay-test replay/crdt.cpp)
+target_link_libraries(source-replay-test PRIVATE testing source unofficial::sqlite3::sqlite3)
+target_compile_definitions(source-replay-test PRIVATE REPLAY_BUILD_ROOT="${CMAKE_BINARY_DIR}")
+file(GLOB SOURCE_CASES CONFIGURE_DEPENDS "${REPLAY_ROOT}/crdt/*.json")
+foreach(CASE IN LISTS SOURCE_CASES)
+  cmake_path(GET CASE STEM NAME)
+  add_replay("source.replay.${NAME}" source-replay-test "${CASE}")
+endforeach()
+add_replay(source.replay.properties source-replay-test 500)
+
+add_executable(decoder-replay-test fuzz/replay.cpp)
+target_link_libraries(decoder-replay-test PRIVATE testing source)
+foreach(DECODER IN ITEMS mcp event causal)
+  file(GLOB DECODER_CASES CONFIGURE_DEPENDS "${REPLAY_ROOT}/fuzz/${DECODER}/*")
+  foreach(CASE IN LISTS DECODER_CASES)
+    cmake_path(GET CASE FILENAME NAME)
+    add_replay("decoder.replay.${DECODER}.${NAME}" decoder-replay-test "${DECODER}" "${CASE}")
+  endforeach()
+  if(FUGHETTA_ENABLE_FUZZING)
+    add_executable("fuzz-${DECODER}" "fuzz/${DECODER}.cpp")
+    target_link_libraries("fuzz-${DECODER}" PRIVATE testing source)
+    target_link_options("fuzz-${DECODER}" PRIVATE -fsanitize=fuzzer,address,undefined)
+  endif()
+endforeach()
+
+if(FUGHETTA_ENABLE_SOAK AND CMAKE_BUILD_TYPE STREQUAL "Release")
+  set(SOAK_SCENARIO "${REPLAY_ROOT}/mcp/family")
+  set(SOAK_LIMITS "${SOAK_SCENARIO}/soak-${CMAKE_SYSTEM_NAME}.json")
+  set(SOAK_LIMIT_ARGUMENT)
+  if(EXISTS "${SOAK_LIMITS}")
+    set(SOAK_LIMIT_ARGUMENT "${SOAK_LIMITS}")
+  endif()
+  foreach(MODE IN ITEMS close idle)
+    add_replay("system.soak.${MODE}" mcp-replay-test "${SOAK_SCENARIO}" "soak-${MODE}" ${SOAK_LIMIT_ARGUMENT})
+    set_tests_properties("system.soak.${MODE}" PROPERTIES LABELS soak TIMEOUT 600)
+  endforeach()
+endif()
 
 ## Compile failures
 #

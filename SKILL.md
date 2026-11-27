@@ -1,62 +1,58 @@
 ---
 name: fughetta
-description: Navigate and edit a Fughetta workspace through its MCP tools. Use the language tool for anything above a function body (symbols, signatures, types, callers) and worldline apply for text inside bodies.
+description: Find symbols, read and edit source, and run builds and tests in a Fughetta project through MCP.
 ---
 
 # Working in a Fughetta workspace
 
-Fughetta splits code work at the function body. Above it (modules, types,
-signatures, callers) the `language` tool answers in one call what would take
-many searches and file reads. Below it (statements and expressions) you edit
-text with `worldline(apply)`. Each language result names the `version` it
-describes; pass that version on as `observed`.
+Use `symbol_inspect` for signatures, types, definitions, and function bodies.
+Use `source_read` for numbered source and `source_edit` for changes. Copy the
+source after the line-number marker when passing `old_text`. Use `source_search`
+to find literal text in the selected revision, or pass `regex: true` for an RE2 pattern. Set `export_all: true` when
+you need every matching line in a JSON report. Your
+project-bound connection supplies the project. The agent plugin opens a session on
+your first read and carries it on later reads, edits, queries, builds, and tests. For a direct edit without a session, pass
+the `observed` revision returned by the target read.
 
-## The three-step loop
+## Read, edit, and verify
 
-1. **Navigate with `language`.**
-   `inspect` with a symbol name or `symbol_id` returns its signature, the
-   one-hop type surface, producers for its parameters and receiver, consumers
-   for its result, its definition coordinates, and the body text as
-   `source`. Do not `rg` or read whole files to find a definition.
-   `definitions` and `references` locate uses; `relations` follows `calls`,
-   `binds` and `emits` across languages.
-2. **Edit with `worldline(apply)`.**
-   Send `observed` (the version you read), a fresh `operation_id`, and
-   `changes`. Prefer `kind: "replace"` with `path`, `old_text` and
-   `new_text`: copy `old_text` from the body `source` that `inspect`
-   returned, and pass the symbol's scope `reference` from
-   `language(scopes)` as `scope` when the same text appears elsewhere in the
-   file. The match must be unique in that window, so no offsets are counted.
-   `kind: "edit"` with `offset`, `count` and `text` (Unicode scalars in the
-   observed version) remains for insertions at a known position. Pass no `leases`:
-   the service locks the smallest function or type that encloses each edit
-   for you, renews the lock on your next edit, and releases it when your task
-   stops. If another agent holds that scope you get `scope_conflict` with its
-   name, holder and expiry. Work elsewhere, or `fork` a worldline.
-3. **Check by `reach`.**
-   The apply reply reports `reach`:
-   - `body_only`: every edit stayed inside a function body that `language`
-     returned. Run `language(diagnostics)` for the edited files and check
-     callers when the edit can change inferred types or callable behavior.
-   - `syntax_body_only`: Tree-sitter located the edits inside a function body in
-     the observed version. Check callers with semantic queries and run the
-     relevant tests before narrowing validation. A body edit can change an
-     inferred TS/JS return type, turn a Python function into a generator with
-     `yield`, or change the `Send`/`Sync` traits of a Rust opaque return
-     type or future. A syntax-tree location does not prove a sealed body.
-   - `declaration_touched`: the batch changed a signature, a declaration or
-     text outside any known body. Run
-     `language(impact, changes: ["declaration"])` on the new version and fix
-     the callers it lists before building.
-   - `ffi_boundary_touched`: check the binding and its callers on both sides
-     of the language boundary.
+1. **Read the target.** Call `symbol_inspect` with a name such as `render` or
+   a location such as `src/ui.cpp#render` or `src/ui.cpp:42:8`. A callable
+   result includes its signature, one-hop type surface, parameter producers,
+   return-value consumers, and the body when available. Use
+   `symbol_relations` for references or to follow calls and FFI bindings.
+   If analysis is in progress, query the same revision and configuration again.
+   When a query returns an overview, pass a group's `select` arguments to
+   the same tool to focus on its source range.
+   To select a returned declaration, pass its `symbol_id` and `context`
+   in `selector.entity` at that revision.
+   If preparation returns partial coverage, repeat it with the same revision,
+   configuration, and scope. The service resumes matching saved work.
+2. **Apply a focused edit.** Pass `path`, `old_text`, and
+   `new_text` to `source_edit`. Include `scope` (for example
+   `src/ui.cpp#render`) when the same text occurs in more than one place.
+   Use the `changes` array to commit several edits atomically. The session
+   records the revision of source returned by reads. Supply `observed`
+   explicitly when working from a specific revision outside those reads.
+   On `stale_scope`, read the changed scope before retrying. On
+   `scope_conflict`, use the reported session and scope to coordinate with
+   the holder. The plugin supplies a stable operation identifier for writes.
+   Direct callers supply an `operation_id` and reuse it with the same request
+   to recover the recorded result after an interruption.
+3. **Use the returned `reach` to check the edit.** For `body_only`, use
+   `symbol_check` diagnostics and follow relevant callers with
+   `symbol_relations`. For `syntax_body_only`, include semantic and test
+   coverage for changes to inferred type or behavior. For
+   `declaration_touched`, call `symbol_check` with `action: "impact"`,
+   `from` and `to` set to the revisions before and after the edit, and
+   `changes: ["declaration"]`. For `ffi_boundary_touched`, check
+   both endpoints of the binding. Run the relevant build or test with
+   `execute` to verify the current source. Supply `version` to verify a specific
+   recorded revision.
 
-Repeat an `operation_id` with identical input to recover the recorded result
-of an interrupted write; use a new one for different input.
+## Coordinate with sub-agents
 
-## Orchestrators only: explicit scopes
-
-An orchestrator that hands disjoint regions to several agents before they
-start can reserve them with `language(scopes)` references and
-`scope(acquire)`, then give each agent its lease tokens to pass as
-`worldline(apply, leases)`. A single agent never needs the `scope` tool.
+The plugin opens a child session for each sub-agent using its host ancestry.
+Every committed edit is visible immediately. Use `scope(acquire)` with
+`path#name`, `path:line`, or `path` to reserve regions before dispatch. Use
+`scope(close)` when you finish and `history(receipt)` to retrieve a write receipt.

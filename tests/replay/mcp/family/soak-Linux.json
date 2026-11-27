@@ -1,0 +1,30 @@
+{
+  "close": {
+    "gateway": {
+      "bytes_per_round": 43691,
+      "increase_bytes": 262144
+    },
+    "source": {
+      "bytes_per_round": 174763,
+      "increase_bytes": 1835008
+    },
+    "worker": {
+      "bytes_per_round": 43691,
+      "increase_bytes": 262144
+    }
+  },
+  "idle": {
+    "gateway": {
+      "bytes_per_round": 43691,
+      "increase_bytes": 262144
+    },
+    "source": {
+      "bytes_per_round": 174763,
+      "increase_bytes": 1310720
+    },
+    "worker": {
+      "bytes_per_round": 43691,
+      "increase_bytes": 262144
+    }
+  }
+}

@@ -1,0 +1,90 @@
+---
+# Project style: lower_case names everywhere except template parameters,
+# private members end with `_`, no preprocessor beyond the minimal includes.
+# Disabled on purpose: explicit `{}` member initializers are intended,
+# POSIX flags are signed ints, and `auto f() -> T` is
+# used for non-void functions only. `http::stopped` is a control-flow
+# exception, and the error types carry message strings by design.
+# Only checks that point at defects or real costs run: style-only modernize and
+# readability checks are off. Coroutines take parameters by value on purpose,
+# and string concatenation and vector reserve findings are noise at our sizes.
+Checks: >
+  -*,
+  bugprone-*,
+  cppcoreguidelines-macro-usage,
+  misc-unused-using-decls,
+  misc-redundant-expression,
+  performance-*,
+  readability-identifier-naming,
+  readability-container-size-empty,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-exception-escape,
+  -bugprone-narrowing-conversions,
+  -bugprone-unchecked-optional-access,
+  -bugprone-signed-bitwise,
+  -bugprone-throwing-static-initialization,
+  -bugprone-std-namespace-modification,
+  -bugprone-std-exception-baseclass,
+  -bugprone-exception-copy-constructor-throws,
+  -performance-enum-size,
+  -performance-unnecessary-value-param,
+  -performance-inefficient-string-concatenation,
+  -performance-inefficient-vector-operation,
+
+WarningsAsErrors: ""
+
+HeaderFilterRegex: "(src|tests)/.*"
+
+CheckOptions:
+  - key: readability-identifier-naming.NamespaceCase
+    value: lower_case
+  - key: readability-identifier-naming.ClassCase
+    value: lower_case
+  - key: readability-identifier-naming.StructCase
+    value: lower_case
+  - key: readability-identifier-naming.UnionCase
+    value: lower_case
+  - key: readability-identifier-naming.EnumCase
+    value: lower_case
+  - key: readability-identifier-naming.EnumConstantCase
+    value: lower_case
+  - key: readability-identifier-naming.TypeAliasCase
+    value: lower_case
+  # Short aliases standing in for template arguments: `using T = ...`.
+  - key: readability-identifier-naming.TypeAliasIgnoredRegexp
+    value: "^[A-Z][A-Za-z]*$"
+  - key: readability-identifier-naming.ConceptCase
+    value: lower_case
+  - key: readability-identifier-naming.FunctionCase
+    value: lower_case
+  - key: readability-identifier-naming.VariableCase
+    value: lower_case
+  - key: readability-identifier-naming.ParameterCase
+    value: lower_case
+  - key: readability-identifier-naming.PublicMemberCase
+    value: lower_case
+  # Awaiter state kept public with the private suffix, and camelCase wire fields (LSP).
+  - key: readability-identifier-naming.PublicMemberIgnoredRegexp
+    value: "^([a-z0-9_]+_|[a-z]+([A-Z][a-z0-9]*)+)$"
+  - key: readability-identifier-naming.PrivateMemberCase
+    value: lower_case
+  - key: readability-identifier-naming.PrivateMemberSuffix
+    value: _
+  - key: readability-identifier-naming.ProtectedMemberCase
+    value: lower_case
+  - key: readability-identifier-naming.ProtectedMemberSuffix
+    value: _
+  - key: readability-identifier-naming.TemplateParameterCase
+    value: CamelCase
+  - key: readability-identifier-naming.TypeTemplateParameterIgnoredRegexp
+    value: "^[A-Z]$"
+  - key: readability-identifier-naming.ValueTemplateParameterCase
+    value: CamelCase
+  - key: readability-identifier-naming.MacroDefinitionCase
+    value: UPPER_CASE
+  # Senders and schedulers are moved generically even when trivially copyable.
+  - key: performance-move-const-arg.CheckTriviallyCopyableMove
+    value: false
+  - key: performance-unnecessary-value-param.AllowedTypes
+    value: "std::shared_ptr;std::function"
+...

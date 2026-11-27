@@ -8,10 +8,12 @@ import coroutine;
 import meta;
 import protocol;
 import mcp;
+import markdown;
 import configuration;
 import usage;
 import world;
 import codec;
+import nodes;
 import archive;
 import registry;
 import fleet;
@@ -21,161 +23,188 @@ export import publication;
 import native;
 
 export namespace tools {
-    class backlog;
-    struct execution_identity;
+class backlog;
+struct execution_identity;
 
-    struct services {
-        const config::store::snapshot* config;
-        routing::router& workers;
-        storage::registry& files;
-        std::size_t core;
-        // The build, test and run queue of the workspace, shared by every core.
-        tools::backlog* queue = nullptr;
+struct services {
+    const config::store::snapshot& config;
+    routing::router& workers;
+    storage::registry& files;
+    std::size_t core;
+    // The build, test and run queue of the workspace, shared by every core.
+    std::optional<std::reference_wrapper<tools::backlog>> queue{};
 
-        auto snapshot() const -> config::store::snapshot { return *config; }
-    };
+    auto snapshot() const -> config::store::snapshot { return config; }
+    auto job_queue() const -> tools::backlog& { return queue.value().get(); }
+};
 
-    template <class T>
-    concept tool_for = requires(services& s, mcp::call_context context, typename T::input in, mcp::notifier& out, const worlds::actor& actor) {
-        { T::name } -> std::convertible_to<std::string_view>;
-        { T::description } -> std::convertible_to<std::string_view>;
-        { T::run(s, context, std::move(in), out, actor) } -> std::same_as<coroutine::task<typename T::output>>;
-    };
+struct query_artifact {
+    std::string name, download;
+    std::uint64_t rows, size;
+};
 
-    template <class In>
-    concept on_project = requires(const In& in) { in.project.value(); };
+inline auto deliver_query_report(services& s, const std::string& project, std::string name, std::string bytes, std::uint64_t rows)
+    -> coroutine::task<query_artifact> {
+    if (bytes.size() > constants::export_bytes)
+        throw tool_error(nodes::code::resource_limit, "The query artifact exceeds the export size limit. Narrow the query scope.");
+    auto file = co_await s.files.export_report(s.core, project, std::move(name), std::move(bytes));
+    if (!file.delivery_error.empty())
+        throw tool_error(nodes::code::storage_failure, file.delivery_error);
+    co_return query_artifact{
+        .name = std::move(file.name), .download = "/api/v1/projects/" + project + "/exports/" + file.digest.str(), .rows = rows, .size = file.size};
+}
 
-    template <on_project In> auto project_name(const In& in) -> std::string {
-        if constexpr (requires { in.project.value().value_or(""); })
-            return in.project.value().value_or("");
-        else
-            return in.project.value();
-    }
-    template <on_project In> auto project_of(const In& in) -> std::string {
-        auto name = project_name(in);
-        config::check_name("project", name);
-        return name;
-    }
+template <class T>
+concept tool_for = requires(services& s, mcp::call_context context, typename T::input in, mcp::notifier& out, const worlds::actor& actor) {
+    { T::name } -> std::convertible_to<std::string_view>;
+    { T::description } -> std::convertible_to<std::string_view>;
+    { T::annotations } -> std::convertible_to<std::optional<mcp::tool_annotations>>;
+    { T::run(s, context, std::move(in), out, actor) } -> std::same_as<coroutine::task<typename T::output>>;
+};
 
-    struct tool_refusal {
-        std::string_view code;
-        std::string message;
-    };
+template <class In>
+concept on_project = requires(const In& in) { in.project.value(); };
 
-    inline auto refuse_tool(tool_refusal r) -> mcp::tool_outcome {
-        return {.text = json::write(r), .structured = json::to_value(r), .error = true};
-    }
+template <on_project In> auto project_name(const In& in) -> std::string {
+    if constexpr (requires { in.project.value().value_or(""); })
+        return in.project.value().value_or("");
+    else
+        return in.project.value();
+}
+template <on_project In> auto project_of(const In& in) -> std::string {
+    auto name = project_name(in);
+    config::check_name("project", name);
+    return name;
+}
 
-    template <class... Tools> struct toolbox {
-        static_assert(meta::distinct(std::array<std::string_view, sizeof...(Tools)>{Tools::name...}), "two tools share a name");
-        static_assert((tool_for<Tools> && ...), "every tool runs on the gateway's services");
+struct tool_refusal {
+    std::string_view code;
+    std::string message;
+    std::optional<nodes::source_feedback> conflict_source{};
+};
 
-        class bound {
-        public:
-            explicit bound(services& s) : s_(&s) {}
+inline auto refuse_tool(tool_refusal r) -> mcp::tool_outcome {
+    if (r.code == nodes::code::invalid_record)
+        r.code = "invalid_argument";
+    auto data = json::to_value(r);
+    return {.text = markdown::failure(data), .error = true, .data = std::move(data)};
+}
 
-            auto list() const -> const std::vector<mcp::tool>& {
-                static const std::vector<mcp::tool> all{describe<Tools>()...};
-                return all;
+template <class... Tools> struct toolbox {
+    static_assert(meta::distinct(std::array<std::string_view, sizeof...(Tools)>{Tools::name...}), "two tools share a name");
+    static_assert((tool_for<Tools> && ...), "every tool runs on the gateway's services");
+
+    class bound {
+    public:
+        explicit bound(services& s) : s_(s) {}
+
+        auto list() const -> const std::vector<mcp::tool>& {
+            static const std::vector<mcp::tool> all{describe<Tools>()...};
+            return all;
+        }
+
+        auto call(std::string_view name, json::value args, mcp::notifier& out, const worlds::actor& who, mcp::call_context context = {})
+            -> coroutine::task<mcp::tool_outcome> {
+            std::optional<coroutine::task<mcp::tool_outcome>> run;
+            (void)((name == Tools::name && (run.emplace(invoke<Tools>(s_.get(), context, std::move(args), out, who)), true)) || ...);
+            if (!run)
+                co_return refuse_tool({"not_found", "Unknown tool " + std::string{name}});
+            co_return co_await std::move(*run);
+        }
+
+    private:
+        template <class T> static auto describe() -> mcp::tool {
+            return {.name = std::string{T::name},
+                    .description = std::string{T::description},
+                    .inputSchema = json::schema<typename T::input, json::strict>(),
+                    .annotations = T::annotations};
+        }
+
+        template <class T> static auto present(const json::value& data, bool error) -> std::string {
+            constexpr auto name = T::name;
+            if constexpr (name == "source_read")
+                return markdown::source_read(data);
+            else if constexpr (name == "source_search")
+                return markdown::source_search(data);
+            else if constexpr (name == "source_edit" || name == "source_diff" || name == "history")
+                return markdown::source_change(name, data);
+            else if constexpr (name == "scope")
+                return markdown::scope_result(data);
+            else if constexpr (name == "symbol_inspect")
+                return markdown::symbol_inspect(data);
+            else if constexpr (name.starts_with("symbol_"))
+                return markdown::symbol_query(name, data);
+            else if constexpr (name == "execute")
+                return markdown::execute(data, error);
+            else
+                return json::write(data);
+        }
+
+        template <class T>
+        auto invoke(services& s, mcp::call_context context, json::value args, mcp::notifier& note, const worlds::actor& who)
+            -> coroutine::task<mcp::tool_outcome> {
+            auto started = std::chrono::steady_clock::now();
+            auto in = json::from_value<typename T::input, json::strict>(args);
+            if (!in)
+                co_return refuse_tool({"invalid_argument", std::format("{}: bad arguments: {}", T::name, in.error().what())});
+            std::optional<std::string> where;
+            if constexpr (on_project<typename T::input>)
+                if (config::valid_name(project_name(*in)))
+                    where = project_name(*in);
+            auto& actor = who;
+
+            std::optional<typename T::output> value;
+            std::string error, code;
+            std::optional<nodes::source_feedback> conflict_source;
+            try {
+                value.emplace(co_await T::run(s, context, std::move(*in), note, actor));
+            } catch (const tool_error& e) {
+                error = e.what();
+                code = e.code;
+                conflict_source = e.conflict_source;
+            } catch (const transport::remote_error& e) {
+                error = e.what();
+                code = e.code;
+            } catch (const config::not_found& e) {
+                error = e.what();
+                code = nodes::code::missing_objects;
+            } catch (const std::invalid_argument& e) {
+                error = e.what();
+                code = "invalid_argument";
+            } catch (const usage::quota_exceeded& e) {
+                error = e.what();
+                code = nodes::code::resource_limit;
+            } catch (const std::exception& e) {
+                error = e.what();
             }
-
-            auto call(std::string_view name, json::value args, mcp::notifier& out, const worlds::actor& who, mcp::call_context context = {})
-                -> coroutine::task<mcp::tool_outcome> {
-                std::optional<coroutine::task<mcp::tool_outcome>> run;
-                (void)((name == Tools::name && (run.emplace(invoke<Tools>(*s_, context, std::move(args), out, who)), true)) || ...);
-                if (!run)
-                    co_return mcp::tool_outcome{.text = "unknown tool: " + std::string{name}, .error = true};
-                co_return co_await std::move(*run);
+            mcp::tool_outcome outcome;
+            if (value) {
+                if constexpr (requires { value->failed(); })
+                    outcome.error = value->failed();
+                if constexpr (requires { T::mcp_data(*value); })
+                    outcome.data = T::mcp_data(std::move(*value));
+                else
+                    outcome.data = json::to_value(*value);
+                outcome.text = present<T>(*outcome.data, outcome.error);
+            } else
+                outcome = refuse_tool({code.empty() ? "failed" : code, std::move(error), std::move(conflict_source)});
+            if (where) {
+                usage::tool_event e{.project = *where,
+                                    .tool = std::string{T::name},
+                                    .error = outcome.error,
+                                    .seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count()};
+                s.files.post(s.core, [e](usage::ledger& ledger) { ledger.record(e); });
             }
+            co_return outcome;
+        }
 
-        private:
-            template <class T> static auto describe() -> mcp::tool {
-                return {std::string{T::name}, std::string{T::description}, json::schema<typename T::input>(),
-                        json::schema<typename T::output>()};
-            }
-
-            template <class T>
-            auto invoke(services& s, mcp::call_context context, json::value args, mcp::notifier& note, const worlds::actor& who)
-                -> coroutine::task<mcp::tool_outcome> {
-                auto started = std::chrono::steady_clock::now();
-                if (!who.run.empty()) {
-                    if constexpr (T::name == "task")
-                        co_return refuse_tool({nodes::code::permission_denied, "execution cannot administer tasks"});
-                    auto object = args.to_object();
-                    if (!object)
-                        co_return refuse_tool({nodes::code::invalid_record, "arguments must be an object"});
-                    if (auto project = object->get("project")) {
-                        auto value = project->to_string();
-                        if (!value || *value != who.project)
-                            co_return refuse_tool({nodes::code::permission_denied, "project differs from task binding"});
-                    } else
-                        (*object)["project"] = who.project;
-                    if constexpr (requires(typename T::input input) { input.worldline; }) {
-                        if (auto line = object->get("worldline")) {
-                            auto value = line->to_string();
-                            if (!value || *value != who.worldline)
-                                co_return refuse_tool({nodes::code::permission_denied, "worldline differs from task binding"});
-                        } else
-                            (*object)["worldline"] = who.worldline;
-                    }
-                    args = *object;
-                }
-                auto in = json::from_value<typename T::input>(args);
-                if (!in)
-                    co_return refuse_tool({nodes::code::invalid_record, std::format("{}: bad arguments: {}", T::name, in.error().what())});
-                std::optional<std::string> where;
-                if constexpr (on_project<typename T::input>)
-                    if (config::valid_name(project_name(*in)))
-                        where = project_name(*in);
-                auto& actor = who;
-
-                std::optional<typename T::output> value;
-                std::string error, code;
-                try {
-                    value.emplace(co_await T::run(s, context, std::move(*in), note, actor));
-                } catch (const tool_error& e) {
-                    error = e.what();
-                    code = e.code;
-                } catch (const transport::remote_error& e) {
-                    error = e.what();
-                    code = e.code;
-                } catch (const config::not_found& e) {
-                    error = e.what();
-                    code = nodes::code::missing_objects;
-                } catch (const std::invalid_argument& e) {
-                    error = e.what();
-                    code = nodes::code::invalid_record;
-                } catch (const usage::quota_exceeded& e) {
-                    error = e.what();
-                    code = nodes::code::resource_limit;
-                } catch (const std::exception& e) {
-                    error = e.what();
-                }
-                mcp::tool_outcome outcome;
-                if (value) {
-                    outcome.text = json::write(*value);
-                    outcome.structured = json::to_value(*value);
-                    if constexpr (requires { value->failed(); })
-                        outcome.error = value->failed();
-                } else
-                    outcome = refuse_tool({code.empty() ? "failed" : code, std::move(error)});
-                if (where) {
-                    usage::tool_event e{.project = *where,
-                                        .tool = std::string{T::name},
-                                        .error = outcome.error,
-                                        .seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count()};
-                    s.files.post(s.core, [e](usage::ledger& ledger) { ledger.record(e); });
-                }
-                co_return outcome;
-            }
-
-            services* s_;
-        };
+        std::reference_wrapper<services> s_;
     };
+};
 
-    auto progress_note(const jobs::progress& p) -> mcp::notification {
-        return {.method = "notifications/progress",
-                .params = json::object({{"progress", static_cast<std::int64_t>(p.done)}, {"total", static_cast<std::int64_t>(p.total)}, {"message", p.stage}})};
-    }
+auto progress_note(const jobs::progress& p) -> mcp::notification {
+    return {.method = "notifications/progress",
+            .params = json::object({{"progress", static_cast<std::int64_t>(p.done)}, {"total", static_cast<std::int64_t>(p.total)}, {"message", p.stage}})};
+}
 
 } // namespace tools

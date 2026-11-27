@@ -19,3 +19,4 @@ KillMode=mixed
 
 [Install]
 WantedBy=multi-user.target
+DefaultInstance=default

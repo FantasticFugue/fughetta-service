@@ -8,3 +8,5 @@ set(PLATFORM_BENCHMARKS engine)
 set(HOST_MODULES linux/transport backend containerd oci protobuf resources)
 set(HOST_LIBRARIES httpant::imports)
 set(HOST_SERVICE managed)
+
+set(DEVICE_ADMIN posix/admin)

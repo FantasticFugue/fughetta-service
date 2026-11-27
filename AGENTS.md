@@ -9,7 +9,7 @@ their own repositories and are not built here.
 | Question | File |
 | --- | --- |
 | Usage, build, and service layout | `README.md` |
-| The current worldline protocol | `tools::worldline::input` in `src/gateway/tools.cppm`, exposed by `src/gateway/routes.cppm` |
+| The current worldline protocol | `tools::worldline::input` in `src/gateway/worldlines.cppm`, exposed by `src/gateway/routes.cppm` |
 | Per-directory conventions | the nearest `AGENTS.md` below this one |
 
 ## Dependencies
@@ -62,22 +62,27 @@ native sockets. The local `tls` module parses Worker gateway addresses. Keep
 certificate rejection typed and send `close_notify` after normal session ends;
 WebSocket peer closure reaches the jobs reader as `io::closed`.
 
-Every source file must be reachable from a target in `CMakeLists.txt` or
-`tests/CMakeLists.txt`. A `.cppm` that no target lists is dead code: either wire it in or delete it. `git ls-files 'src/*.cppm'`
-and the module registrations in `CMakeLists.txt` must agree.
+Register every source file with a target. `cmake/modules.cmake` and
+`CMakeLists.txt` register production modules, using `cmake/platform/` to select
+platform units. `tests/CMakeLists.txt` and `tests/platform/` register tests.
 
 ## Source rules
 
-- Modules are `src/<layer>/<name>.cppm`; a single word, no `source_` prefix.
+- Module files use a single word for their own responsibility under `src/<layer>/`.
+  Host Executor modules use `host.*`. The platform module `host` exposes the
+  operating system and machine information.
 - An implementation unit sits beside its interface and is named for what it
   implements (`database.cppm` implements `local_node`).
-- Each `src/<layer>/` directory is one CMake target (`cmake/modules.cmake`).
-  Layers depend in one direction: core, platform, io, model, then gateway,
-  source and worker, then service. A new import inside a layer needs no CMake
-  change; an import that goes against this order is a design error.
+- Layer targets are named for their directories under `src/`. The foundation is
+  `core`, `platform`, `io`, then `model`. `toolchain` and `languages` depend on
+  `model`. `session` combines those three layers, and `gateway`, `source` and
+  `worker` each depend on `session`. The `host` target uses `session` and the
+  gateway's keyring. `service` composes `gateway`, `source`, `worker` and `host`.
+  `cmake/modules.cmake` registers the layers and their links. The platform
+  descriptors select the Host Executor role implementation compiled into `service`.
 - Runtime constants live in `src/core/constants.cppm`.
-- `src/fughetta-service.cpp` is the executable entry. `src/service/` holds
-  `gateway`, `source`, `worker`, and the process `runtime`.
+- `src/fughetta-service.cpp` is the executable entry. `src/service/` holds the
+  role entry points and process runtime.
 - `allocation` owns the shared budget. Production pools and subprocess work
   must use that allocation.
 

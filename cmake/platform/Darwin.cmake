@@ -8,3 +8,5 @@ if(FUGHETTA_INSTANCE)
   set(DAEMON_INSTALL_NAME "dev.fughetta.service.${FUGHETTA_INSTANCE}.plist")
 endif()
 set(HOST_SERVICE unsupported)
+
+set(DEVICE_ADMIN posix/admin)

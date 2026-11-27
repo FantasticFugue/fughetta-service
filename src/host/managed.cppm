@@ -3,9 +3,9 @@ import std;
 import async;
 import configuration;
 import coroutine;
-import host_api;
-import host_backend;
-import host_operation;
+import host.api;
+import host.backend;
+import host.operation;
 import native;
 import runtime;
 import signals;
@@ -22,9 +22,7 @@ auto run_host(int argc, char** argv) -> int {
     cores::signal_watch signals{stop};
     execution::thread_pool pool{1};
     auto serve = [&](native::scheduler& io, std::size_t) -> coroutine::task<> {
-        auto provision = [&](const host_operation::operation& operation) {
-            return host_backend::reconcile(io, pool, settings, operation);
-        };
+        auto provision = [&](const host_operation::operation& operation) { return host_backend::reconcile(io, pool, settings, operation); };
         host_api::server server{io, settings, provision};
         co_await server.restore_windows_environments();
         native::listener listener{io, io::parse_endpoint(settings.bind, settings.port)};

@@ -85,8 +85,11 @@ foreach(LANGUAGE C CXX)
   find_program(CMAKE_${LANGUAGE}_COMPILER_AR NAMES llvm-ar HINTS "${CLANG_BIN}" NO_DEFAULT_PATH REQUIRED)
   find_program(CMAKE_${LANGUAGE}_COMPILER_RANLIB NAMES llvm-ranlib HINTS "${CLANG_BIN}" NO_DEFAULT_PATH REQUIRED)
 endforeach()
-# The static CRT on an MSVC target; other targets ignore it.
+# Match the static CRT selected by the dependency triplet for each configuration.
 set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreaded)
+if(CMAKE_HOST_WIN32)
+  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
 # A per-target library directory holds the manifest the target's driver does
 # not report; elsewhere CMake asks the driver.
 find_file(CMAKE_CXX_STDLIB_MODULES_JSON "${CLANG_STDLIB}.modules.json"
@@ -99,8 +102,10 @@ find_file(CMAKE_CXX_STDLIB_MODULES_JSON "${CLANG_STDLIB}.modules.json"
 # project.
 set(CLANG_FLAGS "${CLANG_STDLIB_OPTION}")
 if(CLANG_SANITIZER)
-  # Frame pointers keep sanitizer stacks symbolized by function name.
-  string(APPEND CLANG_FLAGS " -fsanitize=${CLANG_SANITIZER} ${CLANG_FRAME_POINTER_OPTION_${CMAKE_HOST_SYSTEM_NAME}}")
+  # A finding stops the process, so a test fails on it instead of printing
+  # and passing. Frame pointers keep sanitizer stacks symbolized by function
+  # name.
+  string(APPEND CLANG_FLAGS " -fsanitize=${CLANG_SANITIZER} -fno-sanitize-recover=all ${CLANG_FRAME_POINTER_OPTION_${CMAKE_HOST_SYSTEM_NAME}}")
 endif()
 
 ## Dependencies

@@ -1,0 +1,11 @@
+{"text": "", "count": 0}
+{"text": "hello world", "count": 2}
+{"text": "Hello, 世界 👋", "count": 5}
+{"text": "I’m coding; THEY’RE testing.", "count": 9}
+{"text": " abc  XYZ\t   z", "count": 5}
+{"text": "\r\n \r\n\t\u000b123456789  ", "count": 8}
+{"text": " café Café ñ aZ", "count": 9}
+{"text": "无冲突收敛 — 世界线@12", "count": 11}
+{"text": " \t  👨‍💻/\r\n", "count": 8}
+{"text": "{\"result\":{\"text\":\"int answer() { return 42; }\"}}", "count": 15}
+{"text": "<|endoftext|>", "count": 7}

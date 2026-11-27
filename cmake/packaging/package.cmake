@@ -17,10 +17,20 @@ function(bundle_runtime)
   elseif(DEFINED ENV{CLANG_ROOT})
     list(APPEND search "$ENV{CLANG_ROOT}/lib")
   endif()
-  execute_process(COMMAND "${CMAKE_COMMAND}" "-DSTAGE=${stage}" "-DSUFFIX=${EXE}"
-    "-DSEARCH=${search}" "-DOUTPUT=${scratch}/runtime.txt"
-    -P "${CMAKE_CURRENT_LIST_DIR}/runtime.cmake" COMMAND_ERROR_IS_FATAL ANY)
-  file(STRINGS "${scratch}/runtime.txt" libraries)
+  if(CMAKE_HOST_WIN32)
+    set(exclude "api-ms-.*" "ext-ms-.*")
+    set(CMAKE_GET_RUNTIME_DEPENDENCIES_TOOL objdump)
+    set(CMAKE_GET_RUNTIME_DEPENDENCIES_COMMAND "$ENV{CLANG_ROOT}/bin/llvm-objdump.exe")
+  endif()
+  file(GET_RUNTIME_DEPENDENCIES
+    EXECUTABLES ${executables}
+    DIRECTORIES ${search}
+    PRE_EXCLUDE_REGEXES ${exclude}
+    RESOLVED_DEPENDENCIES_VAR libraries
+    UNRESOLVED_DEPENDENCIES_VAR unresolved)
+  if(unresolved)
+    message(FATAL_ERROR "Missing runtime libraries: ${unresolved}")
+  endif()
   set(runtime "${stage}/libexec/fughetta-service/runtime")
   file(MAKE_DIRECTORY "${runtime}")
   if(CMAKE_HOST_WIN32)
@@ -143,7 +153,7 @@ function(debian_package)
   file(WRITE "${control}/control"
     "Package: fughetta-service\nVersion: ${VERSION}\nArchitecture: ${architecture}\n"
     "Maintainer: FantasticFugue\nSection: devel\nPriority: optional\n"
-    "Installed-Size: ${installed_size}\nDepends: ${libc}, adduser, init-system-helpers\n"
+    "Installed-Size: ${installed_size}\nDepends: ${libc}, adduser, init-system-helpers, ca-certificates\n"
     "Homepage: https://github.com/FantasticFugue/fughetta-service\n"
     "Description: Workspace source, semantic analysis, and build service\n"
     " Includes the default workspace service and language provider hosts.\n")
@@ -166,15 +176,15 @@ case "$1" in
     # Keep the account's home writable for language runtimes and build tools.
     chown fughetta:fughetta /var/lib/fughetta-service
     chmod 0700 /var/lib/fughetta-service
-    if deb-systemd-helper debian-installed fughetta-service@default.service; then
-      deb-systemd-helper unmask fughetta-service@default.service >/dev/null || true
-      if deb-systemd-helper --quiet was-enabled fughetta-service@default.service; then
-        deb-systemd-helper enable fughetta-service@default.service >/dev/null || true
+    if deb-systemd-helper debian-installed fughetta-service@.service; then
+      deb-systemd-helper unmask fughetta-service@.service >/dev/null || true
+      if deb-systemd-helper --quiet was-enabled fughetta-service@.service; then
+        deb-systemd-helper enable fughetta-service@.service >/dev/null || true
       fi
     else
-      deb-systemd-helper enable fughetta-service@default.service >/dev/null || true
+      deb-systemd-helper enable fughetta-service@.service >/dev/null || true
     fi
-    deb-systemd-helper update-state fughetta-service@default.service >/dev/null || true
+    deb-systemd-helper update-state fughetta-service@.service >/dev/null || true
     if [ -d /run/systemd/system ]; then
       systemctl --system daemon-reload
       if [ -n "${2:-}" ]; then
@@ -208,11 +218,11 @@ set -eu
 
 case "$1" in
   remove)
-    deb-systemd-helper mask fughetta-service@default.service >/dev/null || true
+    deb-systemd-helper mask fughetta-service@.service >/dev/null || true
     ;;
   purge)
-    deb-systemd-helper purge fughetta-service@default.service >/dev/null || true
-    deb-systemd-helper unmask fughetta-service@default.service >/dev/null || true
+    deb-systemd-helper purge fughetta-service@.service >/dev/null || true
+    deb-systemd-helper unmask fughetta-service@.service >/dev/null || true
     # Workspace data and its account survive removal, including purge.
     ;;
 esac
@@ -263,12 +273,20 @@ if(NOT BUILD_DIR)
 endif()
 if(DEFINED VERSION AND DEFINED BUILD_NUMBER)
   message(FATAL_ERROR "Supply either VERSION or BUILD_NUMBER")
-elseif(DEFINED BUILD_NUMBER)
+elseif(NOT DEFINED VERSION)
   file(STRINGS "${BUILD_DIR}/CMakeCache.txt" configured_version REGEX "^CMAKE_PROJECT_VERSION:STATIC=")
-  if(NOT configured_version MATCHES "^CMAKE_PROJECT_VERSION:STATIC=([0-9]+[.][0-9]+)[.][0-9]+$")
+  if(NOT configured_version MATCHES "^CMAKE_PROJECT_VERSION:STATIC=(([0-9]+[.][0-9]+)[.][0-9]+)$")
     message(FATAL_ERROR "The build directory must contain a configured project version")
   endif()
-  set(VERSION "${CMAKE_MATCH_1}.${BUILD_NUMBER}")
+  if(DEFINED BUILD_NUMBER)
+    set(VERSION "${CMAKE_MATCH_2}.${BUILD_NUMBER}")
+  else()
+    set(VERSION "${CMAKE_MATCH_1}")
+  endif()
+endif()
+file(STRINGS "${BUILD_DIR}/CMakeCache.txt" enrollment REGEX "^FUGHETTA_ENABLE_DEVICE_ENROLLMENT:BOOL=")
+if(NOT enrollment STREQUAL "FUGHETTA_ENABLE_DEVICE_ENROLLMENT:BOOL=ON")
+  message(FATAL_ERROR "Configure the native package build with -DFUGHETTA_ENABLE_DEVICE_ENROLLMENT=ON")
 endif()
 if(NOT VERSION MATCHES "^([0-9]+)[.]([0-9]+)[.]([0-9]+)$")
   message(FATAL_ERROR "Supply VERSION with three numeric components or a BUILD_NUMBER")
@@ -295,10 +313,10 @@ endif()
 if(NOT platform)
   message(FATAL_ERROR "Packages are built on Linux x64, Windows x64, or macOS arm64")
 endif()
-if(NOT OUTPUT_DIR)
-  set(OUTPUT_DIR dist)
-endif()
 file(REAL_PATH "${BUILD_DIR}" BUILD_DIR)
+if(NOT OUTPUT_DIR)
+  set(OUTPUT_DIR "${BUILD_DIR}/packages")
+endif()
 file(REAL_PATH "${OUTPUT_DIR}" OUTPUT_DIR)
 file(MAKE_DIRECTORY "${OUTPUT_DIR}")
 string(RANDOM LENGTH 16 id)

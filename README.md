@@ -9,11 +9,10 @@ diagnostics and test results instead of terminal scrollback. Capability is
 fine-grained (one provider per toolchain), while the agent-facing interface
 stays a few MCP tools.
 
-Orchestrators configure projects and bind tasks to server-side worldlines.
-Agents use task execution credentials through `/mcp` to read and edit source,
-inspect syntax, build and test a fixed revision, and retrieve its outputs. Source stays on the service; a local checkout or
-`fug push` is not required. Agents share incremental worker trees and a queue
-of deduplicated, cached jobs.
+Orchestrators configure projects and worldlines. Agent reads through MCP open a
+session for navigating and editing the selected worldline. Builds, tests, and
+analysis preparation run against fixed revisions. Agents share incremental
+worker trees and a queue of deduplicated, cached jobs.
 
 The `fughetta-service` executable runs a gateway process that manages one
 source process and a worker pool for one workspace. The Console Worker serves
@@ -71,6 +70,30 @@ ctest --preset debug -R '^gateway\.front$'
 
 Run CTest as the current user.
 
+Build the local replay drivers with
+`cmake --build --preset debug -j1 --target mcp-replay-test source-replay-test decoder-replay-test`,
+then run `ctest --preset debug -L replay -j1`. MCP scenarios live in `tests/replay/mcp` and run independently by name. To
+record a scenario locally, provide its fixture and settings in `scenario.json`.
+For semantic scenarios, pin the corresponding `source_state` and
+`semantic_state` directories and keep the scope registration calls in the trace.
+Run `build/debug/mcp-replay-test <scenario> record` with a client feeding JSONL
+request records on standard input and reading the returned records on standard
+output. Save raw recordings in the build directory. The `candidate <output>`
+mode writes a candidate trace and its diff. Source properties take a seed count
+and optional starting seed, or a saved counterexample JSON file.
+
+The opt-in `FUGHETTA_ENABLE_SOAK` Release tests write per-round samples to
+`build/release/soak-close.jsonl` and `build/release/soak-idle.jsonl`.
+`FUGHETTA_ENABLE_FUZZING` builds `fuzz-mcp`, `fuzz-event`, and `fuzz-causal`
+with Clang. Their seed inputs are in `tests/fuzz/corpus`.
+
+For a paired Agent run, pass the experiment directory to
+`mcp-replay-test <directory> experiment`. The `experiment.json` manifest and
+the first record of each of `basic.jsonl` and `fughetta.jsonl` specify the same
+`model`, `task`, and `completion_condition`. Each transcript includes the
+provider-reported `input_tokens` per call, inclusive of cached input that
+entered context, and ends with a `completed` boolean.
+
 The debug preset builds with address and undefined-behavior sanitizers.
 `CLANG_SANITIZER` selects the sanitizers, with their matching runtimes, and
 adds frame pointers so sanitizer stacks stay symbolized by function name.
@@ -90,19 +113,7 @@ producing these assets:
 
 All three builds must succeed before publication. The workflow uploads the binaries
 to a draft release, then publishes it as Latest. A failed build leaves the
-previous published release available. Nightlies are development builds; they are
-published without GitHub's prerelease flag so the CLI's default `releases/latest`
-endpoint returns them.
-
-Run `fug worker` to download the build for the current platform automatically.
-Each run uses a distinct `nightly-<run-id>-<attempt>` tag and names the source
-commit in its release notes. The CLI caches downloads by tag, so a new nightly
-gets a new cache directory without manual removal. To use a binary you downloaded
-yourself, pass its path:
-
-```sh
-fug worker --service /path/to/fughetta-service
-```
+previous published release available. Each nightly release identifies its source commit in the release notes.
 
 ## Native packages
 
@@ -161,9 +172,50 @@ above available at configuration time, then run:
 
 ```sh
 cmake --preset release
-cmake --build --preset release --target fughetta-service llvm-provider clr-providers jvm-providers --parallel 2
-cmake -DBUILD_DIR=build/release -DOUTPUT_DIR=dist -DVERSION=0.1.0 -P cmake/packaging/package.cmake
+cmake --build --preset release --target fughetta-service llvm-provider clr-providers jvm-providers -j1
+cmake -DBUILD_DIR=build/release -P cmake/packaging/package.cmake
 ```
+
+The script uses the configured project version and writes local packages to
+`build/release/packages`. Install the DEB with `sudo apt install ./PATH.deb`
+and remove it with `sudo apt remove fughetta-service`. On Windows, run the build
+and packaging commands in the native checkout with `build/debug` as the build
+directory. The installer is written to `build/debug/packages`. Use
+`msiexec /i PATH.msi` and `msiexec /x PATH.msi` from an administrator shell.
+
+Native packages enable `FUGHETTA_ENABLE_DEVICE_ENROLLMENT`. Add the following
+top-level entry to the locally administered instance's configuration and
+restart the service. Use the role `worker` for a build machine or `core` to
+connect a self-hosted workspace to the Console Gateway.
+
+```json
+{
+  "enrollment": {
+    "issuer": "https://gateway.example",
+    "workspace": "workspace-slug",
+    "role": "worker"
+  }
+}
+```
+
+From the administrator shell, run `fughetta-service pair start CONFIG_PATH`.
+Open the verification address, enter the displayed code and review the instance,
+workspace and role as a workspace owner. Use `pair status CONFIG_PATH` to see
+when pairing is complete, then restart the service to connect the instance.
+The service account holds the machine key and binding under its state directory.
+The Debian package uses a private Unix socket and the Windows package uses
+an administrator-accessible named pipe. Hosted builds can set
+`FUGHETTA_ENABLE_DEVICE_ENROLLMENT=OFF`.
+
+For a Core handoff, the workspace owner retires the current route from the
+Console. The Gateway drains requests and disconnects open event and Worker
+streams. Wait for the old service to stop, then move or mount the workspace's
+state directory for the successor, including `core-storage` and excluding the
+instance-specific `device` directory. Transfer the service configuration and
+preserve ownership and permissions for the new service account. Pair and
+start the successor against the same workspace. Its storage identity must
+match the retired instance's storage identity. Agent plugins use the
+workspace's existing MCP URL throughout the handoff.
 
 Linux packaging uses `dpkg-deb`, `dpkg-shlibdeps`, and `patchelf`. Windows packaging
 uses CMake, WiX and its `WixToolset.Util.wixext` extension;
@@ -452,14 +504,7 @@ Core API requests use the gateway's caller headers and must include a matching
 in an owner-only Core configuration file. The [Host Executor configuration](#host-executor)
 describes the corresponding secret for managed environments.
 
-The gateway resolves a run through `POST /api/v1/executions/identity`, which
-returns `x-fughetta-execution: scoped` on success. For task MCP requests it sends
-the run credential in `x-fughetta-execution` alongside the front bearer and
-workspace caller headers. The Core checks the credential against the source on
-each request and binds tool calls to the resolved run, project, and worldline.
-
-`fug worker` connects to the public `/w/{workspace}/workers/tunnel` WebSocket
-and relays the local Worker process over loopback TCP. A Core operator can
+The hosted gateway exposes `/w/{workspace}/workers/tunnel`. A Core operator can
 connect a Worker directly on the private network by setting `gateway` to
 `ws://127.0.0.1:9091/workers/tunnel` and set `front_token` in its private
 configuration when the Core uses trusted mode.
@@ -492,9 +537,7 @@ enrollment and tunnel configuration.
 
 ## Clients and hosts
 
-The `fug` command line client lives in its own repository,
-[fughetta-cli](../fughetta-cli). It talks to a core directly or through a host that fronts
-several cores. This is the whole contract a host offers to clients:
+Agent plugins connect to the Core over Streamable HTTP.
 
 * **Workspace prefix.** `{origin}/w/{workspace}/...` reaches `/...` on that
   workspace's core: `/api/v1`, `/mcp`, `/mcp/config` and `/healthz`. A core
@@ -523,7 +566,7 @@ answer is `{"outcome": "applied", "version", "receipt"}` when the operation
 ran, or `{"outcome": "abandoned"}`, after which the operation never runs: its
 request, arriving later, fails with `identity_conflict`, and so does a
 `receipt` for it. Agents recover with
-the worldline tool's `receipt` instead; this route is not one of their tools.
+the `history` tool's `receipt` instead; this route is not one of their tools.
 
 ## Signed execution receipts
 
@@ -545,9 +588,9 @@ The public key and signature use lowercase hexadecimal. For
 `semantic_shard`, the subject is the ID of the Worker-submitted shard and
 `execution` binds the receipt to the analysis request. The Core records the
 published shard ID alongside the receipt because publication resolves local
-symbol IDs. Pass `execution_receipts: true` to the MCP `language` tool with a
-view to read `shard_receipts` and `artifact_receipts`. The audit follows the
-view's retention policy.
+symbol IDs. Pass `execution_receipts: true` to a symbol query with a
+revision and configuration to read `shard_receipts` and `artifact_receipts`
+from the selected publication.
 
 For `artifact_manifest`, the subject is the SHA-256 digest of the exact
 `manifest` string returned with the audit record. That manifest describes
@@ -639,25 +682,13 @@ fughetta-service public-cache-fill config.json /var/cache/fughetta/shared KEY [K
 
 ## Connect a self-hosted Worker
 
-The execution machine runs the Worker through `fug`, the Fughetta CLI:
-
-```sh
-fug login --server https://gateway.example
-fug worker --server https://gateway.example --workspace acme
-```
-
-`fug worker` registers the machine with `POST /api/v1/workers` (owner only,
-body `{"name": "..."}`), which answers 201 with
-`{"workspace_id", "worker_id", "secret"}` exactly once and `cache-control:
-no-store`. The Core stores only the secret's hash. `fug` keeps the credential in
-an owner-only file, downloads this binary from the GitHub release, writes a
-private Worker configuration, and starts:
+Install the native package for the execution machine. On a private deployment, register its identity with an owner-authorized `POST /api/v1/workers` and keep the returned workspace ID, worker ID and secret in its private Worker configuration. The Worker entry point is:
 
 ```sh
 fughetta-service worker run --config /absolute/path/to/worker.json
 ```
 
-The configuration names `gateway` (the loopback relay), `worker_id`,
+The configuration names `gateway` (the Worker listener), `worker_id`,
 `workspace_id`, `token` (the secret), `name`, `data_root`, `work_root`,
 `compute_threads`, `parallel`, `max_inflight`, and `tools`. It must belong to
 the current user with mode 0600 on Linux; Windows uses an owner-only ACL. Work
@@ -678,7 +709,7 @@ deployment. The Linux Host Executor supplies that boundary for managed overflow
 Workers.
 
 Exit status 2 means the Core refused the identity (revoked, unknown, or for
-another Workspace); `fug` does not restart a Worker that exits with it.
+another Workspace).
 
 The Core uses a separate private listener for registered Workers:
 
@@ -865,8 +896,8 @@ runner still receives its own arguments after `--`.
 
 Include the command task in the build configuration's `test` operation. The
 gateway retains its declared report for the exact tested worldline and version.
-It updates current views with matching `ty` declarations and returns their IDs
-in `runtime_observation_views`. A subsequent analysis with `ty` can attach the
+It updates current views with matching `ty` declarations and reports the
+analysis profiles in `runtime_observation_configurations`. A subsequent analysis with `ty` can attach the
 retained report when those declarations first become available. `inspect`
 returns `runtime_observed` ranges and the observed types' public member names.
 Return types feed Producers, and first parameters feed Consumers. The host
@@ -1148,7 +1179,7 @@ they stay in the step's output for the agent to read. A new tool joins with its
 own adapter module, and a new protocol only when no existing one fits.
 
 Execution results and the member endpoint `GET /api/v1/calls?project=NAME&limit=50`
-include `timings` in seconds. `client_sync_seconds` is the client-reported local checkout scan, upload and writeback duration, supplied as `fughetta/client_sync_seconds` in MCP call `_meta`. It excludes waiting for the local push lock and is shared across configurations of one call. The service accepts finite values from zero through 24 hours and ignores values outside that range. It is descriptive data, separate from service-measured durations. `sync_seconds` measures source transfer from the
+include `timings` in seconds. `sync_seconds` measures source transfer from the
 service to the Worker, `queue_seconds` the caller's wait for a job to start,
 `dependency_seconds` dependency preparation (including its own scheduling), and
 `worker_seconds` total work on the Worker, including checkout and analysis. Within that total, `preparation_seconds` measures provider-marked setup steps (vcpkg install, uv lock/sync, Bun install and CMake configure), including dependency cache lock waits; `execution_seconds` measures other command steps and language/artifact analysis. Step measurements include command setup and report processing. Checkout and exported-file capture are outside these two sub-stages.
@@ -1159,133 +1190,34 @@ the shared execution's sync and Worker times, and their own queue wait. The call
 include result delivery and do not sum to the full
 request duration. Call records retain the same bounded recent history as builds.
 
-Agents configure projects with the `project`, `schema`, and `save_project` tools of
-`/mcp` (also available on the configuration endpoint). `schema` returns the settings schema with the options of
-every adapter and language server, so the tool list stays small; a refused save
-names the field.
+The agent workflow is described in [the Fughetta skill](SKILL.md).
+The [MCP tools reference](https://fughetta.dev/docs/mcp-tools) documents
+project-bound endpoints, tool inputs, and the mapping from the former actions.
 
-The orchestrator uses its account credential to configure the project and assign
-work. `task(create)` binds a named task to an explicitly selected `worldline`.
-`task(fork)` takes `task`, the new `worldline`, `from`, `version` and
-`operation_id`; the fork and task binding commit together. A task's binding never
-changes. Several tasks can share a worldline, and each task can have several runs.
+Source checks locks and staleness, and opens or touches the write's session,
+in the same write transaction as publication. Lock boundaries use source
+character identities, so disjoint edits can move a scope without invalidating
+its lock; a lock whose anchors disappeared is found again by its symbol. Lock
+ranges returned by `scope` are relative to that response's current version.
+An ancestor's explicit reservation can be claimed by a descendant with its
+own session. Committed writes are visible immediately in the current project
+state. `scope(release)` releases explicit reservations. A scope occupied by an
+active contribution is reported as `active_write`. Sessions and scopes survive
+source restarts. A changed input after a refused operation uses a new operation
+ID.
 
-`task(start)` takes `project`, `task` and `operation_id`, and returns a `run` and
-`credential`. Give the agent this credential as its Bearer token on `/mcp`, rather
-than the orchestrator's account token. The credential binds the project and
-worldline on every call; omitted fields come from that binding and conflicting
-explicit fields are refused. An account call without a run must select its
-worldline explicitly: there is no implicit fallback to main. Run credentials
-cannot administer tasks, access settings, fork other lines, or use REST routes.
-`writable: false` on start restricts the run to source reads and computations.
+`scope(close)` reports the revision and released reservations. Use
+`history(receipt)` to recover a committed write by operation ID.
 
-Runs own their leases and queued requests independently, even when they share an
-account, client or task. Task administration belongs to the authenticated account,
-so changing the orchestrator client does not change task ownership. Reconnecting with the same credential resumes that run. `task(stop)` names
-a `run`; `task(close)` closes all runs of the task. Both revoke source access and
-release owned leases in one transaction. A delayed write is checked again by
-source at publication. Revoked runs cannot be resurrected by replaying start;
-a new execution needs a new operation ID. Source restart preserves tasks, runs,
-references and live leases. Closing a task does not merge or delete its worldline.
-
-The agent loop uses the execution credential on `/mcp`:
-
-1. The orchestrator configures toolchains, analysis, tests and named operation
-   `exports` using `schema`, `project` and `save_project` before starting the run.
-   The agent can read available operations through `configurations`.
-2. `worldline` with `inspect` lists files and returns a version; `read` returns
-   text and file metadata. Pass `known_digest` on later cached whole-file reads to receive
-   `unchanged: true` without repeating content. For a function-sized read, pass
-   its scalar `offset` and `count`; `next_offset` supports byte-limited reads.
-   Binary reads expose base64. `compare` takes `observed` and an optional target
-   `version` and returns changed file metadata without contents. Successful
-   edits and receipts also return only changed files, with before/after metadata
-   recording deletions and renames; `inspect` lists a whole version.
-   `diff` compares `from` at `version` against `worldline` at `observed` (each
-   defaults to the current version). `promote` requires both fixed versions,
-   `from`, and `operation_id`. It copies the source changes since the common
-   history into one atomic target contribution, retaining unrelated target files.
-   A path changed differently on both sides refuses the entire operation with
-   `source_conflict`; a moved target head returns `stale_frontier`. Scope leases,
-   publication policy, quotas and receipt recovery apply. The source history is
-   not added to the target's parents.
-3. `language` with `inspect` or `definitions` returns each definition's body
-   text and registers its body range, and any returned source scopes, with
-   source. `action: "scopes"` (or `include: ["scope"]`) also returns scope IDs,
-   hierarchy, Unicode scalar ranges `[begin,end)` and opaque `reference`
-   values. A reference binds one analysis configuration, source version,
-   worldline, file identity and range, keeps the characters around that range,
-   and expires after 600 seconds; analyzing the same text again refreshes it.
-   IDs alone do not identify a lockable range.
-4. Submit `worldline` `apply` with `observed`, `operation_id` and range edits
-   (`kind: "edit"`, `offset`, `count`, `text`). Offsets count Unicode scalars
-   in `observed`. A `kind: "replace"` change names `old_text` and `new_text`
-   instead; the gateway finds `old_text` in the observed file and sends the
-   matching range edit. It must occur exactly once in the search window: the
-   whole file, the scalars from `offset` for `count`, or the structure a
-   `scope` reference from `language` names, located in `observed` through its
-   anchors. Zero or several matches fail with `invalid_record` and nothing is
-   written. Without `leases`, source locks each text edit for its caller
-   (the run, or the account and client) after the write: the lease covers the
-   smallest registered scope that encloses the edit, skipping translation
-   units, modules and namespaces, or only the edited characters when no scope
-   encloses it or another caller holds part of that scope. Later edits by the
-   same caller renew it for 120 seconds; `task(stop)`, `task(close)` or expiry
-   releases it. Another caller whose edit touches the locked range or its
-   boundary characters receives `scope_conflict` naming the scope, its holder
-   and its expiry. Whole-file changes take no implicit lease but are checked
-   against other callers' leases. The reply's `reach` is `body_only` when
-   every change edits text inside a registered function body, so local
-   diagnostics suffice; otherwise it is `declaration_touched`, and
-   `language(impact, changes: ["declaration"])` finds the affected callers.
-5. An orchestrator that divides work before dispatching it uses `scope` with
-   `action: "acquire"`, `scopes: [reference, ...]` and `operation_id`. It
-   acquires the whole set atomically and returns `leases`. Source resolves the
-   references; callers cannot supply coordinates. For whole-file changes use
-   `files: [path, ...]`; for creation or path changes use `entries: [path, ...]`.
-   File and entry requests also name the current `version`. File leases cover
-   empty and binary files; entry leases cover the named path and descendants,
-   including move destinations. Resource lists may accompany scope references.
-   Overlap within one worldline returns `scope_conflict` immediately, with no
-   partially acquired set. References must describe the current version;
-   `scope_stale` means query the current source/scopes again. An apply that
-   passes `leases: [token]` must stay inside the held scopes; whole-file
-   replacement requires a lease covering the whole file. A caller's own leases
-   never refuse its edits. Renew the lease while working and release it when
-   finished. Defaults are 120 seconds, with a maximum of 600 seconds.
-   Renewing never changes the protected region. Replaying an acquisition after
-   any token has expired or been released returns `scope_expired`; a new
-   acquisition requires a new operation ID.
-6. Pass the returned `version` explicitly to `language`, `build`, `test` and
-   `run`. Concurrent edits advancing the worldline do not change that job's
-   input. Read `receipt` with the same operation ID after an interrupted write;
-   replaying identical input retrieves the recorded result without another edit.
-7. Successful execution returns `exports` with project-scoped digests, paths,
-   sizes and executable flags. Use `artifact` with project, digest, offset and
-   optional length to retrieve base64 chunks (at most 64 KiB each). Decode
-   them to a local file, continue at `next_offset` until `eof`, preserve the
-   executable flag, and deploy using the local machine's tools.
-
-Source checks leases in the same write transaction as publication. Their
-boundaries use source character identities, so disjoint edits can move a scope
-without invalidating its lease. Lease ranges returned by `scope` are relative
-to that response's current version. A lease whose anchors disappeared is
-invalid and must be released before acquiring a fresh analyzed range. Leases
-survive source restarts until expiry; a missing/expired token returns
-`scope_expired`. History-changing operations require other callers' explicit
-leases on that worldline to be released first; implicit leases guard only text
-edits. Forking remains available. A changed input after a
-refused operation uses a new operation ID.
-
-Leases live in local coordination metadata, outside worldline history, source
-versions and build cache keys. Acquiring or renewing a lease does not invalidate
+Locks live in local coordination metadata, outside worldline history, source
+versions and build cache keys. Acquiring a lock does not invalidate
 analysis or build results. Range edits reuse the source engine's incremental
 history; workers receive missing source objects and update their existing
 language sessions. Equal immutable inputs retain job deduplication and build
 cache reuse. `fresh` explicitly requests a clean build. Artifact grants remain
 project-scoped even when the content is shared internally.
 
-Analysis queries join queued or running computations whose per-stage demands
+Explicit analysis preparation can join queued or running computations whose per-stage demands
 cover their files, modules, contexts and requested facts. Sharing requires the
 same project inputs, stage graph, toolchains, execution budgets and result
 projection. Each caller retains its own wait ticket and query view; leaving
@@ -1297,13 +1229,27 @@ C/C++ file-scoped symbol queries evaluate the selected translation unit; headers
 select their owning translation units. Diagnostics and scope queries also honor
 their file scope. A fixed view records the computation's file scope and reports
 partial coverage when queried beyond it.
-Partial queries return a `continuation` containing a view ID and cursor; query
-parameters remain in the store. Send it to `language` with the project and optional budget
-overrides. Analysis resumes the view's recorded source version, profile and
-toolchains, preserving existing units in a newly published `next_view`. Query
-traversal with a larger budget reads the same view. Pagination cursors continue
-to address their original view.
-Unit and node budgets limit each batch. Completed units remain published when
+Revision-based semantic queries return details that fit the request's
+`read_max_bytes` limit. The encoded structured data and Markdown share that
+limit. Larger results return counts, coverage, and grouped selections. Pass a
+group's `select` object to the same tool to query its inclusive source anchor
+range against the recorded revision. Groups can narrow by path segment, source
+location, name, or compilation context.
+Overview Markdown shows the covered ranges that fit alongside the selections.
+Relation and impact details show calls as `caller → callee (path:line)` when
+the analysis recorded a source location. Impact uses each edge's own revision.
+Use the returned worldline, revision and configuration for a later query.
+The service selects the publication at request time using the effective analysis
+configuration and dependency revisions. An unpinned dependency uses the current
+revision. A publication that covers the requested
+facts and scope takes priority over a partial one.
+Set `export_all: true` on a symbol
+query to receive every matching record in a JSON artifact. The response's
+`artifact` gives the filename, download route, record count, and byte size. The
+artifact records the source revisions and coverage of the selected publication.
+Partial coverage reports which facts still require analysis. A cold query
+reports analysis status.
+Configured unit and node budgets limit each batch. Completed units remain published when
 either budget is exhausted; missing coverage identifies the deferred units and files.
 Continuing with the same unit budget advances the remaining work. Contributions
 already retained by the view are reused when they still match the installed
@@ -1314,14 +1260,12 @@ before the provider is ready. Completed units remain available; the interrupted
 session is retired and continuation resumes with the recorded inputs. The build's
 execution deadline remains a build failure.
 
-Authorized view reads renew a 24-hour pagination lease. Each worldline/profile's
-current view, active queries and computation results retain their contributions.
-During storage access, the gateway checks reclamation at most once per minute:
-expired query views are withdrawn, and older unrooted unit candidates are evicted
-under an 8 GiB shard budget. Shared shards and internal-stage checkpoints remain
-while referenced. A continuation can reconstruct an evicted candidate from its
-checkpoint. The gateway validates reuse against the snapshot and worker-reported inputs. Reclaimed
-views return `status=expired` with `code=view_expired`.
+The current publication for each worldline and configuration, active queries,
+and computation results retain their contributions. The gateway reclaims older
+views and unrooted candidates under the semantic storage budget. Shared shards
+and internal checkpoints remain while referenced. A query at a fixed source
+revision returns the applicable published facts or the preparation needed to
+restore them.
 
 Worker language sessions negotiate symbol, diagnostic, definition, and reference
 capabilities. Each hot directory retains a separate session for each stage.
@@ -1346,25 +1290,21 @@ return results for the selected source snapshot;
 source nodes retain only temporary scope descriptors and coordination anchors,
 not language-server sessions or complete semantic analysis results. Queries accept
 `selector: {"name": {"text": "render"}}` for symbol-prefix search and
-`selector: {"entity": {"symbol_id": "…", "context": "…"}}` for a selected
+`selector: {"entity": {"symbol_id": "sym42", "context": "ctx17"}}` for a selected
 declaration. A named definition/reference selector includes `name.path`; file
-filters use `scope.files`. Results include a published `view`; pass it on later queries to
-retain the same source and analysis inputs. Definitions, structured types and
+filters use `scope.files`. Use the returned source revision and configuration
+for later queries. Definitions, structured types and
 references belong to the selected symbol and compilation context. Returned
 source locations support navigation and edits.
 
-`symbol_id` is an opaque workspace identity retained while any stored shard refers
-to it. View leases, current views, active queries and reusable candidates keep
-those shards alive. After the last reference is collected, an entity selector
-using that ID returns `status: "expired"`, `code: "symbol_expired"`; select the
-declaration again by name to obtain its current ID. Unknown, unretained IDs use
-the same response. A retained ID may have no declaration in the selected view;
-that remains a normal query result. An expired view returns `view_expired` first.
+The workspace assigns short names to symbols, compilation contexts, types,
+units, relationships and snapshots. A declaration and its context can be
+selected using the short names returned in the result. Use its name or source
+location if the symbol or context is unavailable.
 
 Application types retain ordered `application_arguments`: type and declaration
-references, constant values and nested parameter packs. These references use
-the published view's IDs; `inspect` expands their types, counting shared type
-nodes once against the node budget.
+references, constant values and nested parameter packs. `inspect` expands their
+types and counts shared type nodes once.
 Generic signatures expose ordered `type_parameters`. Each parameter links its
 declaration, owning `binder` and position; nested templates retain the outer
 parameters they use. Parameter nodes distinguish type, value and template
@@ -1449,24 +1389,20 @@ resolution. Source locations in the result can be opened through the scope tool.
 Use `action: "relations"` with `relations: ["calls", "overrides", "aliases"]`,
 `direction: "outgoing" | "incoming" | "both"` and `depth` to traverse a selected
 declaration's graph. Results include `relations`, intermediate entity
-`items`, and linked references or declaration occurrences. `limit` and `cursor`
-page edges within the same view. `include: ["relations"]` also adds the graph to
+`items`, and linked references or declaration occurrences. `include: ["relations"]` adds the graph to
 an inspection. Node and time budgets bound traversal; exhaustion returns partial
 coverage so the query can be repeated with a larger budget.
 
-Use `action: "impact"` with a symbol selector and `depth` for potential change
-propagation. `changes: ["declaration"]` includes reference/type dependencies;
-`changes: ["body"]` follows callers and bindings through source/artifact mappings.
-Omitting `changes` includes both. The `impact` array separates semantic and
-behavior paths, retaining one shortest path per reached entity and category.
-Each step names evidence in the returned reference/relation records. Candidate
-edges mark a path tentative. The selector and scope select the starting entity;
-paths can cross contexts in the authorized view. `limit`/`cursor` page paths;
-budget exhaustion returns partial coverage. With `from_view` and `to_view`,
-impact classifies added/removed declarations and changes to declaration shape,
-metadata, relations and unit inputs. `inputs` reports changed analysis inputs,
-not a proven edit to one function body. Comparison results keep evidence and
-snapshot vectors separated by view, including paths for removed declarations.
+Use `action: "impact"` with `from` and `to` source revisions, such as `@12` and
+`@13`. When the session has a unique observation covering the target, `from`
+defaults to that observation. Omitting `to` uses the current visible revision.
+Set a symbol target and `depth` to trace a specific declaration. Use
+`changes: ["declaration"]` for reference and type dependencies or
+`changes: ["body"]` for callers, bindings, and source/artifact mappings.
+Omitting `changes` includes both. Each path identifies its source revision and
+the relevant reference or relationship. Paths for removed declarations use the
+earlier revision. If coverage is missing for either revision, follow the returned
+analysis preparation request and repeat the comparison.
 `comparison.reanalysis` reports changed direct inputs and observed dependencies
 for units present in both views. Producer channel values are compared across
 views, so unchanged outputs stop propagation. Missing producer evidence is
@@ -1482,9 +1418,8 @@ least doubled and grew by three or more. C++ declarations outside named modules
 use their defining file when it can be resolved uniquely.
 `comparison.degraded_types` reports existing parameter and return types that
 changed to a language's configured escape type, along with newly introduced
-unsafe casts recorded by its semantic provider. `limit` and `cursor` page the
-comparison results. Traversal shares the request budget. Both views remain pinned
-during the query.
+unsafe casts recorded by its semantic provider. Both publications remain pinned
+during the comparison.
 
 Configured stdio helpers use the `external` server entry. Its options contain
 `registration` (a provider description with its own `id`, helper adapter, roles,
@@ -1495,17 +1430,18 @@ units, recipes and emitted identities; `external` only selects the host
 transport. Commands use the same `${tool:name}` and `${tree}` expansion as
 built-in helpers. Helpers receive the existing open/update/units/evaluate/close
 JSON-line protocol and publish the common shard records. The `helper` key of
-`language schema` describes every message, parameter and result of that protocol. Registrations declare
+`GET /api/v1/analysis-schema` describes every message, parameter and result of that protocol. Registrations declare
 only the implemented `evaluate` operation; definition/reference queries consume
 its exported records. Their initialization configuration is interpreted by the
-helper. `language describe` with a project
-and optional configuration includes its configured registrations. Names cannot
+helper. Send `action: "describe"` to `POST /api/v1/projects/{project}/analysis`
+to include configured registrations for the selected project and profile. Names cannot
 shadow built-in providers, and one profile must give each registered name one
 contract. Declared ports participate in the same stage graph, input installation
 and channel-based reuse as built-in providers.
 
-`language` with `action: "schema"` returns JSON Schemas for the S7 request,
-result, shard and view records without starting a worker. The shared records
+`GET /api/v1/analysis-schema` returns the shard and helper schemas and the
+provider descriptions without starting a worker. MCP `tools/list` describes the
+inputs to symbol queries. The shared shard records
 describe structured types, occurrences, references, relations, diagnostics and
 unit-owned contributions. Native declaration keys include project, module,
 provider and identity domain; local declaration keys use source file/declaration
@@ -1527,10 +1463,8 @@ requests and uncovered files use immediate semantic extraction. Index worker
 counts follow the slot's parallel allocation.
 The running query
 actions are scopes, symbols, definitions, references, relations, diagnostics and inspect.
-Reference queries page uses of the selected symbol with `limit` and `cursor`;
-the cursor retains its view and query conditions. A source edit publishes a new
-view while an existing view continues to answer from its original inputs.
-`language` with `action: "describe"` returns registered provider descriptions;
+Reference queries read uses of the selected symbol at the requested revision.
+The project's analysis endpoint returns registered providers for `action: "describe"`;
 `provider: "clice"` selects one. Each description includes its configuration
 schema, typed input/output ports, languages, operations, exported facts, evaluation unit,
 update granularity and tool requirements. The `schema` response also includes
@@ -1599,12 +1533,12 @@ unit count must agree with the final build reply. Failure discards uncommitted
 staging. The final view selects committed contributions atomically; the build
 reply contains their count and coverage summary. Cancellation uses the request's correlated cancel message,
 stops the active evaluation and retains units already committed to storage.
-Queries accept `budget: {"milliseconds": 5000, "units": 100, "nodes": 20000}`
-to bound analysis time, source documents and returned semantic records. These
+For MCP `execute(prepare_analysis)`, `analysis.budget.milliseconds` limits the initial wait for a result to at most the server’s 15-second polling interval. A running reply includes the job’s retry arguments.
+Set the analysis execution budget in the configuration to bound preparation time,
+source documents, and published semantic records. These
 limits also account for clice's structured exports. Exceeding a document or
 record budget returns `resource_limit`; an unfinished unit contributes no
-records, while earlier committed units remain stored. On a fixed view, `nodes` bounds the returned symbols and type records, and exhausted traversal
-is reported as partial coverage.
+records, while earlier committed units remain stored.
 
 Executable mappings and prepared-tree environment bindings apply on workers.
 An analysis profile contains named `stages` and `outputs`. Each stage specifies
@@ -1636,7 +1570,8 @@ environment and output ownership tied to its configuration. `build_configuration
 sets the stage's execution defaults and server environment. Every participating
 configuration's process limits apply. The planner checks port types, output
 references and stage dependency cycles.
-`language` with `action: "plan"` returns the named analysis and preparation nodes,
+`POST /api/v1/projects/{project}/analysis` with `action: "plan"` returns the named
+analysis and preparation nodes,
 their input bindings, dependencies, output types and commands. Input bindings retain
 the producing configuration/task/output or stage/output reference; dependencies
 record execution order. Its optional `outputs` list selects
@@ -1679,7 +1614,7 @@ Fact ports also accept an analysis output from another project:
 ```json
 "native": [{
   "project": "native-lib",
-  "worldline": "release",
+  "worldline": "main",
   "configuration": "native",
   "output": "facts"
 }]
@@ -1781,16 +1716,19 @@ a diagnostic, since its native function may come from a prebuilt library;
 competing definitions remain candidates. Artifact bindings are evaluated
 separately and stay unchanged.
 
+For MCP preparation, pass the profile as `analysis.configuration`. Projects
+can select it with `default_analysis_configuration`. Otherwise the service
+selects `main` when present, or the sole configured profile.
+
 Project `analysis_defaults`, profile `defaults`, then stage `execution` supply
-execution settings in that order. `fact_limit` and `relation_depth` control the
-query defaults. `execution` contains `requires` (tools/platform), `limits`
+execution settings in that order. `relation_depth` controls how far relationship
+queries traverse by default. `execution` contains `requires` (tools/platform), `limits`
 (timeout, retained output, memory and CPU), and `budget` (milliseconds, units,
 nodes). Required tools accumulate; platform selections use the nearest setting
 and must satisfy the bound build's requirements. Build limits also cap stage
 process limits. Request budgets can only tighten the configured budget for each
 selected stage. Plan nodes report effective execution settings and their field
-`origins`. Query defaults are stored in the published view and retained across
-pages. Scheduling order, execution budgets and process limits are excluded from
+`origins`. Scheduling order, execution budgets and process limits are excluded from
 the stage's semantic recipe.
 
 Stages execute in dependency order against one pinned source version. Each stage
@@ -1945,7 +1883,7 @@ cache because a document version cannot identify changes to its dependencies. A
 later query can observe diagnostics received in the background.
 Invalid symbol selections return `invalid_record` without restarting the server.
 
-`build` with `fresh: true` bypasses cached and in-flight results, retires the
+`execute` with `operation: "build"` and `fresh: true` bypasses cached and in-flight results, retires the
 selected directory's stage sessions, and recreates that working directory
 from the source snapshot before running the build. Shared dependency caches
 remain available. Builds without `fresh` preserve generated outputs for incremental
@@ -1953,16 +1891,9 @@ execution. A clean build detaches its old directory under the store lock and
 deletes it after releasing that lock. Worker startup reclaims detached directories
 left by an interrupted deletion.
 
-To commit a formatter or generator's source changes, pass
-`capture_worktree_changes: ["src", "include/generated.h"]` and a stable
-`operation_id` to `build`, `test`, or `run`. The Worker starts from the selected
-snapshot and captures files under those paths after successful execution.
-Configured build directories, tool metadata and links are excluded. The
-Gateway publishes one Worldline contribution and returns `worktree_commit`.
-The same request and operation ID retrieve the receipt without running the
-command again. If a captured source file changed since execution began, the
-result includes `worktree_error_code` and the contribution is rejected. Use
-Worldline history to identify the contribution for `reverse`.
+Execution never writes source. To commit a formatter or generator's output,
+read the generated files from the operation's `exports` and write them with
+`source_edit`.
 
 The Console exposes component-specific editors. Local executable versions,
 behavioral acceptance, and remaining deployment limits are recorded once in the
@@ -1978,23 +1909,39 @@ when moving a channel. Tags cannot be replaced, and names cannot change kind.
 A stale channel update returns `stale_reference`.
 
 Each attestation has `kind` (`build`, `test`, or `review`), `receipt` (empty when
-there is no linked receipt), and a nonempty `conclusion`. These are statements by
-the authenticated caller; recording one does not execute a build or test.
-The result includes `references`, with actor, intent, selected version, creation
-time, operation ID, current/previous receipt and a monotonic sequence. Pointer
-updates and their operation bindings commit together without changing source
-history. Replaying identical input or requesting `receipt` with the original
-operation ID recovers the original selection even after a channel moves.
+there is no linked receipt), and a nonempty `conclusion`. The checkpoint stores
+the supplied statements. The result includes `references` with intent, selected
+version, creation time, operation ID, current and previous receipts, and a
+monotonic sequence. Pointer updates and their operation bindings commit together
+without changing source history. Replaying identical input or requesting `receipt`
+with the original operation ID recovers the selection even after a channel moves.
 
 `references` lists the current names; `reference_history` lists their append-only
-change records. Both page by numeric `after` sequence and `limit`, with
+change records and accepts a `name` to select one reference. Both page by numeric `after` sequence and `limit`, with
 `truncated` indicating more results. Names are scoped to the selected worldline.
-`inspect`, `read`, `compare`, `fork`, and `history`, plus build/test/run version
-inputs, accept `@name` or a bare name. Execution resolves a channel once before
+Version inputs for `source_read`, `source_diff`, `worldline`, and `execute`
+accept `@name` or a bare checkpoint name. Execution resolves a channel once before
 scheduling its fixed source input. Internal source snapshots are local derived
 state: `identity` reports their digest as `state_snapshot` and their coverage as
 `snapshot_events`, and a node opened with its rebuild flag replays the archive
 instead of trusting them.
+
+MCP replies carry one text block for the model and a `structuredContent`
+object for clients. Source reads number the displayed lines, and revision
+comparisons show a unified text diff when the changed text fits the read limit.
+The structured source text preserves the original bytes. Use it for local
+delivery and use the original text when submitting replacements.
+
+`source_search` searches literal text in the selected revision. Set `regex: true`
+to match an RE2 expression within each source line. Both modes work with path,
+glob, and line filters. Set `export_all: true` to get the matching lines in a
+JSON artifact. The response gives the revision, selection, number of searched
+files, and match count. The artifact uses that same revision even when a
+worldline advances during the search.
+
+An MCP `execute` call can return `running` with progress and fixed retry
+arguments. The scheduler keeps the job after the response. Pass those
+arguments to read its result or add `cancel: true` to stop the job.
 
 ## Concurrency budget
 
@@ -2076,7 +2023,7 @@ the SQLite file sizes for the workspace's projects. These figures describe
 the fixture workload.
 
 The first field-declared MCP writer derived JSON field names and presence rules from
-the response's C++ member types. It writes the envelope and the dynamic
+the response's C++ member types. It writes the JSON-RPC wrapper and the dynamic
 result in one pass. A single-core Clang 23 `-O3` microbenchmark compared
 serialization of the same synthetic results. It checked byte equality
 against the previous writer before timing.
@@ -2172,11 +2119,11 @@ and source history; `src/worker/` executes build and analysis tasks. Shared doma
 in `src/model/`, execution helpers in `src/core/`, and I/O and platform providers
 in `src/io/` and `src/platform/`. Tests live in `tests/`.
 
-Development rules are in [AGENTS.md](AGENTS.md). Clients that sync files, such as `fug`,
-use `POST /api/v1/projects/{project}/worldline`.
-The route uses `tools::worldline::input` from `src/gateway/tools.cppm`.
+Development rules are in [AGENTS.md](AGENTS.md). Clients that sync files
+use `POST /api/v1/projects/{project}/source`.
+The route uses `tools::source_operations::input` from `src/gateway/source.cppm`.
 
-Debug and Release builds, service test suites, and CLI Worker connections
+Debug and Release builds, service test suites, and Worker connections
 have passed locally on Linux and Windows. Hosted budget control operates on
 existing instances. Deployments provision hosts and set whole-container memory
 limits.
@@ -2227,7 +2174,6 @@ and size match, including after a fresh build. Members
 can read chunks through `GET /api/v1/projects/{project}/exports/{digest}` with
 `offset` and `length` (at most 4 MiB). A project must have received a result for
 that object, including a shared cache result, before this route serves it.
-`fug` downloads and verifies these files under its ignored local state directory.
 
 Worker step output also goes to asynchronous log files outside the build tree.
 Steps with a truncated inline summary or more than 8 KiB of output return a
@@ -2241,8 +2187,7 @@ process exit status or its captured inline output.
 A transfer or project download-grant failure after execution sets that file's
 `delivery_error`. The completed steps, diagnostics, and exit status remain in
 the result. Results with transfer errors are excluded from new result-cache
-entries. `fug` preserves these errors without issuing another download for the
-unavailable file.
+entries.
 
 Remote artifact and log objects expire after seven days without use. Collection
 also targets 20 GiB of stored objects, oldest first, while protecting objects
@@ -2252,5 +2197,4 @@ the gateway collects on delivery and download activity at that interval.
 Interrupted partial uploads and capture scratch directories expire after a day.
 Project grants are removed with their content objects. If an object expires
 while its computation result is still cached, the next call reports the delivery
-error and invalidates that result; a later call can compute it again. Local
-files already downloaded by `fug` are retained until the user removes them.
+error and invalidates that result; a later call can compute it again.

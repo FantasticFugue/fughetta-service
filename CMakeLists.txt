@@ -23,6 +23,16 @@ endif()
 # A subproject builds the layers its parent links, not this test tree.
 
 option(FUGHETTA_BUILD_TESTS "Build the testing tree" ${PROJECT_IS_TOP_LEVEL})
+option(FUGHETTA_ENABLE_DEVICE_ENROLLMENT "Build the native device enrollment client and administration endpoint" ON)
+option(FUGHETTA_ENABLE_SOAK "Register the Release long-running replay tests" OFF)
+option(FUGHETTA_ENABLE_FUZZING "Build the Clang decoder fuzz targets" OFF)
+if(FUGHETTA_ENABLE_FUZZING)
+  if(NOT FUGHETTA_BUILD_TESTS OR NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang" OR CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+    message(FATAL_ERROR "FUGHETTA_ENABLE_FUZZING requires tests and the Clang GNU-style driver")
+  endif()
+  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fsanitize=fuzzer-no-link,address,undefined>)
+  add_link_options(-fsanitize=fuzzer-no-link,address,undefined)
+endif()
 # Benchmarks build by default in this tree, so they stay inside the compile
 # safety net; a parent project never builds them.
 option(FUGHETTA_BUILD_BENCHMARKS "Build benchmarks" ${PROJECT_IS_TOP_LEVEL})
@@ -52,9 +62,18 @@ include(cmake/modules.cmake)
 add_layer(service)
 add_modules(service service gateway source worker runtime hostrole)
 add_implementation(service host ${HOST_SERVICE})
-target_link_libraries(service PUBLIC gateway source worker PRIVATE host_executor argparse::argparse)
+if(FUGHETTA_ENABLE_DEVICE_ENROLLMENT)
+  add_modules(service service pairing reverse)
+  add_implementation(service service ${DEVICE_ADMIN})
+  target_compile_definitions(service PRIVATE FUGHETTA_ENABLE_DEVICE_ENROLLMENT)
+  target_compile_definitions(session PRIVATE FUGHETTA_ENABLE_DEVICE_ENROLLMENT)
+endif()
+target_link_libraries(service PUBLIC gateway source worker PRIVATE host argparse::argparse)
 add_executable(fughetta-service src/fughetta-service.cpp)
 target_link_libraries(fughetta-service PRIVATE service argparse::argparse)
+if(FUGHETTA_ENABLE_DEVICE_ENROLLMENT)
+  target_compile_definitions(fughetta-service PRIVATE FUGHETTA_ENABLE_DEVICE_ENROLLMENT)
+endif()
 
 ## Installation
 #

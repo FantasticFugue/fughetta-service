@@ -3,6 +3,7 @@
         "ada-url",
         "argparse",
         {"name": "libzip", "default-features": false},
+        "re2",
         "roaring",
         "c-ares",
         "asio",

@@ -31,7 +31,7 @@ endfunction()
 
 # core: the execution model, wire codecs and runtime constants
 add_layer(core)
-add_modules(core core async coroutine fields meta constants utility mpmc value json xml)
+add_modules(core core async coroutine difference fields meta constants mnemonic number utility mpmc value json xml)
 
 # platform: operating system providers
 add_layer(platform)
@@ -59,7 +59,7 @@ add_implementation(toolchain toolchain generator)
 # languages: the analysis interface (evaluation, lsp) and the knowledge of each
 # language — compiler frontends, VM metadata and cross-language bindings.
 add_layer(languages)
-add_modules(languages languages bridge clice clr csharp evaluation fsharp helper jni jvm kmetadata kotlin llvm lsp
+add_modules(languages languages bridge clice clr csharp evaluation fsharp helper jni jvm jvmclass kmetadata kotlin llvm lsp
   pinvoke pybind ruff rust scala syntax ty typescript)
 
 # session: the facet registries that aggregate toolchains and languages (build,
@@ -72,12 +72,12 @@ add_implementation(session session planning analysis impact comparison reanalysi
 
 # gateway
 add_layer(gateway)
-add_modules(gateway gateway fleet front mcp settings tool publication toolbase worldlines dispatch queries tools registry client keyring templates enrollment publiccache)
+add_modules(gateway gateway fleet front mcp markdown overview settings tool publication toolbase source dispatch queries tools registry client keyring templates enrollment publiccache)
 add_implementation(gateway gateway exchange routes broadcast backlog pairing)
 
 # source
 add_layer(source)
-add_modules(source source server storage kernel nodestore engineapi nodestate engine package)
+add_modules(source source server storage kernel nodestore engineapi nodestate engine package linepattern)
 add_implementation(source source database objects history coordination worldstate)
 
 # worker
@@ -85,10 +85,10 @@ add_layer(worker)
 add_modules(worker worker executor dependencies backend sibling)
 
 # Host Executor protocol, journal, and platform provisioner.
-add_layer(host_executor)
-add_modules(host_executor host api journal operation ${HOST_MODULES})
-target_link_libraries(host_executor PUBLIC session PRIVATE gateway ${HOST_LIBRARIES})
-target_link_options(host_executor INTERFACE ${HOST_LINK_OPTIONS})
+add_layer(host)
+add_modules(host host api journal operation ${HOST_MODULES})
+target_link_libraries(host PUBLIC session PRIVATE gateway ${HOST_LIBRARIES})
+target_link_options(host INTERFACE ${HOST_LINK_OPTIONS})
 
 ## Platform provider
 #
@@ -115,5 +115,5 @@ target_link_libraries(languages PUBLIC model PRIVATE ada::ada libzip::zip unoffi
   tree-sitter-kotlin tree-sitter-java tree-sitter-c-sharp tree-sitter-scala tree-sitter-fsharp tree-sitter-fsharp-signature)
 target_link_libraries(session PUBLIC model toolchain languages PRIVATE unofficial::sqlite3::sqlite3)
 target_link_libraries(gateway PUBLIC session PRIVATE unofficial-sodium::sodium)
-target_link_libraries(source PUBLIC session PRIVATE unofficial::sqlite3::sqlite3 roaring::roaring)
+target_link_libraries(source PUBLIC session PRIVATE unofficial::sqlite3::sqlite3 roaring::roaring re2::re2)
 target_link_libraries(worker PUBLIC session)

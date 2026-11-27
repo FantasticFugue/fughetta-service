@@ -5,6 +5,11 @@ import source;
 import worker;
 import signals;
 import hostrole;
+#if defined(FUGHETTA_ENABLE_DEVICE_ENROLLMENT)
+import pairing;
+import configuration;
+import json;
+#endif
 
 int application(int argc, char** argv) {
     if (argc == 2 && std::string_view{argv[1]} == "--help") {
@@ -13,11 +18,29 @@ int application(int argc, char** argv) {
                      "       fughetta-service worker run --config PATH\n"
                      "       fughetta-service public-cache-fill CONFIG DIRECTORY KEY [KEY ...]\n"
                      "       fughetta-service --role host [config.json]\n"
+#if defined(FUGHETTA_ENABLE_DEVICE_ENROLLMENT)
+                     "       fughetta-service pair start|status CONFIG_PATH\n"
+#endif
                      "Starts the gateway, source, and workers with the configured runtime budget.\n";
         return 0;
     }
     if (argc > 1 && std::string_view{argv[1]} == "public-cache-fill")
         return fill_public_cache(argc - 1, argv + 1);
+#if defined(FUGHETTA_ENABLE_DEVICE_ENROLLMENT)
+    if (argc > 1 && std::string_view{argv[1]} == "pair") {
+        if (argc != 4 || (std::string_view{argv[2]} != "start" && std::string_view{argv[2]} != "status"))
+            throw std::invalid_argument("Usage: fughetta-service pair start|status CONFIG_PATH");
+        const auto doc = config::load(argv[3]);
+        if (!doc.enrollment)
+            throw std::invalid_argument("Device enrollment is not configured on this instance");
+        auto reply = pairing::admin_request(std::filesystem::path{doc.server.storage} / "device", argv[2]);
+        auto status = json::read<json::object>(reply);
+        if (!status)
+            throw std::runtime_error("Invalid response from the device administration endpoint");
+        std::cout << reply << '\n';
+        return status->get("state").value_or(nullptr) == json::value{"error"} ? 1 : 0;
+    }
+#endif
     if (argc > 1 && std::string_view{argv[1]} == "worker")
         return worker_cli(argc - 1, argv + 1);
     if (argc > 2 && std::string_view{argv[1]} == "--role") {

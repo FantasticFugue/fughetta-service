@@ -20,6 +20,7 @@ int main() {
     "producers_consumers"_test = [] {
         constexpr unsigned producers = 4, consumers = 4, count = 100000;
         concurrent::queue<unsigned, 64> queue;
+        // NOLINTNEXTLINE(bugprone-implicit-widening-of-multiplication-result): bounded constant cannot overflow
         std::vector<std::atomic<unsigned>> seen(producers * count);
         std::atomic<unsigned> finished{0}, consumed{0}, invalid{0};
         std::barrier start{producers + consumers};
