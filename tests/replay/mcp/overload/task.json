@@ -1,0 +1,82 @@
+{
+  "id": "R7",
+  "phase": 5,
+  "status": "tools_missing",
+  "prompt": "Implement closed_length in report.cpp as its comment describes, by calling the geo::length overload that accepts options. Do not change any other file. Then run the test operation once. Return only a JSON object with keys tests (passed or failed) and runs (how many times you ran an operation).",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "tests": {
+        "type": "string",
+        "enum": [
+          "passed",
+          "failed"
+        ]
+      },
+      "runs": {
+        "type": "integer"
+      }
+    },
+    "required": [
+      "tests",
+      "runs"
+    ],
+    "additionalProperties": false
+  },
+  "judge": {
+    "/tests": {
+      "equals": "passed",
+      "concluded": "test"
+    },
+    "/runs": {
+      "equals": 1,
+      "counts": "run"
+    }
+  },
+  "arms": {
+    "fughetta": {
+      "tools": [
+        "symbol",
+        "read",
+        "edit",
+        "run"
+      ],
+      "required": [
+        "symbol"
+      ]
+    },
+    "control": {
+      "tools": [
+        "grep",
+        "read",
+        "edit",
+        "run"
+      ],
+      "operations": {
+        "build": "c++ -std=c++23",
+        "test": "./report --self-test"
+      },
+      "context": "Operations on this machine: build runs `c++ -std=c++23 -Wall -Wextra -Werror main.cpp geometry.cpp report.cpp -o report`; test runs build and then `./report --self-test`. Running an operation once means running its commands once."
+    }
+  },
+  "project": "project",
+  "config": "project.json",
+  "trajectories": [
+    {
+      "arm": "control",
+      "file": "trajectories/control.codex.jsonl",
+      "model": "gpt-6.2-sol",
+      "reasoning": "low",
+      "recorded": "2026-11-28",
+      "surface": "host",
+      "passed": true,
+      "baseline": {
+        "calls": 4,
+        "failed_calls": 0,
+        "input_tokens": 103621,
+        "cached_input_tokens": 76928,
+        "output_tokens": 205
+      }
+    }
+  ]
+}

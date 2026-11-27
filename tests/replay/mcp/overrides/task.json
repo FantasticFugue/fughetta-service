@@ -1,0 +1,82 @@
+{
+  "id": "R8",
+  "phase": 5,
+  "status": "tools_missing",
+  "prompt": "Find every override of Shape::area, including indirect overrides and overrides in templates, and every call site whose callee resolves to Shape::area, that is, a call through a Shape pointer or reference. Calls on an object of a derived type and qualified calls such as Square::area() do not count. Do not modify any file. Return only a JSON object with keys overrides (qualified names such as Circle::area, sorted) and calls (path:line of each call site, one entry per line, sorted).",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "overrides": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "calls": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      }
+    },
+    "required": [
+      "overrides",
+      "calls"
+    ],
+    "additionalProperties": false
+  },
+  "judge": {
+    "/overrides": {
+      "equals": [
+        "Circle::area",
+        "Scaled::area",
+        "Square::area",
+        "Tile::area"
+      ]
+    },
+    "/calls": {
+      "equals": [
+        "canvas.cpp:13",
+        "canvas.cpp:7",
+        "plot.cpp:11"
+      ]
+    }
+  },
+  "arms": {
+    "fughetta": {
+      "tools": [
+        "usages",
+        "read"
+      ],
+      "required": [
+        "usages"
+      ]
+    },
+    "control": {
+      "tools": [
+        "grep",
+        "read"
+      ]
+    }
+  },
+  "project": "project",
+  "config": "project.json",
+  "trajectories": [
+    {
+      "arm": "control",
+      "file": "trajectories/control.codex.jsonl",
+      "model": "gpt-6.2-sol",
+      "reasoning": "low",
+      "recorded": "2026-11-28",
+      "surface": "host",
+      "passed": false,
+      "baseline": {
+        "calls": 2,
+        "failed_calls": 0,
+        "input_tokens": 77057,
+        "cached_input_tokens": 49920,
+        "output_tokens": 253
+      }
+    }
+  ]
+}

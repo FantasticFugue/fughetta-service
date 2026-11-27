@@ -87,12 +87,40 @@ The opt-in `FUGHETTA_ENABLE_SOAK` Release tests write per-round samples to
 `FUGHETTA_ENABLE_FUZZING` builds `fuzz-mcp`, `fuzz-event`, and `fuzz-causal`
 with Clang. Their seed inputs are in `tests/fuzz/corpus`.
 
-For a paired Agent run, pass the experiment directory to
-`mcp-replay-test <directory> experiment`. The `experiment.json` manifest and
-the first record of each of `basic.jsonl` and `fughetta.jsonl` specify the same
-`model`, `task`, and `completion_condition`. Each transcript includes the
-provider-reported `input_tokens` per call, inclusive of cached input that
-entered context, and ends with a `completed` boolean.
+Each directory in `tests/replay/mcp` that holds a `task.json` is a replay task:
+a fixed project, the prompt, the answer schema, and a judge that maps JSON
+Pointers into the answer to `equals`, `pattern` or `at_least` expectations.
+Four expectations check the answer against the run itself: `observed` requires
+the answered value to appear in a recorded tool result, `computed` requires it
+to appear in the output of a shell command run beside Fughetta, `counts`
+requires the answered number to equal the completed calls of the named tool,
+and `concluded` requires the answered outcome to match the last run of the
+named target, including runs read back through `wait_for` or `query` by job.
+Values match as whole tokens, so a size of 1 is not found inside 1024. With
+`observed`, `after` limits the search to results of the named tool's last
+completed call and later calls. For an array of names, `distinct` requires that
+many different names, each in a tool result, and `assigned` requires each to be
+in the task of a different subagent: a Codex `spawn_agent` prompt, or what a
+trace's child handle sent and received; `among` requires a value to be one of the
+names at another pointer. A host arm's `operations` map each target to the command text
+that marks a shell command as a run of it; one command counts as one run and
+its exit code concludes every target it ran. Each arm lists the tools it may
+call, and `shell` lets it run shell commands beside them; a call outside them
+fails the run, and on the host native file edits count as calls. A trace header
+names the surface it was recorded on; a trace on the `specified` surface must keep to the Fughetta arm's tools and complete its
+required ones.
+A task whose tools exist has a `trace.jsonl` whose last row,
+`{"direction":"answer","body":...}`, is judged when the trace replays. The
+`fixture` header may name a directory instead of a path map. Model runs happen
+by hand at phase exits: `mcp-replay-test <task> prompt <output> [fughetta|control]`
+writes `task.txt` (the prompt plus the arm's `context`) and `schema.json` for
+`codex exec --json`, and the event stream is stored under the task's
+`trajectories` with the judgment it received. `mcp-replay-test tests/replay/mcp summary`
+(CTest `system.replay.tasks`) validates all tasks, measures each stored
+trajectory (calls, failed calls, input, cached input and output tokens, judge
+outcome), checks recorded baselines, writes `replay-summary.json` to the
+build directory, and fails when a trajectory is judged differently from its
+record. CTest never contacts a model.
 
 The debug preset builds with address and undefined-behavior sanitizers.
 `CLANG_SANITIZER` selects the sanitizers, with their matching runtimes, and

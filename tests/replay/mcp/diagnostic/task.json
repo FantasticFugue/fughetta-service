@@ -1,0 +1,46 @@
+{
+  "id": "R4",
+  "phase": 4,
+  "status": "tools_missing",
+  "prompt": "The report project no longer builds. Run the build, fix the cause named by the compiler diagnostic without changing the intended behavior, and run the sample operation. Return only a JSON object with keys file (the path you changed) and output (the exact text the sample operation printed, without the trailing newline).",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "file": {
+        "type": "string"
+      },
+      "output": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "file",
+      "output"
+    ],
+    "additionalProperties": false
+  },
+  "judge": {
+    "/file": {
+      "equals": "summary.cpp"
+    },
+    "/output": {
+      "equals": "count=2 total=5.000000",
+      "observed": true
+    }
+  },
+  "arms": {
+    "fughetta": {
+      "tools": [
+        "read",
+        "edit",
+        "run"
+      ],
+      "required": [
+        "run",
+        "edit"
+      ]
+    }
+  },
+  "project": "project",
+  "config": "project.json"
+}

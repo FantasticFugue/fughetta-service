@@ -1,0 +1,83 @@
+{
+  "id": "R9",
+  "phase": 5,
+  "status": "tools_missing",
+  "prompt": "parse_count(std::string_view) in parse.hpp will return std::optional<int> instead of int. Before editing anything, list every call site of that function that must be revisited and the test operations that must be rerun afterwards. legacy::parse_count keeps its signature. Do not modify any file. Return only a JSON object with keys calls (path:line of each call site, one entry per line, sorted) and tests (names of the test operations, sorted).",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "calls": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "tests": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      }
+    },
+    "required": [
+      "calls",
+      "tests"
+    ],
+    "additionalProperties": false
+  },
+  "judge": {
+    "/calls": {
+      "equals": [
+        "config.cpp:5",
+        "inventory.cpp:8",
+        "parse.cpp:18",
+        "tests.cpp:8"
+      ]
+    },
+    "/tests": {
+      "equals": [
+        "test-config",
+        "test-inventory",
+        "test-parse"
+      ]
+    }
+  },
+  "arms": {
+    "fughetta": {
+      "tools": [
+        "impact",
+        "read"
+      ],
+      "required": [
+        "impact"
+      ]
+    },
+    "control": {
+      "tools": [
+        "grep",
+        "read"
+      ],
+      "context": "The project defines these operations: build runs `c++ -std=c++23 -Wall -Wextra -Werror main.cpp parse.cpp config.cpp inventory.cpp format.cpp tests.cpp -o app`; test-parse runs `./app --self-test parse`; test-config runs `./app --self-test config`; test-inventory runs `./app --self-test inventory`; test-format runs `./app --self-test format`."
+    }
+  },
+  "project": "project",
+  "config": "project.json",
+  "trajectories": [
+    {
+      "arm": "control",
+      "file": "trajectories/control.codex.jsonl",
+      "model": "gpt-6.2-sol",
+      "reasoning": "low",
+      "recorded": "2026-11-28",
+      "surface": "host",
+      "passed": false,
+      "baseline": {
+        "calls": 2,
+        "failed_calls": 0,
+        "input_tokens": 76831,
+        "cached_input_tokens": 50432,
+        "output_tokens": 204
+      }
+    }
+  ]
+}

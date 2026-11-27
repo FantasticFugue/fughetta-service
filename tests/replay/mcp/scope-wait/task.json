@@ -1,0 +1,50 @@
+{
+  "id": "R10",
+  "phase": 3,
+  "status": "tools_missing",
+  "prompt": "Two agents work on the mainline. The first changes the hit weight in score from 10 to 12 and keeps working. The second changes the miss penalty in the same function from 5 to 4: it receives scope_conflict, inspects the lock, waits for it with wait_for, and then writes its change. Finally run the sample operation. Return only a JSON object with keys conflict (the error code the second agent received) and output (the exact text the sample operation printed, without the trailing newline).",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "conflict": {
+        "type": "string"
+      },
+      "output": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "conflict",
+      "output"
+    ],
+    "additionalProperties": false
+  },
+  "judge": {
+    "/conflict": {
+      "equals": "scope_conflict",
+      "observed": true
+    },
+    "/output": {
+      "equals": "28",
+      "observed": true
+    }
+  },
+  "arms": {
+    "fughetta": {
+      "tools": [
+        "read",
+        "edit",
+        "wait_for",
+        "query",
+        "run"
+      ],
+      "required": [
+        "edit",
+        "wait_for",
+        "query"
+      ]
+    }
+  },
+  "project": "project",
+  "config": "project.json"
+}

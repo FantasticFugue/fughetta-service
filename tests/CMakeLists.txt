@@ -139,6 +139,7 @@ function(add_replay NAME TARGET)
 endfunction()
 
 add_replay(system.replay.tokenizer mcp-replay-test "${REPLAY_ROOT}" tokens)
+add_replay(system.replay.tasks mcp-replay-test "${REPLAY_ROOT}/mcp" summary)
 file(GLOB MCP_TRACES CONFIGURE_DEPENDS "${REPLAY_ROOT}/mcp/*/trace.jsonl")
 foreach(TRACE IN LISTS MCP_TRACES)
   cmake_path(GET TRACE PARENT_PATH DIRECTORY)

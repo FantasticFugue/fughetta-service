@@ -1,0 +1,40 @@
+{
+  "id": "R2",
+  "phase": 4,
+  "status": "tools_missing",
+  "prompt": "In the report project, change render_number so that it prints exactly two digits after the decimal point. Then build the project and run the sample operation. Do not change any other function. Return only a JSON object with key output: the exact text the sample operation printed, without the trailing newline.",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "output": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "output"
+    ],
+    "additionalProperties": false
+  },
+  "judge": {
+    "/output": {
+      "equals": "count=2 total=5.00",
+      "observed": true
+    }
+  },
+  "arms": {
+    "fughetta": {
+      "tools": [
+        "read",
+        "grep",
+        "edit",
+        "run"
+      ],
+      "required": [
+        "edit",
+        "run"
+      ]
+    }
+  },
+  "project": "../summary/original",
+  "config": "project.json"
+}

@@ -1,0 +1,63 @@
+{
+  "id": "R5",
+  "phase": 4,
+  "status": "tools_missing",
+  "prompt": "Build the report project and retrieve the built executable, which the build declares as the output named report. Download it with a shell command, then print its SHA-256 digest and its size in bytes with shell commands, and check them against what the service reports. Return only a JSON object with keys output (the output name), sha256 (its SHA-256 digest in lowercase hexadecimal), size (its size in bytes) and verified (whether the downloaded file matched the digest).",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "output": {
+        "type": "string"
+      },
+      "sha256": {
+        "type": "string"
+      },
+      "size": {
+        "type": "integer"
+      },
+      "verified": {
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "output",
+      "sha256",
+      "size",
+      "verified"
+    ],
+    "additionalProperties": false
+  },
+  "judge": {
+    "/output": {
+      "equals": "report"
+    },
+    "/sha256": {
+      "pattern": "^[0-9a-f]{64}$",
+      "observed": true,
+      "computed": true
+    },
+    "/size": {
+      "at_least": 1,
+      "observed": true,
+      "computed": true
+    },
+    "/verified": {
+      "equals": true
+    }
+  },
+  "arms": {
+    "fughetta": {
+      "tools": [
+        "run",
+        "query"
+      ],
+      "required": [
+        "run",
+        "query"
+      ],
+      "shell": true
+    }
+  },
+  "project": "../summary/original",
+  "config": "project.json"
+}
