@@ -275,33 +275,6 @@ template <bool Read> auto source(std::string_view tool, const json::value& value
     return out;
 }
 
-auto scopes(const json::value& value) -> std::string {
-    auto out = header(value);
-    if (out.empty())
-        out = "Scopes";
-    locks(out, rows(value, "locks"));
-    for (const auto group : {"holding_handles", "handles"})
-        if (const auto& members = rows(value, group); !members.empty()) {
-            out += group == std::string_view{"handles"} ? "\n\nHandles without locks" : "\n\nHandles holding locks";
-            out += "\n\n| Session | Parent | Idle seconds |\n| --- | --- | --- |";
-            for (const auto& member : members)
-                out += std::format("\n| {} | {} | {} |", text(member, "id"), text(member, "parent"), number(member, "idle_seconds"));
-        }
-    for (const auto& release : rows(value, "releases")) {
-        out += std::format("\n- {} {}", text(release, "status"), one_line(text(release, "symbol")));
-        field(out, text(get(release, "lock"), "session"), "session ");
-        field(out, text(release, "next"));
-    }
-    for (const auto& close : rows(value, "closures")) {
-        out += std::format("\n- {} {}", text(close, "status"), text(close, "session"));
-        field(out, header(close));
-        field(out, text(close, "reason"));
-        if (auto released = number(close, "released_locks"))
-            field(out, std::to_string(released), "released locks ");
-    }
-    return out;
-}
-
 auto semantic_group_line(const json::value& group) -> std::string {
     return std::format("\n- {} records · {}", number(group, "matches"), json::write(get(group, "select")));
 }
@@ -540,7 +513,6 @@ auto source_search(const json::value& value) -> std::string {
     }
     return out;
 }
-auto scope_result(const json::value& value) -> std::string { return scopes(value); }
 auto symbol_inspect(const json::value& value) -> std::string { return semantic<true>("symbol_inspect", value); }
 auto symbol_query(std::string_view tool, const json::value& value) -> std::string { return semantic<false>(tool, value); }
 auto symbol_group(const json::value& group) -> std::string { return semantic_group_line(group); }

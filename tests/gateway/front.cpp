@@ -38,6 +38,7 @@ struct answer {
     std::string body;
     std::string content_type;
     std::string allow_origin;
+    std::string session;
 };
 
 // NOLINTBEGIN(readability-identifier-naming): RFC 9110 method names
@@ -86,7 +87,8 @@ struct harness {
         auto got = co_await http::coroutine::fetch(client, std::move(req), std::string_view{body});
         s.close();
         co_return answer{got.head.status, std::string{got.text()}, std::string{http::find_header(got.head.fields, "content-type").value_or("")},
-                         std::string{http::find_header(got.head.fields, "access-control-allow-origin").value_or("")}};
+                         std::string{http::find_header(got.head.fields, "access-control-allow-origin").value_or("")},
+                         std::string{http::find_header(got.head.fields, "mcp-session-id").value_or("")}};
     }
 
     auto save(ctx& io, std::string path, std::string_view value, std::vector<http::header> fields = {}) -> coroutine::task<answer> {
@@ -103,9 +105,19 @@ struct harness {
     }
 };
 
+// A tools/call as the agent plugin sends it: the project, agent and operation number move from the arguments to `_meta`.
 auto call(std::string_view tool, std::string_view args, std::string_view meta = "") -> std::string {
-    return std::format(R"({{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"{}","arguments":{}{}}}}})", tool, args,
-                       meta.empty() ? "" : std::format(R"(,"_meta":{})", meta));
+    auto arguments = json::read<json::value>(args).value();
+    auto supplied = meta.empty() ? json::object{} : json::read<json::value>(meta).value().to_object().value();
+    if (auto* fields = std::get_if<json::object>(&arguments.data))
+        for (auto [key, name] : {std::pair{"project", "fughetta/project"}, std::pair{"agent", "fughetta/agent"}, std::pair{"parent", "fughetta/parent"},
+                                 std::pair{"operation_id", "fughetta/operation"}})
+            if (auto found = fields->find(key); found != fields->end()) {
+                supplied[name] = found->second;
+                fields->erase(found);
+            }
+    return std::format(R"({{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"{}","arguments":{},"_meta":{}}}}})", tool, json::write(arguments),
+                       json::write(supplied));
 }
 
 auto tool_result(std::string_view body) -> mcp::tool_result {
@@ -134,54 +146,81 @@ auto exercise_project_mcp(harness& h, ctx& io, const std::string& endpoint) -> c
         expect(fatal(reply.status == 200)) << reply.body;
         co_return tool_result(reply.body);
     };
+    // The author's writes hold their files until its handle ends, as a sub-agent's do when it finishes.
+    auto finish_author = [&]() -> coroutine::task<> {
+        const auto closed = co_await h.ask(io, http::method::POST, "/api/v1/projects/app/handles/close", R"({"agent":"author"})");
+        expect(closed.status == 200) << closed.body;
+    };
     auto seed = co_await invoke(
         "source_edit",
-        R"({"observed":"@0","operation_id":"seed-with-two-matches","changes":[{"kind":"create","path":"src/a.cpp","text":"int f() {\n  return 1;\n  return 1;\n}\n"}]})");
+        R"({"agent":"author","observed":"@0","operation_id":"seed-with-two-matches","changes":[{"kind":"create","path":"src/a.cpp","text":"int f() {\n  return 1;\n  return 1;\n}\n"}]})");
     expect(!seed.isError >> fatal) << seed.content.front().text;
     const auto seeded = mcp_data<tools::source_operations::output>(seed);
     expect(seeded.receipt.has_value() && !seed.content.front().text.contains("receipt #"));
+    const auto locks_on_seed = [&]() -> coroutine::task<std::size_t> {
+        const auto read = co_await invoke("source_read", R"({"path":"src/a.cpp"})");
+        expect(fatal(!read.isError)) << read.content.front().text;
+        const auto locks = mcp_data<tools::source_operations::output>(read).active_locks;
+        co_return locks ? locks->size() : 0u;
+    };
+    expect(co_await locks_on_seed() > 0u) << "the author's write holds the file it created";
+    co_await finish_author();
+    // Closing the handle releases every lock it held and leaves its contribution in history.
+    expect(co_await locks_on_seed() == 0u);
+    // The plugin's retry of the same write after its handle closed returns the first outcome instead of writing again.
+    const auto retried = co_await invoke(
+        "source_edit",
+        R"({"agent":"author","observed":"@0","operation_id":"seed-with-two-matches","changes":[{"kind":"create","path":"src/a.cpp","text":"int f() {\n  return 1;\n  return 1;\n}\n"}]})");
+    expect(!retried.isError >> fatal) << retried.content.front().text;
+    expect(mcp_data<tools::source_operations::output>(retried).version == seeded.version);
+    expect(co_await locks_on_seed() == 0u);
+    const auto after_close = co_await invoke("contributions", R"({"action":"history"})");
+    expect(fatal(!after_close.isError)) << after_close.content.front().text;
+    const auto recorded = mcp_data<tools::source_operations::output>(after_close).entries;
+    expect(recorded && std::ranges::any_of(*recorded, [](const auto& entry) { return entry.tool == "source.apply/1"; })) << after_close.content.front().text;
     const auto matches = co_await invoke("source_search", std::format(R"({{"version":"{}","query":"return [0-9]+;","regex":true}})", *seeded.version));
     expect(!matches.isError && matches.content.front().text.contains("src/a.cpp:2:") && matches.content.front().text.contains("src/a.cpp:3:"));
-    auto read_source = co_await invoke("source_read", R"({"path":"src/a.cpp","start_line":2,"end_line":3,"open_handle":true})");
+    auto read_source = co_await invoke("source_read", R"({"agent":"reader","path":"src/a.cpp","start_line":2,"end_line":3})");
     expect(!read_source.isError >> fatal) << read_source.content.front().text;
     const auto snippet = mcp_data<tools::source_operations::output>(read_source);
     expect(fatal(snippet.handle.has_value()));
     expect(snippet.text == "  return 1;\n  return 1;\n" && snippet.start_line == 2u && snippet.end_line == 3u);
-    auto conflict =
-        co_await invoke("source_edit", std::format(R"({{"handle":"{}","operation_id":"1","path":"src/a.cpp","old_text":"return 1;","new_text":"return 2;"}})",
-                                                   *snippet.handle));
-    auto receipt = co_await invoke("history", std::format(R"({{"handle":"{}","operation_id":"1","action":"receipt"}})", *snippet.handle));
-    expect(conflict.isError && receipt.isError && conflict.structuredContent == receipt.structuredContent);
+    auto conflict = co_await invoke("source_edit",
+                                    std::format(R"({{"agent":"reader","operation_id":"1","path":"src/a.cpp","old_text":"return 1;","new_text":"return 2;"}})"));
+    // A retry under the same operation number returns the recorded outcome.
+    auto receipt = co_await invoke("source_edit",
+                                   std::format(R"({{"agent":"reader","operation_id":"1","path":"src/a.cpp","old_text":"return 1;","new_text":"return 2;"}})"));
+    expect(conflict.isError && receipt.isError && conflict.structuredContent == receipt.structuredContent)
+        << conflict.content.front().text << " / " << receipt.content.front().text;
     expect(conflict.content.front().text.contains("src/a.cpp:2-2") && conflict.content.front().text.contains("src/a.cpp:3-3"));
 
-    const auto whole = co_await invoke("source_read", std::format(R"({{"path":"src/a.cpp","handle":"{}"}})", *snippet.handle));
+    const auto whole = co_await invoke("source_read", R"({"path":"src/a.cpp","agent":"reader"})");
     const auto observed = mcp_data<tools::source_operations::output>(whole);
     auto rename = co_await invoke(
         "source_edit",
-        std::format(R"({{"observed":"{}","operation_id":"rename-a","changes":[{{"kind":"move","path":"src/a.cpp","destination":"src/b.cpp"}}]}})",
-                    observed.version.value()));
+        std::format(
+            R"({{"agent":"author","observed":"{}","operation_id":"rename-a","changes":[{{"kind":"move","path":"src/a.cpp","destination":"src/b.cpp"}}]}})",
+            observed.version.value()));
     expect(!rename.isError >> fatal) << rename.content.front().text;
     const auto moved = mcp_data<tools::source_operations::output>(rename);
     auto create = co_await invoke(
         "source_edit",
-        std::format(R"({{"observed":"{}","operation_id":"recreate-a","changes":[{{"kind":"create","path":"src/a.cpp","text":"int f() {{ return 9; }}\n"}}]}})",
-                    moved.version.value()));
+        std::format(
+            R"({{"agent":"author","observed":"{}","operation_id":"recreate-a","changes":[{{"kind":"create","path":"src/a.cpp","text":"int f() {{ return 9; }}\n"}}]}})",
+            moved.version.value()));
     expect(!create.isError >> fatal) << create.content.front().text;
+    co_await finish_author();
     auto other = co_await invoke(
-        "source_edit",
-        std::format(R"json({{"handle":"{}","operation_id":"try-recreated-file","path":"src/a.cpp","old_text":"int f()","new_text":"int changed()"}})json",
-                    *snippet.handle));
+        "source_edit", R"json({"agent":"reader","operation_id":"try-recreated-file","path":"src/a.cpp","old_text":"int f()","new_text":"int changed()"})json");
     expect(other.isError && other.content.front().text.contains("observation_required")) << other.content.front().text;
     auto edit = co_await invoke(
         "source_edit",
-        std::format(R"json({{"handle":"{}","operation_id":"2","path":"src/b.cpp","scope":"src/b.cpp#f","old_text":"int f()","new_text":"int renamed()"}})json",
-                    *snippet.handle));
+        R"json({"agent":"reader","operation_id":"2","path":"src/b.cpp","scope":"src/b.cpp#f","old_text":"int f()","new_text":"int renamed()"})json");
     expect(!edit.isError >> fatal) << edit.content.front().text;
-    auto remove = co_await invoke("source_edit",
-                                  std::format(R"({{"handle":"{}","operation_id":"3","changes":[{{"kind":"remove","path":"src/b.cpp"}}]}})", *snippet.handle));
+    auto remove = co_await invoke("source_edit", R"({"agent":"reader","operation_id":"3","changes":[{"kind":"remove","path":"src/b.cpp"}]})");
     expect(remove.isError && remove.content.front().text.contains("stale_scope")) << remove.content.front().text;
     const auto original_path = co_await invoke("source_read", R"({"path":"src/a.cpp"})");
-    const auto moved_path = co_await invoke("source_read", std::format(R"({{"handle":"{}","path":"src/b.cpp"}})", *snippet.handle));
+    const auto moved_path = co_await invoke("source_read", R"({"agent":"reader","path":"src/b.cpp"})");
     const auto shared_path = co_await invoke("source_read", R"({"path":"src/b.cpp"})");
     expect(mcp_data<tools::source_operations::output>(original_path).text == "int f() { return 9; }\n");
     expect(mcp_data<tools::source_operations::output>(moved_path).text.value_or("").starts_with("int renamed()"));
@@ -828,7 +867,9 @@ static constexpr auto front_suite = [] {
                     expect(!entries.empty());
                     for (const auto& tool : entries) {
                         auto schema = tool.to_object()->get("inputSchema")->to_object().value();
-                        expect(!schema.get("properties")->to_object()->get("project"));
+                        // The plugin names the project and the caller; the service keeps one history.
+                        for (auto field : {"project", "worldline", "handle", "parent"})
+                            expect(!schema.get("properties")->to_object()->get(field)) << field;
                     }
                     auto bound = co_await h.ask(io, http::method::POST, endpoint,
                                                 call("proj"
@@ -1280,35 +1321,40 @@ static constexpr auto front_suite = [] {
                     a.push_back(co_await h.ask(io, http::method::POST, endpoint, R"({"project":"app","action":"read","path":"a.txt"})"));
                     a.push_back(co_await h.ask(io, GET, "/api/v1/usage"));
                     a.push_back(co_await h.ask(io, GET, "/metrics"));
+                    for (int i = 0; i < 2; ++i)
+                        a.push_back(co_await h.mcp(io, R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}})"));
                 };
                 co_await coroutine::with_scope(std::move(run_children));
             };
             return run_operation(h, io, a);
         };
         h.rt.run(std::move(run_core));
-        expect((a.size() == 16u) >> fatal);
+        expect((a.size() == 18u) >> fatal);
+        // Each initialized client is its own connection and gets its own default handle.
+        expect(a[16].session.size() == 32u && a[17].session.size() == 32u && a[16].session != a[17].session);
+        expect(a[0].session.empty());
         for (const auto name : {"project_info", "execute", "symbol_inspect", "symbol_relations", "symbol_check"})
             expect(a[0].body.contains(std::format(R"("name":"{}")", name)));
         expect(a[0].status == 200 && !a[0].body.contains("outputSchema"));
         expect(!a[0].body.contains(R"("name":"task")"));
-        for (auto name : {"history", "artifact", "source_read", "source_search", "source_diff", "source_edit", "scope"})
+        for (auto name : {"contributions", "artifact", "source_read", "source_search", "source_diff", "source_edit", "read", "edit", "run", "history", "fork"})
             expect(a[0].body.contains(std::format(R"("name":"{}")", name)));
         const auto catalog = json::read<json::value>(a[0].body)->to_object()->get("result")->to_object()->get("tools")->to_array().value();
-        expect(catalog.size() == 12u);
+        expect(catalog.size() == 31u);
         std::map<std::string, json::object, std::less<>> annotations;
         for (const auto& item : catalog) {
             const auto tool = item.to_object().value();
             if (const auto hints = tool.get("annotations"))
                 annotations.emplace(tool.get("name")->to_string().value(), hints->to_object().value());
         }
-        for (const auto name :
-             {"project_info", "symbol_inspect", "symbol_relations", "symbol_check", "artifact", "source_read", "source_search", "source_diff"}) {
+        for (const auto name : {"project_info", "symbol_inspect", "symbol_relations", "symbol_check", "artifact", "source_read", "source_search", "source_diff",
+                                "read", "grep", "symbol", "usages", "impact", "diff", "history", "configurations", "query", "wait_for"}) {
             const auto& hints = annotations.at(name);
             expect(hints.get("readOnlyHint") == json::value{true}) << name;
             expect(hints.get("destructiveHint") == json::value{false}) << name;
             expect(hints.get("idempotentHint") == json::value{true}) << name;
         }
-        for (const auto name : {"history", "scope", "source_edit", "execute"}) {
+        for (const auto name : {"contributions", "source_edit", "execute", "edit", "write", "move", "remove", "run", "undo", "redo", "fork", "configure"}) {
             const auto& hints = annotations.at(name);
             expect(hints.get("readOnlyHint") == json::value{false}) << name;
             expect(hints.get("destructiveHint") == json::value{true}) << name;

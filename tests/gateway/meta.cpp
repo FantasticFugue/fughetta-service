@@ -77,12 +77,13 @@ struct tick : tools::tool<"tick", "Count to two."> {
         int count = 0;
         bool failed_ = false;
         std::optional<double> client_sync_seconds;
+        std::string agent;
         auto failed() const -> bool { return failed_; }
     };
     static auto run(tools::services&, mcp::call_context context, input in, mcp::notifier& note, const worlds::actor&) -> coroutine::task<output> {
         for (std::int64_t i = 1; i <= 2; ++i)
             note({.method = "notifications/progress", .params = json::object({{"progress", i}, {"total", std::int64_t{2}}})});
-        co_return output{2, in.fail.value_or(false), context.client_sync_seconds};
+        co_return output{2, in.fail.value_or(false), context.client_sync_seconds, context.agent};
     }
 };
 
@@ -139,18 +140,77 @@ static constexpr auto meta_suite = [] {
         for (const auto& tool : settings::catalog())
             check(tool);
     };
-    "project history exposes the source contribution actions"_test = [] {
+    "the tool list carries the twenty surface tools with their specified arguments"_test = [] {
         gateway_parts g;
         tools::standard::bound standard{g.services};
         const auto& catalog = standard.list();
-        expect(std::ranges::none_of(catalog, [](const auto& item) { return item.name == "worldline"; }));
-        const auto found = std::ranges::find(catalog, std::string{"history"}, &mcp::tool::name);
-        expect(fatal(found != catalog.end()));
-        const auto schema = found->inputSchema.to_object().value();
-        const auto properties = schema.get("properties")->to_object().value();
-        expect(!properties.get("worldline"));
-        const auto actions = properties.get("action")->to_object()->get("enum")->to_array().value();
-        expect(actions == json::array{"history", "contribution", "reverse", "redo", "receipt"});
+        struct specified {
+            std::string_view name;
+            std::vector<std::string_view> required, optional;
+        };
+        const std::array<specified, 20> surface{{
+            {"read", {"path"}, {}},
+            {"grep", {"pattern"}, {"path"}},
+            {"edit", {"path", "old_string", "new_string"}, {"replace_all"}},
+            {"write", {"path", "content"}, {}},
+            {"move", {"path", "to"}, {}},
+            {"remove", {"path"}, {}},
+            {"run", {"target"}, {"configuration", "targets", "filter", "labels", "args", "env"}},
+            {"wait_for", {}, {"job", "path"}},
+            {"query", {}, {"job", "path", "output"}},
+            {"cancel", {"job"}, {}},
+            {"configurations", {}, {"configuration", "target"}},
+            {"symbol", {"path"}, {}},
+            {"usages", {"path"}, {"kind", "direction", "depth"}},
+            {"impact", {}, {"path"}},
+            {"diff", {"select"}, {"path"}},
+            {"undo", {"select"}, {"in"}},
+            {"redo", {"select"}, {"in"}},
+            {"history", {}, {"select", "path"}},
+            {"fork", {"in"}, {"select"}},
+            {"configure", {"configuration", "target"}, {"value"}},
+        }};
+        expect(fatal(catalog.size() >= surface.size()));
+        for (std::size_t i = 0; i < surface.size(); ++i) {
+            const auto& [name, required, optional] = surface[i];
+            const auto& tool = catalog[i];
+            expect(tool.name == name) << i << tool.name;
+            const auto schema = tool.inputSchema.to_object().value();
+            // Flat and strict: no shared definitions, no unknown arguments, no argument the plugin supplies.
+            const auto defs = schema.get("$defs");
+            expect(!defs || defs->to_object()->empty()) << name;
+            expect(schema.get("additionalProperties") == json::value{false}) << name << json::write(tool.inputSchema);
+            const auto properties = schema.get("properties")->to_object().value();
+            std::set<std::string> listed;
+            for (const auto& [key, value] : properties)
+                listed.insert(std::string{key});
+            std::set<std::string> wanted{required.begin(), required.end()};
+            wanted.insert(optional.begin(), optional.end());
+            expect(listed == wanted) << name;
+            std::set<std::string> demanded;
+            if (const auto list = schema.get("required"))
+                for (const auto& item : list->to_array().value())
+                    demanded.insert(item.to_string().value());
+            expect(demanded == std::set<std::string>{required.begin(), required.end()}) << name;
+        }
+        for (const auto& tool : catalog) {
+            const auto properties = tool.inputSchema.to_object()->get("properties")->to_object().value();
+            for (const auto* supplied : {"worldline", "handle", "parent", "project", "operation_id"})
+                expect(!properties.get(supplied)) << tool.name << supplied;
+        }
+    };
+    "surface tools not yet connected name their interim tool, and main-agent tools refuse sub-agents"_test = [] {
+        gateway_parts g;
+        tools::standard::bound standard{g.services};
+        native::context context;
+        mcp::notifier drop;
+        const worlds::actor someone{.issuer = "token", .user = "tester", .caller = "test-suite", .role = "owner"};
+        const auto pending = *cores::run(context, standard.call("configurations", json::object{}, drop, someone));
+        expect(pending.error && pending.text.starts_with("error not_implemented:") && pending.text.contains("project_info")) << pending.text;
+        for (const auto* name : {"history", "fork", "configure"}) {
+            const auto refused = *cores::run(context, standard.call(name, json::object{}, drop, someone, {.agent = "worker", .parent = "lead"}));
+            expect(refused.error && refused.text.starts_with("error main_agent_only:")) << name << refused.text;
+        }
     };
     "an MCP server lists and calls the toolbox's tools"_test = [] {
         gateway_parts g;
@@ -206,6 +266,17 @@ static constexpr auto meta_suite = [] {
         auto ignored = *cores::run(context, server.handle(excessive, keep, someone));
         auto ignored_result = json::from_value<mcp::tool_result>(*ignored->result.get()).value();
         expect(!json::from_value<tick::output>(*ignored_result.structuredContent)->client_sync_seconds.has_value());
+
+        // A client without the plugin is one agent per connection; an agent the plugin names takes its place.
+        auto agent_of = [&](std::string_view meta, std::string connection) {
+            auto call =
+                request(std::format(R"({{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{{"name":"tick","arguments":{{}},"_meta":{{{}}}}}}})", meta));
+            auto answer = *cores::run(context, server.handle(call, keep, someone, {.connection = std::move(connection)}));
+            return json::from_value<tick::output>(*json::from_value<mcp::tool_result>(*answer->result.get())->structuredContent)->agent;
+        };
+        expect(agent_of("", "c1") == "connection:c1" && agent_of("", "c2") == "connection:c2");
+        expect(agent_of(R"("fughetta/agent":"helper")", "c1") == "helper");
+        expect(agent_of("", "").empty());
 
         auto hello = request(R"({"jsonrpc":"2.0","id":3,"method":"initialize","params":{"protocolVersion":"2025-03-26"}})");
         auto init = *cores::run(context, server.handle(hello, keep, someone));

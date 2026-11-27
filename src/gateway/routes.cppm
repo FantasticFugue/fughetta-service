@@ -264,7 +264,7 @@ struct post_source : endpoint<"POST", "/api/v1/projects/{project}/source", acces
         auto in = json::read<tools::source_operations::input, json::strict>(body);
         if (!in || in->project.value() != p[0])
             throw coded_error(400, nodes::code::invalid_record, "source request must name the project in the URL");
-        if (in->session.value() || in->parent.value())
+        if (in->session.value())
             throw coded_error(400, nodes::code::invalid_record, "source REST requests select a project revision");
         static constexpr std::string_view actions[]{"apply",   "compare", "inspect", "read",   "history", "contribution",
                                                     "reverse", "redo",    "receipt", "export", "restore"};
@@ -280,6 +280,26 @@ struct post_source : endpoint<"POST", "/api/v1/projects/{project}/source", acces
         } catch (const tools::tool_error& error) {
             throw coded_error(node_status(error.code), error.code, error.what());
         }
+    }
+};
+
+// The agent plugin ends an agent's view handle when the agent stops: its scope locks and read tracking go, its contributions stay.
+struct post_handle_close : endpoint<"POST", "/api/v1/projects/{project}/handles/close", access::member> {
+    struct request {
+        json::described<"The agent the plugin named in its calls", std::string> agent;
+    };
+    struct reply {
+        std::vector<nodes::session_close> closures{};
+    };
+    static auto handle(context& c, params p, const web::target&, std::string_view body) -> coroutine::task<web::reply> {
+        auto in = json::read<request, json::strict>(body);
+        if (!in || in->agent.value().empty() || in->agent.value().size() > 256)
+            throw coded_error(400, nodes::code::invalid_record, "name the agent whose handle ends");
+        auto result = co_await c.files.node(
+            c.core, p[0], {.action = "session_close", .agent = tools::agent_key(*c.who, in->agent.value()), .end_reason = "completed"}, *c.who, false);
+        if (result.code != "ok")
+            throw coded_error(node_status(result.code), result.code, result.reason);
+        co_return ok(reply{std::move(result.coordination.get().closures).value_or(std::vector<nodes::session_close>{})});
     }
 };
 
@@ -365,7 +385,7 @@ struct post_node : endpoint<"POST", "/api/v1/projects/{project}/node", access::o
             throw coded_error(400, nodes::code::invalid_record, in.error().what());
         if (in->worldline != "main")
             throw coded_error(400, nodes::code::invalid_record, "source requests select a project revision");
-        if (in->action.starts_with("scope_") || in->action.starts_with("session_") || !in->session.empty() || !in->parent.empty() || !in->sessions.empty() ||
+        if (in->action.starts_with("scope_") || in->action.starts_with("session_") || !in->session.empty() || !in->agent.empty() || !in->parent_agent.empty() || !in->sessions.empty() ||
             in->hold || in->session_idle || !in->observations.empty() ||
             std::ranges::any_of(in->edits, [](const auto& edit) { return !edit.observed_revision.empty() || !edit.observed_path.empty(); }) ||
             !in->symbols.empty() || !in->analyzed_scopes.empty() || !in->body_ranges.empty() || !in->scope_hints.sealed_bodies.empty() ||
@@ -1039,7 +1059,7 @@ template <class... Endpoints> struct routes {
 
 using admin_api =
     routes<api::get_config, api::get_server, api::put_server, api::get_limits, api::put_limits, api::get_granted, api::put_granted, api::get_runtime,
-           api::put_runtime, api::post_source, api::post_analysis, api::get_analysis_schema, api::get_export, api::post_mail, api::get_mail, api::get_source,
+           api::put_runtime, api::post_source, api::post_handle_close, api::post_analysis, api::get_analysis_schema, api::get_export, api::post_mail, api::get_mail, api::get_source,
            api::post_node, api::post_node_capture, api::get_node_source, api::get_node_file, api::get_templates, api::post_generate, api::list_projects,
            api::get_project, api::put_project, api::delete_project, api::get_effective, api::get_build_adapters, api::get_settings_schema, api::plan_build,
            api::abandon_operation, api::get_calls, api::get_builds, api::get_workers, api::register_worker, api::pair_worker, api::delete_worker,

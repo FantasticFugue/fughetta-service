@@ -9,7 +9,7 @@ their own repositories and are not built here.
 | Question | File |
 | --- | --- |
 | Usage, build, and service layout | `README.md` |
-| The current worldline protocol | `tools::worldline::input` in `src/gateway/worldlines.cppm`, exposed by `src/gateway/routes.cppm` |
+| The agent tool surface | `tools::surface` in `src/gateway/surface.cppm`, listed by `tools::standard` in `src/gateway/tools.cppm` |
 | Per-directory conventions | the nearest `AGENTS.md` below this one |
 
 ## Dependencies

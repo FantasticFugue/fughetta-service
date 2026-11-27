@@ -312,13 +312,10 @@ auto local_node::impl::publish(const node_request& given) -> node_reply {
         return std::move(*result);
     ensure_kernel();
     dirty = true;
-    // Agent writes can open a session for their receipt. Only a named session or parent holds write scopes.
-    // A sessionless publication leaves hold false throughout, so it never allocates or touches a session.
-    if (in.hold && (in.action == "apply" || in.action == "reverse" || in.action == "redo")) {
-        const bool named = !in.session.empty() || !in.parent.empty();
+    // An agent write holds the scopes it edits for its handle. A sessionless publication never touches a session.
+    if (in.hold && (in.action == "apply" || in.action == "reverse" || in.action == "redo"))
         in.session = writing_session(in);
-        in.hold = named;
-    } else
+    else
         in.hold = false;
     const auto prior = head.value();
     expand_writes(in);
@@ -416,7 +413,6 @@ auto local_node::impl::publish(const node_request& given) -> node_reply {
         reach.next();
     }
     out.coordination.get().session = in.session;
-    out.coordination.get().parent = session_parent(in.session);
     tx.commit();
     dirty = false;
     interrupt_at("after_commit");

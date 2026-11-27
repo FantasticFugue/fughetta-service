@@ -238,33 +238,6 @@ struct dispatch {
     }
 };
 
-class project_tools {
-    tools::standard::bound execution_;
-    std::vector<mcp::tool> tools_;
-
-public:
-    explicit project_tools(tools::services& services) : execution_(services), tools_(execution_.list()) {
-        for (auto& tool : tools_) {
-            auto& schema = std::get<json::object>(tool.inputSchema.get());
-            auto& properties = std::get<json::object>(schema["properties"].get());
-            if (auto project = properties.find("project"); project != properties.end())
-                properties.erase(project);
-            std::erase(std::get<json::array>(schema["required"].get()), json::value{"project"});
-        }
-    }
-    auto list() const -> const std::vector<mcp::tool>& { return tools_; }
-    auto call(std::string_view name, json::value args, mcp::notifier& out, const worlds::actor& who, mcp::call_context call)
-        -> coroutine::task<mcp::tool_outcome> {
-        if (!std::holds_alternative<json::object>(args.get()))
-            co_return tools::refuse_tool({"invalid_argument", "Pass an arguments object. The endpoint supplies the project."});
-        auto& fields = std::get<json::object>(args.get());
-        if (fields.find("project") != fields.end())
-            co_return tools::refuse_tool({"invalid_argument", "Pass an arguments object. The endpoint supplies the project."});
-        fields["project"] = call.project;
-        co_return co_await execution_.call(name, std::move(args), out, who, call);
-    }
-};
-
 class server {
 public:
     using socket = native::socket;
@@ -272,7 +245,7 @@ public:
 
     server(context ctx, std::chrono::milliseconds heartbeat = constants::mcp_heartbeat)
         : ctx_(ctx), heartbeat_(heartbeat), mcp_{std::string{constants::mcp_server_name}, "0.1.0", toolset{ctx.services}, std::string{tools::guidance}},
-          project_{"Fughetta project", "0.1.0", project_tools{ctx.services}, std::string{tools::guidance}},
+          project_{"Fughetta project", "0.1.0", toolset{ctx.services}, std::string{tools::guidance}},
           settings_{"Fughetta configuration", "0.1.0", settings::bound{dispatch{ctx}}} {}
 
     auto serve(socket peer) -> coroutine::task<> {
@@ -544,6 +517,10 @@ private:
         if (auto v = web::header(in.head, "mcp-protocol-version"); v && !mcp::supported(*v)) {
             co_return error(400, std::format("unsupported MCP-Protocol-Version '{}'", *v));
         }
+        // The session ID this server assigned at initialize; an ID over 128 characters is not one.
+        std::string connection{web::header(in.head, "mcp-session-id").value_or("")};
+        if (connection.size() > 128)
+            co_return error(400, "Mcp-Session-Id exceeds 128 characters");
         auto rpc = json::read<mcp::request>(body);
         if (!rpc) {
             co_return web::json_reply(400, json::write(mcp::response{.error = {mcp::error{{mcp::code::parse_error}, {rpc.error().what()}}}}));
@@ -555,14 +532,18 @@ private:
         }
         if (!rpc->id) {
             mcp::notifier drop;
-            co_await handle(*rpc, drop, *who, endpoint);
+            co_await handle(*rpc, drop, *who, endpoint, connection);
             co_return web::reply{.head = {.status = 202}};
         }
         auto accept = web::header(in.head, "accept").value_or("");
         if (accept.find("text/event-stream") == std::string_view::npos || rpc->method != "tools/call") {
             mcp::notifier drop;
-            auto out = co_await cancellable(*rpc, drop, *who, endpoint);
-            co_return web::json_reply(200, json::write(out ? **out : cancelled(*rpc)));
+            auto out = co_await cancellable(*rpc, drop, *who, endpoint, connection);
+            auto reply = web::json_reply(200, json::write(out ? **out : cancelled(*rpc)));
+            // Each initialized client is one connection with its own default handle.
+            if (rpc->method == "initialize")
+                reply.head.fields.push_back({"mcp-session-id", nodes::hex(nodes::random_bytes(16))});
+            co_return reply;
         }
 
         web::event_stream events;
@@ -601,7 +582,7 @@ private:
                 ~stop_heartbeat() { source.request_stop(); }
             } stop{heartbeat_stop};
             mcp::notifier forward{events};
-            auto out = co_await cancellable(*rpc, forward, *who, endpoint, disconnected.get_token());
+            auto out = co_await cancellable(*rpc, forward, *who, endpoint, connection, disconnected.get_token());
             if (disconnected.stop_requested()) {
                 // The request ticket has been released; no response can reach this peer.
             } else if (!out)
@@ -618,17 +599,17 @@ private:
         co_return std::nullopt;
     }
 
-    auto handle(const mcp::request& rpc, mcp::notifier& out, const worlds::actor& who, std::string_view endpoint)
+    auto handle(const mcp::request& rpc, mcp::notifier& out, const worlds::actor& who, std::string_view endpoint, std::string_view connection)
         -> coroutine::task<std::optional<mcp::response>> {
         if (endpoint.starts_with("/mcp/p/"))
-            co_return co_await project_.handle(rpc, out, who, {.project = endpoint.substr(7)});
+            co_return co_await project_.handle(rpc, out, who, {.project = std::string{endpoint.substr(7)}, .connection = std::string{connection}});
         if (endpoint == "/mcp/config")
-            co_return co_await settings_.handle(rpc, out, who);
-        co_return co_await mcp_.handle(rpc, out, who);
+            co_return co_await settings_.handle(rpc, out, who, {.connection = std::string{connection}});
+        co_return co_await mcp_.handle(rpc, out, who, {.connection = std::string{connection}});
     }
 
-    auto cancellable(const mcp::request& rpc, mcp::notifier& out, const worlds::actor& who, std::string_view endpoint, coroutine::stop_token peer = {})
-        -> coroutine::task<std::optional<std::optional<mcp::response>>> {
+    auto cancellable(const mcp::request& rpc, mcp::notifier& out, const worlds::actor& who, std::string_view endpoint, std::string_view connection,
+                     coroutine::stop_token peer = {}) -> coroutine::task<std::optional<std::optional<mcp::response>>> {
         struct forward {
             coroutine::stop_source* source;
             void operator()() const noexcept { source->request_stop(); }
@@ -655,7 +636,7 @@ private:
         std::optional<std::optional<mcp::response>> r;
         std::exception_ptr failure;
         try {
-            r = co_await coroutine::under(source.get_token(), handle(rpc, out, who, endpoint));
+            r = co_await coroutine::under(source.get_token(), handle(rpc, out, who, endpoint, connection));
         } catch (...) {
             failure = util::capture_current_exception();
         }
@@ -676,7 +657,7 @@ private:
     context ctx_;
     std::chrono::milliseconds heartbeat_;
     mcp::server<toolset> mcp_;
-    mcp::server<project_tools> project_;
+    mcp::server<toolset> project_;
     mcp::server<settings::bound<dispatch>> settings_;
 };
 } // namespace front

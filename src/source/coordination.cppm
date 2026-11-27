@@ -107,11 +107,6 @@ template <class Live> static auto named_session(Live& live, const std::string& i
     fail("session_not_found", "no open session " + id + (near ? "; did you mean " + *near + "?" : "; it was closed or went idle. Open another handle."));
 }
 
-static void check_parent(const session_record& session, std::string_view parent) {
-    if (!parent.empty() && parent != session.parent)
-        fail("context_mismatch", "the supplied parent does not match the registered parent of session " + session.id);
-}
-
 static auto parent_name(const session_record& session) -> std::optional<std::string> {
     return session.parent.empty() ? std::nullopt : std::optional{session.parent};
 }
@@ -132,7 +127,7 @@ auto local_node::impl::session_parent(std::string_view session) -> std::optional
 auto local_node::impl::can_claim(const lock_record& lock, const std::vector<session_record>& live, std::string_view session) -> bool {
     if (lock.session == session)
         return true;
-    if (!lock.pending.empty() || session.empty())
+    if (session.empty())
         return false;
     auto member = find_session(live, session);
     if (member == live.end())
@@ -149,6 +144,10 @@ auto local_node::impl::can_claim(const lock_record& lock, const std::vector<sess
 }
 
 void local_node::impl::forget_sessions(const std::set<std::string, std::less<>>& ended) {
+    // An ended handle owns no scope, including those of its reverted writes that a redo would otherwise restore.
+    auto locks = read_records<lock_record>(*db, "scope_locks");
+    if (std::erase_if(locks, [&](const auto& lock) { return ended.contains(lock.session); }) != 0)
+        metadata("scope_locks", json::write(locks));
     statement forget{*db, "DELETE FROM session_observations WHERE session=?1"};
     for (const auto& id : ended) {
         forget.text(1, id);
@@ -164,85 +163,109 @@ static auto holds_locks(const std::vector<lock_record>& locks, std::string_view 
 
 void local_node::impl::expire_sessions() {
     const auto now = clock_now();
-    auto expired = [now](const session_record& session) { return session.touched && now >= session.touched && now - session.touched >= session.idle; };
+    auto expired = [now](const session_record& session) { return now >= session.touched && now - session.touched >= session.idle; };
     if (std::ranges::none_of(sessions(), expired))
         return;
     // Commit expiration before serving the next request, even if that request itself is refused.
     transaction tx{*db};
     refresh_external();
     auto live = sessions();
-    std::set<std::string, std::less<>> expired_sessions;
-    for (auto& session : live)
-        if (expired(session)) {
-            expired_sessions.insert(session.id);
-            session.touched = 0;
-        }
-    if (expired_sessions.empty())
+    std::set<std::string, std::less<>> ended;
+    for (const auto& session : live)
+        if (expired(session))
+            ended.insert(session.id);
+    if (ended.empty())
         return;
-    // Like close, expiry releases explicit reservations; scopes held by contributions stay with their writes.
-    auto locks = read_records<lock_record>(*db, "scope_locks");
-    if (std::erase_if(locks, [&](const auto& lock) { return lock.pending.empty() && expired_sessions.contains(lock.session); }) != 0)
-        metadata("scope_locks", json::write(locks));
-    std::erase_if(live, [&](const auto& member) { return !member.touched && !holds_locks(locks, member.id); });
-    forget_sessions(expired_sessions);
+    // Like close, expiry releases every scope the handle holds; its contributions stay in history.
+    std::erase_if(live, [&](const auto& member) { return ended.contains(member.id); });
+    forget_sessions(ended);
     save_sessions(live);
     tx.commit();
 }
 
-auto local_node::impl::open_session(std::vector<session_record>& live, const std::vector<lock_record>& locks, const node_request& in) -> std::string {
-    if (!in.parent.empty())
-        (void)named_session(live, in.parent);
-    // A session opened for an operation is the same session when that operation is retried.
-    auto operation_key = "session-operation:" + in.operation;
-    if (!in.operation.empty())
-        if (auto previous = coordination(operation_key)) {
-            auto id = previous->at("id").text();
-            if (auto found = find_session(live, id); found != live.end()) {
-                check_parent(*found, in.parent);
-                return id;
-            }
-        }
-    if (std::cmp_greater_equal(std::ranges::count_if(live, &session_record::touched), constants::session_limit)) {
-        // A caller that never carries its session back opens one per write; the stalest session holding nothing
-        // makes room before any holder is refused.
+auto local_node::impl::open_session(std::vector<session_record>& live, std::vector<lock_record>& locks, const std::string& parent, const node_request& in)
+    -> std::string {
+    if (std::cmp_greater_equal(live.size(), constants::session_limit)) {
+        // The stalest handle holding nothing makes room before any holder is refused.
         auto stalest = live.end();
         for (auto it = live.begin(); it != live.end(); ++it)
-            if (it->touched && it->id != in.parent && !holds_locks(locks, it->id) && (stalest == live.end() || it->touched < stalest->touched))
+            if (it->id != parent && !holds_locks(locks, it->id) && (stalest == live.end() || it->touched < stalest->touched))
                 stalest = it;
         if (stalest == live.end())
-            fail(nodes::code::resource_limit, "too many open sessions; close finished ones with scope(action=close)");
+            fail(nodes::code::resource_limit, "too many open handles; end finished agents");
         close_members(live, locks, {stalest->id}, "evicted");
     }
     // A name is never issued twice: receipts are found again by session name and operation number.
-    auto seed = in.operation.empty() ? hex(random_bytes(32)) : in.operation;
+    auto seed = in.operation.empty() ? hex(random_bytes(32)) : in.operation + ":" + in.agent;
     std::string id;
     for (std::uint64_t attempt = 0;; ++attempt) {
         id = mnemonic::phrase(content::hash_of(seed + ":session:" + std::to_string(attempt)).str());
         if (!coordination("session-name:" + id) && find_session(live, id) == live.end())
             break;
     }
-    metadata("session-name:" + id, codec::encode(value::map{{"parent", in.parent}}));
+    metadata("session-name:" + id, codec::encode(value::map{{"parent", parent}}));
     live.push_back(
-        {.id = id, .note = in.note, .parent = in.parent, .touched = clock_now(), .idle = in.session_idle ? in.session_idle : constants::session_idle_seconds});
-    if (!in.operation.empty())
-        metadata(operation_key, codec::encode(value::map{{"id", id}}));
+        {.id = id, .note = in.note, .parent = parent, .touched = clock_now(), .idle = in.session_idle ? in.session_idle : constants::session_idle_seconds});
     return id;
+}
+
+auto local_node::impl::bound_session(const std::vector<session_record>& live, const std::string& agent) -> std::optional<std::string> {
+    const auto saved = coordination("session-agent:" + agent);
+    if (!saved)
+        return std::nullopt;
+    auto id = saved->at("id").text();
+    if (find_session(live, id) == live.end())
+        return std::nullopt;
+    return id;
+}
+
+// Whether a child's handle is a child of its parent agent's current handle.
+auto local_node::impl::follows_parent(const std::vector<session_record>& live, const std::string& id, const std::string& parent_agent) -> bool {
+    auto parent = bound_session(live, parent_agent);
+    return parent && find_session(live, id)->parent == *parent;
+}
+
+auto local_node::impl::bind_session(const node_request& in, scope_table& table) -> std::string {
+    auto bind = [&](const std::string& agent, const std::string& parent) {
+        auto id = open_session(table.live, table.locks, parent, in);
+        metadata("session-agent:" + agent, codec::encode(value::map{{"id", id}}));
+        return id;
+    };
+    const bool child = !in.parent_agent.empty() && in.parent_agent != in.agent;
+    auto bound = bound_session(table.live, in.agent);
+    if (bound && (!child || follows_parent(table.live, *bound, in.parent_agent)))
+        return *bound;
+    // A sub-agent's handle is a child of its parent agent's handle, opened first when the parent has made no call yet.
+    std::string parent;
+    if (child)
+        parent = bound_session(table.live, in.parent_agent).value_or("");
+    if (child && parent.empty())
+        parent = bind(in.parent_agent, {});
+    if (!bound)
+        return bind(in.agent, parent);
+    // A grandchild's first call opened this handle as a root before its own parent was known, or the parent's handle went
+    // idle and the parent now has another. Attach it to the parent's current handle unless that descends from it.
+    for (auto ancestor = parent; !ancestor.empty();) {
+        if (ancestor == *bound)
+            return *bound;
+        auto open = find_session(table.live, ancestor);
+        ancestor = open != table.live.end() ? open->parent : session_parent(ancestor).value_or("");
+    }
+    find_session(table.live, *bound)->parent = parent;
+    metadata("session-name:" + *bound, codec::encode(value::map{{"parent", parent}}));
+    return *bound;
 }
 
 auto local_node::impl::writing_session(const node_request& in) -> std::string {
     auto live = sessions();
-    if (!in.session.empty()) {
-        auto found = find_session(live, in.session);
-        if (found == live.end())
-            fail("session_not_found", "no open session " + in.session + "; it was closed or went idle. Open another handle.");
-        check_parent(*found, in.parent);
-        found->touched = clock_now();
-        save_sessions(live);
-        return in.session;
-    }
-    auto id = open_session(live, scope_locks(), in);
+    if (in.session.empty())
+        fail(nodes::code::invalid_record, "a write that holds scopes names its handle");
+    auto found = find_session(live, in.session);
+    if (found == live.end())
+        fail("session_not_found", "no open handle " + in.session + "; it was closed or went idle");
+    found->touched = clock_now();
     save_sessions(live);
-    return id;
+    return in.session;
 }
 
 // Project two anchor characters into the file. With `inclusive`, the anchors are the range's own first and last
@@ -1460,98 +1483,66 @@ auto local_node::impl::symbol_lock(const source_state& state, const std::string&
     return scope_record(file, chosen->get());
 }
 
-// Ending activity clears observations. An explicit close also relinquishes reservations.
+// Ending a handle clears its observations and releases its scopes; its contributions stay in history.
 // The effects of each contribution determine its write scopes.
 auto local_node::impl::scope_call(const node_request& in) -> node_reply {
-    const bool reads = in.action == "scope_list" || in.action == "scope_observe" || in.action == "session_observations" ||
-                       (in.action == "session_resolve" && (!in.hold || !in.session.empty()));
+    auto out = identity();
+    if (in.action == "session_bind") {
+        if (in.agent.empty())
+            fail(nodes::code::invalid_record, "bind names the agent");
+        // A bound handle is only read; its use counts toward its idle limit without a write. A handle that does not follow its
+        // parent agent's current handle is attached below.
+        const auto live = sessions();
+        const bool child = !in.parent_agent.empty() && in.parent_agent != in.agent;
+        if (auto id = bound_session(live, in.agent); id && (!child || follows_parent(live, *id, in.parent_agent))) {
+            seen[*id] = clock_now();
+            out.coordination.get().session = *id;
+            return out;
+        }
+    }
+    const bool reads = in.action == "scope_list" || in.action == "scope_observe" || in.action == "session_observations";
     std::optional<transaction> tx;
     if (!reads) {
         tx.emplace(*db);
         refresh_external();
     }
-    if (in.action == "scope_acquire" && !in.operation_input.empty()) {
-        if (!content::is_hash(in.operation) || !content::is_hash(in.operation_input))
-            fail(nodes::code::invalid_record, "acquire requires the operation and its input digest");
-        if (auto previous = retry(in, in.operation_input))
-            return std::move(*previous);
-    }
     ensure_kernel();
     scope_table table{.live = sessions(), .locks = scope_locks(), .now = clock_now()};
-    auto out = identity();
-    if (in.action == "session_resolve") {
-        if (!resolve_session(in, table, out))
-            return out;
-    } else if (in.action == "session_observations") {
+    if (in.action == "session_bind")
+        out.coordination.get().session = bind_session(in, table);
+    else if (in.action == "session_observations") {
         list_observations(in, table, out);
         return out;
     } else if (in.action == "session_observe")
         observe_session(in, table, out);
     else if (in.action == "session_close")
         close_sessions(in, table, out);
-    else if (in.action == "session_forget") {
-        // After the agent's context was compacted it no longer holds what it read; its locks, batches and operation numbers stay.
-        const auto& member = named_session(table.live, in.session);
-        check_parent(member, in.parent);
-        forget_sessions({member.id});
-        out.coordination.get().session = member.id;
-        out.coordination.get().parent = parent_name(member);
-    } else {
-        auto heads = (in.action == "scope_list" || in.action == "scope_observe") && !in.revision.empty() ? selected_heads(in.revision) : head.value();
+    else if (in.action == "scope_list" || in.action == "scope_observe") {
+        auto heads = in.revision.empty() ? head.value() : selected_heads(in.revision);
         auto state = source.projection(heads);
         out.worldline = in.worldline;
         out.version = version(heads);
         out.labels.get().revision_name = revision_label(out.version);
         out.coordination.get().session = in.session;
-        if (in.action == "scope_list") {
+        if (in.action == "scope_list")
             list_scopes(in, table, *state, out);
-            return out;
-        }
-        if (in.action == "scope_observe") {
-            collect_locks(in, table, *state, {}, out);
-            return out;
-        }
-        if (!in.session.empty())
-            out.coordination.get().parent = parent_name(named_session(table.live, in.session));
-        if (in.action == "scope_release")
-            release_scopes(in, table, *state, out);
-        else if (in.action == "scope_acquire")
-            acquire_scopes(in, table, *state, out);
         else
-            fail(nodes::code::invalid_record, "unknown scope action");
-    }
+            collect_locks(in, table, *state, {}, out);
+        return out;
+    } else
+        fail(nodes::code::invalid_record, "unknown scope action");
     save_sessions(table.live);
     save_locks(table.locks);
     tx->commit();
     return out;
 }
 
-// Resolving a session only reads; its use counts toward its idle limit without a write. Returns whether a session opened.
-auto local_node::impl::resolve_session(const node_request& in, scope_table& table, node_reply& out) -> bool {
-    auto& coordination = out.coordination.get();
-    if (!in.session.empty()) {
-        const auto& member = named_session(table.live, in.session);
-        check_parent(member, in.parent);
-        coordination.session = in.session;
-        coordination.parent = parent_name(member);
-        seen[in.session] = table.now;
-        return false;
-    }
-    if (!in.parent.empty() && !in.hold)
-        (void)named_session(table.live, in.parent);
-    if (!in.hold)
-        return false;
-    coordination.session = open_session(table.live, table.locks, in);
-    coordination.parent = parent_name(named_session(table.live, coordination.session));
-    return true;
-}
-
 void local_node::impl::observe_session(const node_request& in, scope_table& table, node_reply& out) {
     auto& coordination = out.coordination.get();
-    coordination.session = in.session.empty() ? open_session(table.live, table.locks, in) : in.session;
+    if (in.session.empty())
+        fail(nodes::code::invalid_record, "observing names the handle");
+    coordination.session = in.session;
     auto& member = named_session(table.live, coordination.session);
-    check_parent(member, in.parent);
-    coordination.parent = parent_name(member);
     member.touched = table.now;
     const auto heads = selected_heads(in.revision);
     out.version = version(heads);
@@ -1564,8 +1555,8 @@ void local_node::impl::observe_session(const node_request& in, scope_table& tabl
 
 void local_node::impl::list_observations(const node_request& in, scope_table& table, node_reply& out) {
     if (in.session.empty())
-        fail("observation_required", "read the source and carry the returned handle");
-    check_parent(named_session(table.live, in.session), in.parent);
+        fail("observation_required", "read the source before writing it");
+    (void)named_session(table.live, in.session);
     const auto state = source.projection(head.value());
     statement q{*db, "SELECT path,first,last,file,revision,whole FROM session_observations "
                      "WHERE session=?1 AND file=?2 ORDER BY rowid DESC"};
@@ -1582,51 +1573,38 @@ void local_node::impl::list_observations(const node_request& in, scope_table& ta
     }
 }
 
-auto local_node::impl::close_members(std::vector<session_record>& live, const std::vector<lock_record>& locks, const std::vector<std::string>& ids,
+auto local_node::impl::close_members(std::vector<session_record>& live, std::vector<lock_record>& locks, const std::vector<std::string>& ids,
                                      std::string_view reason) -> std::vector<session_close> {
     if (ids.empty() || std::ranges::any_of(ids, &std::string::empty))
-        fail("invalid_argument", "close names the sessions to end");
+        fail("invalid_argument", "close names the handles to end");
     std::vector<session_close> results;
     std::set<std::string, std::less<>> handled, closed;
-    const auto stored_locks = read_records<lock_record>(*db, "scope_locks");
-    std::set<std::string_view> writers;
-    for (const auto& lock : stored_locks)
-        if (!lock.pending.empty())
-            writers.insert(lock.session);
     for (const auto& id : ids) {
         if (!handled.insert(id).second)
             continue;
         const auto key = "session-close:" + id;
         auto found = find_session(live, id);
-        const auto reservations = std::ranges::count_if(locks, [&](const auto& lock) { return lock.session == id && lock.pending.empty(); });
-        if (found == live.end() || (!found->touched && !reservations)) {
+        if (found == live.end()) {
             if (const auto saved = coordination(key)) {
                 auto result = json::read<session_close>(saved->at("result").text());
                 if (!result)
                     fail(nodes::code::storage_failure, "session close record is unreadable");
                 result->released_locks = 0;
                 results.push_back(std::move(*result));
-                continue;
-            }
-            if (found == live.end()) {
+            } else
                 results.push_back({id, "not_found"});
-                continue;
-            }
+            continue;
         }
-
-        const auto revision = version(head.value());
-        auto label = revision_label(revision);
+        auto label = revision_label(version(head.value()));
         if (label.empty())
             fail(nodes::code::storage_failure, "the session's final revision has no public name");
-        if (writers.contains(id))
-            found->touched = 0;
-        else
-            live.erase(found);
+        live.erase(found);
+        const auto released = std::erase_if(locks, [&](const auto& lock) { return lock.session == id; });
         session_close result{.session = id,
                              .status = "closed",
                              .reason = std::string{reason},
                              .version = std::move(label),
-                             .released_locks = static_cast<std::uint64_t>(reservations)};
+                             .released_locks = static_cast<std::uint64_t>(released)};
         metadata(key, codec::encode(value::map{{"result", json::write(result)}}));
         results.push_back(std::move(result));
         closed.insert(id);
@@ -1636,12 +1614,22 @@ auto local_node::impl::close_members(std::vector<session_record>& live, const st
 }
 
 void local_node::impl::close_sessions(const node_request& in, scope_table& table, node_reply& out) {
-    const auto reason = in.end_reason.value_or("cancelled");
+    const auto reason = in.end_reason.value_or("completed");
     if (reason != "completed" && reason != "cancelled")
         fail("invalid_argument", "close reason must be completed or cancelled");
-    auto ids = in.sessions.empty() ? std::vector<std::string>{in.session} : in.sessions;
+    auto ids = in.sessions;
+    if (!in.session.empty())
+        ids.push_back(in.session);
+    // An agent the plugin ends closes the handle bound to it; one that never made a call has none.
+    if (!in.agent.empty()) {
+        if (auto id = bound_session(table.live, in.agent))
+            ids.push_back(*id);
+        else if (ids.empty()) {
+            out.coordination.get().closures.emplace();
+            return;
+        }
+    }
     out.coordination.get().closures = close_members(table.live, table.locks, ids, reason);
-    std::erase_if(table.locks, [&](const auto& lock) { return lock.pending.empty() && std::ranges::contains(ids, lock.session); });
 }
 
 void local_node::impl::list_scopes(const node_request& in, scope_table& table, const source_state& state, node_reply& out) {
@@ -1692,101 +1680,6 @@ void local_node::impl::collect_locks(const node_request& in, const scope_table& 
             lock.idle_seconds = table.now >= member->touched ? table.now - member->touched : 0;
         coordination.locks.push_back(std::move(lock));
     }
-}
-
-// A session can release its explicit reservations. A call without a session names the reservations directly.
-void local_node::impl::release_scopes(const node_request& in, scope_table& table, const source_state& state, node_reply& out) {
-    if (in.session.empty() && in.symbols.empty())
-        fail(nodes::code::invalid_record, "release without a session names the scopes to release");
-    auto& results = out.coordination.get().releases.emplace();
-    syntax_outlines outlines;
-    auto release = [&](const std::string& symbol, auto match) {
-        bool matched = false;
-        std::erase_if(table.locks, [&](const lock_record& lock) {
-            if (!match(lock))
-                return false;
-            matched = true;
-            const bool mine = in.session.empty() || lock.session == in.session;
-            auto held = lock_reply(lock, state, out.version, outlines);
-            const bool remove = mine && lock.pending.empty();
-            const auto status = !mine ? "held_by_other" : remove ? "released" : "active_write";
-            results.push_back({symbol.empty() ? lock.scope : symbol, status, std::move(held)});
-            return remove;
-        });
-        return matched;
-    };
-    if (in.symbols.empty() && !release({}, [&](const auto& lock) { return lock.session == in.session; }))
-        results.push_back({{}, "not_held"});
-    for (const auto& symbol : in.symbols) {
-        std::string label = symbol;
-        if (symbol.find('#') == std::string::npos && symbol.find(':') != std::string::npos) {
-            if (release(symbol, [&](const auto& lock) { return lock.scope == symbol; }))
-                continue;
-            try {
-                label = symbol_lock(state, symbol).scope;
-            } catch (const error& e) {
-                if (e.code == nodes::code::storage_failure)
-                    throw;
-            }
-        }
-        if (!release(symbol, [&](const auto& lock) { return lock.scope == label || lock.path == label; }))
-            results.push_back({symbol, "not_held"});
-    }
-    if (!in.session.empty())
-        named_session(table.live, in.session).touched = table.now;
-}
-
-void local_node::impl::acquire_scopes(const node_request& in, scope_table& table, const source_state& state, node_reply& out) {
-    if (in.symbols.empty())
-        fail(nodes::code::invalid_record, "acquire requires the scopes to hold");
-    const bool recorded = !in.operation_input.empty();
-    auto& coordination = out.coordination.get();
-    if (coordination.session.empty()) {
-        if (!recorded)
-            fail(nodes::code::invalid_record, "opening a session to acquire scopes requires an operation");
-        coordination.session = open_session(table.live, table.locks, in);
-    }
-    auto& member = named_session(table.live, coordination.session);
-    check_parent(member, in.parent);
-    coordination.parent = parent_name(member);
-    const auto note = in.note.empty() ? member.note : in.note;
-    syntax_outlines outlines;
-    for (const auto& symbol : in.symbols) {
-        auto wanted = symbol_lock(state, symbol);
-        const auto wanted_range = lock_range(wanted, state, outlines);
-        optional_ref<lock_record> covered;
-        for (const auto& lock : table.locks) {
-            const auto range = lock_range(lock, state, outlines);
-            if (lock.session == coordination.session) {
-                if (lock_covers(lock, range, wanted, wanted_range))
-                    covered = std::cref(lock);
-                continue;
-            }
-            if (!can_claim(lock, table.live, member.id) && locks_meet(lock, range, wanted, wanted_range)) {
-                const auto file = state.files.find(lock.file);
-                auto location =
-                    range && file != state.files.end() ? lock_conflict_location(lock, std::cref(*file->second), range->scope) : lock_conflict_location(lock);
-                refuse_edit("scope_conflict", wanted.scope + " overlaps " + locked_for(lock), in, head.value(), {std::move(location)});
-            }
-        }
-        if (covered) {
-            coordination.locks.push_back(lock_reply(covered->get(), state, out.version, outlines));
-            coordination.locks.back().status = "covered_by";
-            continue;
-        }
-        const auto reservations = std::ranges::count_if(table.locks, [](const auto& lock) { return lock.pending.empty(); });
-        if (std::cmp_greater_equal(reservations, constants::scope_lock_limit))
-            fail(nodes::code::resource_limit, "too many explicit reservations");
-        wanted.session = coordination.session;
-        wanted.note = note;
-        wanted.version = out.version;
-        table.locks.push_back(std::move(wanted));
-        coordination.locks.push_back(lock_reply(table.locks.back(), state, out.version, outlines));
-        coordination.locks.back().status = "added";
-    }
-    member.touched = table.now;
-    if (recorded)
-        record_outcome(in, out, in.operation_input);
 }
 
 static auto same_text(const source_file& before, const semantic::place& was, const source_file& after, const semantic::place& now) -> bool {

@@ -573,11 +573,12 @@ public:
             changes.emplace_back(object{{"kind", "create"}, {"path", std::string{prefix} + path}, {"text", test::slurp(file)}});
         auto seeded = test::decode<value>(test::tool(port_, "source_edit",
                                                      json::write(object{{"project", "app"},
+                                                                        {"agent", "fixture"},
                                                                         {"operation_id", std::string{prefix} + "fixture-seed"},
                                                                         {"observed", field(initial, "version")},
                                                                         {"changes", std::move(changes)}})));
-        if (auto session = property(seeded, "handle"); session && !string(*session).empty())
-            test::tool(port_, "scope", json::write(object{{"project", "app"}, {"action", "close"}, {"reason", "completed"}, {"handle", *session}}));
+        test::require(property(seeded, "receipt").has_value(), "fixture seed failed");
+        test::request(port_, http::method::POST, "/api/v1/projects/app/handles/close", R"({"agent":"fixture"})");
     }
 
     auto root() const -> std::string { return root_.dir.string(); }

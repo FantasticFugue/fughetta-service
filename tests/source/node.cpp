@@ -41,6 +41,12 @@ auto good(nodes::local_node& node, nodes::node_request request) -> nodes::node_r
         throw std::runtime_error(request.action + ": " + out.reason);
     return out;
 }
+// The handle the plugin binds to one agent: the same on every call, a child of its parent agent's handle.
+auto bind_agent(nodes::local_node& node, std::string_view agent, std::string_view parent = {}, std::uint64_t idle = 0) -> std::string {
+    return good(node, {.action = "session_bind", .agent = std::string{agent}, .parent_agent = std::string{parent}, .session_idle = idle})
+        .coordination.get()
+        .session;
+}
 auto text(const nodes::node_reply& reply, std::string_view path) -> std::string {
     for (auto& f : reply.files)
         if (f.path == path)
@@ -116,8 +122,8 @@ const auto cases = [] {
         const std::string path = "shared.cpp";
         const std::string source = "int first() { return 1; }\n";
         const auto base = workspace.seed(path, source);
-        const auto writer = good(node, {.action = "session_observe", .revision = base.version}).coordination.get().session;
-        const auto reader = good(node, {.action = "session_observe", .revision = base.version}).coordination.get().session;
+        const auto writer = bind_agent(node, "writer");
+        const auto reader = bind_agent(node, "reader");
         const auto changed = good(node, {.action = "apply",
                                          .session = writer,
                                          .hold = true,
@@ -136,7 +142,7 @@ const auto cases = [] {
         peers workspace;
         auto& node = workspace.a;
         const auto base = workspace.seed("notes.txt", "first\n");
-        const auto session = good(node, {.action = "session_resolve", .hold = true}).coordination.get().session;
+        const auto session = bind_agent(node, "drafter");
         const auto draft = good(node, {.action = "apply",
                                        .session = session,
                                        .hold = true,
@@ -146,7 +152,7 @@ const auto cases = [] {
         const auto close = good(node, {.action = "session_close", .sessions = {session, "absent"}, .end_reason = "cancelled"});
         const auto& members = close.coordination.get().closures.value();
         expect(fatal(members.size() == 2u));
-        expect(members[0].status == "closed" && members[0].reason == "cancelled" && members[0].released_locks == 0u);
+        expect(members[0].status == "closed" && members[0].reason == "cancelled" && members[0].released_locks == 1u);
         expect(members[1].status == "not_found");
         const auto retry = good(node, {.action = "session_close", .session = session, .end_reason = "completed"});
         expect(retry.coordination.get().closures->front().reason == "cancelled" && retry.coordination.get().closures->front().released_locks == 0u);
@@ -161,8 +167,8 @@ const auto cases = [] {
         const std::string path = "contract.cpp";
         const std::string source = "int callee(int value) { return value; }\nint caller() { return callee(1); }\n";
         const auto base = workspace.seed(path, source);
-        const auto caller = good(node, {.action = "session_observe", .revision = base.version}).coordination.get().session;
-        const auto callee = good(node, {.action = "session_observe", .revision = base.version}).coordination.get().session;
+        const auto caller = bind_agent(node, "caller");
+        const auto callee = bind_agent(node, "callee");
         const auto changed =
             good(node, {.action = "apply",
                         .session = callee,
@@ -256,20 +262,19 @@ const auto cases = [] {
         peers workspace;
         auto& node = workspace.a;
         const auto initial = workspace.seed("x", "abcd");
-        const nodes::node_request acquire{.action = "scope_acquire",
-                                          .symbols = {"x"},
-                                          .operation = op("acquire-first"),
-                                          .caller_operation = "reserve",
-                                          .operation_input = op("acquire-input")};
-        const auto opened = good(node, acquire);
-        const auto session = opened.coordination.get().session;
-        expect(!session.empty() && opened.coordination.get().locks.size() == 1u);
+        const auto session = bind_agent(node, "writer");
+        const auto written = good(node, {.action = "apply",
+                                         .session = session,
+                                         .hold = true,
+                                         .operation = op("write-first"),
+                                         .expected = initial.frontier,
+                                         .edits = {{.kind = nodes::edit_kind::create, .path = "y", .text = "y"}}});
         good(node, {.action = "session_close", .session = session});
-        const auto recovered = good(node, {.action = "receipt", .operation = acquire.operation});
-        expect(recovered.coordination.get().session == session && recovered.coordination.get().locks.size() == 1u);
+        const auto recovered = good(node, {.action = "receipt", .operation = op("write-first")});
+        expect(recovered.version == written.version && recovered.coordination.get().session == session);
         const auto original = good(node, {.action = "read", .revision = initial.labels.get().revision_name, .target = "x"});
         expect(original.version == initial.version && text(original, "x") == "abcd");
-        const auto edited = change(node, "short-contribution", initial.frontier, {.kind = nodes::edit_kind::edit, .path = "x", .text = "Z"});
+        const auto edited = change(node, "short-contribution", written.frontier, {.kind = nodes::edit_kind::edit, .path = "x", .text = "Z"});
         const auto history = good(node, {.action = "history"});
         expect(history.history.back().contribution == edited.labels.get().contribution);
         const auto overview = good(node, {.action = "history", .limit = 1, .contributions = {.history_scope = nodes::history_filter{.path_prefix = "x"}}});
@@ -644,7 +649,7 @@ const auto cases = [] {
         auto pinned = good(node, {.action = "scope_register", .revision = base.version, .declaration_ranges = {{"run", {"a.cpp", 4, 7}}}});
         expect(pinned.declaration_anchors.at("run") == original.declaration_anchors.at("run"));
     };
-    "closing and releasing return reservations while writes keep their scopes"_test = [] {
+    "closing a handle releases the scopes its writes hold and keeps its contributions"_test = [] {
         test::scratch tmp{"scope-sessions"};
         nodes::local_node node{tmp.dir / "a"};
         good(node, {.action = "initialize"});
@@ -652,14 +657,14 @@ const auto cases = [] {
             good(node, {.action = "apply",
                         .operation = op("session-seed"),
                         .edits = {{.kind = nodes::edit_kind::create, .path = "a.cpp", .text = "int f() {\n  return 1;\n}\nint g() {\n  return 2;\n}\n"}}});
-        auto open = [&](std::string id) {
-            auto out = good(node, {.action = "session_resolve", .hold = true, .operation = op(id)});
-            expect(mnemonic::well_formed(out.coordination.get().session)) << out.coordination.get().session;
-            return out.coordination.get().session;
+        auto open = [&](std::string agent) {
+            auto session = bind_agent(node, agent);
+            expect(mnemonic::well_formed(session)) << session;
+            return session;
         };
         auto first = open("first"), second = open("second");
         expect(first != second);
-        // A retried opening answers with the same session.
+        // The same agent is bound to the same handle on every call.
         expect(open("first") == first);
         auto write = [&](std::string id, std::string session, std::uint64_t offset, std::string text) {
             auto out = attempt(node, {.action = "apply",
@@ -686,46 +691,57 @@ const auto cases = [] {
         expect(intruder.code == "scope_conflict" && intruder.reason.contains(first) && intruder.reason.contains("rename f")) << intruder.reason;
         expect(write("loose", "", 19, "7").code == "scope_conflict");
         expect(write("other scope", second, 43, "8").code == "ok");
-        // Explicit holds name scopes by symbol and meet the same refusals.
-        auto taken = attempt(node, {.action = "scope_acquire", .session = first, .symbols = {"a.cpp#g"}});
-        expect(taken.code == "scope_conflict" && taken.reason.contains(second)) << taken.reason;
-        auto missing = attempt(node, {.action = "scope_acquire", .session = first, .symbols = {"a.cpp#h"}});
-        expect(missing.code == "symbol_not_found") << missing.code;
-        // A mistyped session is refused with the one it was meant to be.
-        auto typo = first;
-        typo.back() = typo.back() == 'a' ? 'b' : 'a';
-        auto mistyped = attempt(node, {.action = "session_resolve", .session = typo});
-        expect(mistyped.code == "session_not_found" && mistyped.reason.contains(first)) << mistyped.reason;
-        good(node, {.action = "scope_acquire", .session = first, .symbols = {"notes.txt"}});
         const auto closed = good(node, {.action = "session_close", .session = first, .end_reason = "completed"});
         expect(closed.coordination.get().closures->front().released_locks == 1u);
-        expect(good(node, {.action = "scope_list"}).coordination.get().locks.size() == 2u);
-        expect(write("after close", second, 19, "9").code == "scope_conflict");
-        good(node, {.action = "scope_acquire", .session = second, .symbols = {"notes.txt"}});
-        const auto refused_release = good(node, {.action = "scope_release", .session = second, .symbols = {"missing", "a.cpp#g"}});
-        const auto& refused_results = refused_release.coordination.get().releases.value();
-        expect(fatal(refused_results.size() == 2u));
-        expect(refused_results[0].status == "not_held" && refused_results[1].status == "active_write");
-        const auto released = good(node, {.action = "scope_release", .session = second});
-        const auto& release_results = released.coordination.get().releases.value();
-        expect(release_results.size() == 2u && std::ranges::count(release_results, "released", &nodes::scope_release::status) == 1 &&
-               std::ranges::count(release_results, "active_write", &nodes::scope_release::status) == 1);
-        expect(good(node, {.action = "scope_list"}).coordination.get().locks.size() == 2u);
-        expect(text(good(node, {.action = "read", .target = "a.cpp"}), "a.cpp") == "int f() {\n  return 6;\n}\nint g() {\n  return 8;\n}\n");
+        expect(good(node, {.action = "scope_list"}).coordination.get().locks.size() == 1u);
+        expect(write("after close", second, 19, "9").code == "ok");
+        expect(text(good(node, {.action = "read", .target = "a.cpp"}), "a.cpp") == "int f() {\n  return 9;\n}\nint g() {\n  return 8;\n}\n");
+        // A closed handle writes nothing; its agent is bound to a new one.
+        expect(write("closed handle", first, 43, "3").code == "session_not_found");
+        expect(open("first") != first);
+        // A closed handle's reverted write regains no scope when another agent redoes it.
+        good(node, {.action = "session_close", .session = second, .end_reason = "completed"});
+        const auto third = open("third");
+        const auto undone = write("undone", third, 19, "4");
+        expect(fatal(undone.code == "ok")) << undone.reason;
+        const auto reversed = attempt(node, {.action = "reverse",
+                                             .session = third,
+                                             .hold = true,
+                                             .operation = op("third reverses"),
+                                             .expected = state.frontier,
+                                             .target = undone.frontier.front()});
+        expect(fatal(reversed.code == "ok")) << reversed.reason;
+        good(node, {.action = "session_close", .session = third, .end_reason = "completed"});
+        const auto redone =
+            attempt(node, {.action = "redo", .operation = op("redo after close"), .expected = reversed.frontier, .target = undone.frontier.front()});
+        expect(fatal(redone.code == "ok")) << redone.reason;
+        state = redone;
+        expect(good(node, {.action = "scope_list"}).coordination.get().locks.empty());
+        expect(write("after redo", open("fourth"), 19, "2").code == "ok");
     };
-    "a descendant can claim a reservation and its edits exclude siblings"_test = [] {
+    "a descendant writes in its ancestor's scopes and its edits exclude siblings"_test = [] {
         peers workspace;
         auto& node = workspace.a;
         const std::string path = "a.cpp", source = "int one() { return 1; }\nint two() { return 2; }\n";
         const auto base = workspace.seed(path, source);
-        const auto root = good(node, {.action = "session_resolve", .hold = true}).coordination.get().session;
-        const auto first = good(node, {.action = "session_resolve", .parent = root, .hold = true}).coordination.get().session;
-        const auto sibling = good(node, {.action = "session_resolve", .parent = root, .hold = true}).coordination.get().session;
-        good(node, {.action = "scope_acquire", .session = root, .symbols = {path}});
-        auto reserved = good(node, {.action = "scope_acquire", .session = first, .symbols = {path + "#one"}});
-        expect(reserved.coordination.get().parent == root && reserved.coordination.get().locks[0].session == first);
-        const auto other = good(node, {.action = "scope_release", .session = sibling, .symbols = {path + "#one"}});
-        expect(other.coordination.get().releases->front().status == "held_by_other");
+        // A sub-agent's first call opens its parent agent's handle when the parent has made none.
+        const auto first = bind_agent(node, "first", "root");
+        const auto root = bind_agent(node, "root");
+        const auto sibling = bind_agent(node, "sibling", "root");
+        // A grandchild that calls before its parent opens the parent as a root; the parent's first call attaches it.
+        const auto grandchild = bind_agent(node, "grandchild", "middle");
+        const auto middle = bind_agent(node, "middle", "root");
+        expect(bind_agent(node, "middle", "root") == middle);
+        // A parent never becomes a child of its own descendant.
+        expect(bind_agent(node, "root", "grandchild") == root);
+        const auto listed = good(node, {.action = "scope_list"}).coordination.get().sessions;
+        const auto parent_of = [&](const std::string& id) {
+            const auto found = std::ranges::find(listed, id, &nodes::session_view::id);
+            return found == listed.end() ? std::optional<std::string>{} : found->parent;
+        };
+        expect(parent_of(first) == std::optional{root} && parent_of(sibling) == std::optional{root});
+        expect(parent_of(grandchild) == std::optional{middle} && parent_of(middle) == std::optional{root});
+        expect(std::ranges::contains(listed, root, &nodes::session_view::id) && !parent_of(root));
         auto write = [&](const std::string& session, std::string_view operation, char digit, const std::vector<std::string>& frontier) {
             return attempt(node, {.action = "apply",
                                   .session = session,
@@ -746,21 +762,24 @@ const auto cases = [] {
                    .code == "scope_conflict");
         const auto parent_edit = write(root, "root writes two", '2', child_edit.frontier);
         expect(fatal(parent_edit.code == "ok")) << parent_edit.reason;
-        expect(write(sibling, "sibling writes two", '2', parent_edit.frontier).code == "scope_conflict");
-        expect(attempt(node, {.action = "session_resolve", .session = first, .parent = sibling}).code == "context_mismatch");
+        // A descendant writes in its ancestor's scope and then holds it.
+        const auto sibling_edit = write(sibling, "sibling writes two", '2', parent_edit.frontier);
+        expect(fatal(sibling_edit.code == "ok")) << sibling_edit.reason;
         good(node, {.action = "session_close", .session = root});
-        const auto child = good(node, {.action = "session_resolve", .parent = root, .hold = true});
-        expect(child.coordination.get().parent == root);
-        expect(write(child.coordination.get().session, "after root closed", '2', parent_edit.frontier).code == "scope_conflict");
+        // Closing the root releases its scopes; the root agent's next child opens under a new root handle and is not the
+        // sibling's descendant.
+        const auto child = bind_agent(node, "child", "root");
+        expect(bind_agent(node, "root") != root);
+        expect(write(child, "child writes two", '2', sibling_edit.frontier).code == "scope_conflict");
+        good(node, {.action = "session_close", .session = sibling});
+        expect(write(child, "after sibling closed", '2', sibling_edit.frontier).code == "ok");
     };
     "a C++ declaration macro preserves the lock on its function"_test = [] {
         peers workspace;
         const std::string path = "macro.cpp";
         const std::string source = "namespace project {\nMACRO void f() { int a = 1; int b = 2; }\nvoid g() { int c = 3; }\n}\n";
         const auto base = workspace.seed(path, source);
-        auto open = [&](std::string_view operation) {
-            return good(workspace.a, {.action = "session_resolve", .hold = true, .operation = op(operation)}).coordination.get().session;
-        };
+        auto open = [&](std::string_view operation) { return bind_agent(workspace.a, operation); };
         const auto first = open("macro-first-session");
         const auto second = open("macro-second-session");
         auto edit = [&](const nodes::node_reply& seen, std::string_view operation, const std::string& session, std::string_view marker) {
@@ -795,8 +814,8 @@ const auto cases = [] {
                                                     .ownership = owner,
                                                     .location = {.source = semantic::place{path, 0, source.rfind('}') + 1}},
                                                     .kind = kind::make<"type">()}}});
-            const auto skeleton = good(workspace.a, {.action = "session_resolve", .hold = true, .operation = op("server-fields")}).coordination.get().session;
-            const auto body = good(workspace.a, {.action = "session_resolve", .hold = true, .operation = op("server-body")}).coordination.get().session;
+            const auto skeleton = bind_agent(workspace.a, "server-fields");
+            const auto body = bind_agent(workspace.a, "server-body");
             auto write = [&](bool member_field) {
                 return good(workspace.a, {.action = "apply",
                                           .session = member_field ? skeleton : body,
@@ -835,7 +854,7 @@ const auto cases = [] {
                                              .edits = {{.kind = nodes::edit_kind::create, .path = path, .text = "#include <utility>\nvoid incomplete() {\n"},
                                                        {.kind = nodes::edit_kind::create, .path = manifest_path, .text = manifest}}});
         auto write = [&](std::string_view name, std::string imports, std::string dependency) {
-            const auto session = good(workspace.a, {.action = "session_resolve", .hold = true, .operation = op(name)}).coordination.get().session;
+            const auto session = bind_agent(workspace.a, name);
             return good(workspace.a,
                         {.action = "apply",
                          .session = session,
@@ -862,8 +881,8 @@ const auto cases = [] {
         peers workspace;
         auto& node = workspace.a;
         const auto base = workspace.seed("plain.txt", "abcd\n");
-        const auto first = good(node, {.action = "session_observe", .revision = base.version}).coordination.get().session;
-        const auto second = good(node, {.action = "session_observe", .revision = base.version}).coordination.get().session;
+        const auto first = bind_agent(node, "first");
+        const auto second = bind_agent(node, "second");
         auto write = [&](std::string_view name, const std::string& session, std::uint64_t offset, std::string text) {
             return attempt(node, {.action = "apply",
                                   .session = session,
@@ -881,53 +900,68 @@ const auto cases = [] {
         good(node, {.action = "session_close", .session = first, .end_reason = "completed"});
         expect(read() == "aBCd\n");
     };
-    "an idle handle keeps its write scope until reversal and regains it on redo"_test = [] {
+    "an idle handle releases its write scopes and its contributions stay"_test = [] {
         peers workspace;
         auto& node = workspace.a;
         const auto base = workspace.seed("notes.txt", "first line\n");
-        const auto holder =
-            good(node,
-                 {.action = "session_observe", .revision = base.version, .session_idle = 1, .observations = {{.range = {.path = "notes.txt"}, .whole = true}}})
-                .coordination.get()
-                .session;
+        const auto holder = bind_agent(node, "holder", {}, 1);
+        good(node,
+             {.action = "session_observe", .revision = base.version, .session = holder, .observations = {{.range = {.path = "notes.txt"}, .whole = true}}});
         const auto written = good(node, {.action = "apply",
                                          .session = holder,
                                          .hold = true,
                                          .operation = op("edit with a scope"),
                                          .expected = base.frontier,
                                          .edits = {{.kind = nodes::edit_kind::edit, .path = "notes.txt", .text = "new", .count = 5}}});
-        auto held = [&] {
+        auto held = [&](const std::string& session) {
             const auto status = good(*workspace.b, {.action = "scope_list"});
-            return std::ranges::any_of(status.coordination.get().locks, [&](const auto& lock) { return lock.session == holder && lock.path == "notes.txt"; });
+            return std::ranges::any_of(status.coordination.get().locks, [&](const auto& lock) { return lock.session == session && lock.path == "notes.txt"; });
         };
-        expect(held());
+        expect(held(holder));
         test::eventually([&] {
             node.expire_idle_sessions();
             return node.coordination_counts().sessions == 0;
         });
-        expect(node.coordination_counts().observations == 0u && held());
-        good(node, {.action = "session_close", .session = holder});
-        expect(held());
+        expect(node.coordination_counts().observations == 0u && !held(holder));
+        expect(text(good(node, {.action = "read", .target = "notes.txt"}), "notes.txt") == "new line\n");
+        expect(attempt(node, {.action = "reverse",
+                              .session = holder,
+                              .hold = true,
+                              .operation = op("reverse from an ended handle"),
+                              .expected = written.frontier,
+                              .target = written.labels.get().contribution})
+                   .code == "session_not_found");
+        const auto again = bind_agent(node, "holder");
+        expect(again != holder);
         const auto reversed = good(node, {.action = "reverse",
-                                          .session = holder,
+                                          .session = again,
                                           .hold = true,
                                           .operation = op("reverse scoped write"),
                                           .expected = written.frontier,
                                           .target = written.labels.get().contribution});
-        expect(!held());
-        good(node, {.action = "scope_acquire", .session = holder, .symbols = {"another.txt"}});
-        good(node, {.action = "scope_release", .session = holder, .symbols = {"another.txt"}});
-        test::eventually([&] {
-            node.expire_idle_sessions();
-            return node.coordination_counts().sessions == 0;
-        });
         good(node, {.action = "redo",
-                    .session = holder,
+                    .session = again,
                     .hold = true,
                     .operation = op("redo scoped write"),
                     .expected = reversed.frontier,
                     .target = written.labels.get().contribution});
-        expect(held());
+        expect(text(good(node, {.action = "read", .target = "notes.txt"}), "notes.txt") == "new line\n");
+    };
+    "a child follows its parent agent to the handle that replaced an idle one"_test = [] {
+        peers workspace;
+        auto& node = workspace.a;
+        const auto parent = bind_agent(node, "lead", {}, 1);
+        const auto child = bind_agent(node, "helper", "lead");
+        test::eventually([&] {
+            node.expire_idle_sessions();
+            return node.coordination_counts().sessions == 1;
+        });
+        const auto renewed = bind_agent(node, "lead");
+        expect(renewed != parent);
+        expect(bind_agent(node, "helper", "lead") == child);
+        const auto listed = good(node, {.action = "scope_list"}).coordination.get().sessions;
+        const auto found = std::ranges::find(listed, child, &nodes::session_view::id);
+        expect(found != listed.end() && found->parent == std::optional{renewed});
     };
     "whole-file writes retain unchanged Unicode anchors for concurrent edits and reversal"_test = [] {
         peers workspace;
@@ -978,8 +1012,7 @@ const auto cases = [] {
         auto state =
             good(node, {.action = "apply", .operation = op("path-seed"), .edits = {{.kind = nodes::edit_kind::create, .path = "dir/x", .text = "text"}}});
         const auto before_move = state.version;
-        auto holder = good(node, {.action = "session_resolve", .hold = true, .operation = op("path-holder")}).coordination.get().session;
-        good(node, {.action = "scope_acquire", .session = holder, .symbols = {"dir/x", "target"}});
+        auto holder = bind_agent(node, "path-holder");
         auto apply = [&](std::string id, nodes::edit edit, bool owns = false) {
             auto out = attempt(node, {.action = "apply",
                                       .session = owns ? holder : std::string{},
@@ -991,18 +1024,18 @@ const auto cases = [] {
                 state = out;
             return out;
         };
+        expect(apply("holder-edit", {.kind = nodes::edit_kind::edit, .path = "dir/x", .text = "s", .offset = 4}, true).code == "ok");
         expect(apply("sibling", {.kind = nodes::edit_kind::create, .path = "target-other/x", .text = "free"}).code == "ok");
         expect(apply("ancestor", {.kind = nodes::edit_kind::directory_move, .path = "dir", .target = "elsewhere"}).code == "scope_conflict");
-        expect(apply("destination", {.kind = nodes::edit_kind::move, .path = "target-other/x", .target = "target/x"}).code == "scope_conflict");
         expect(apply("owner-move", {.kind = nodes::edit_kind::directory_move, .path = "dir", .target = "target"}, true).code == "ok");
         const auto moved_revision = state.version;
         expect(apply("moved-file", {.kind = nodes::edit_kind::edit, .path = "target/x", .text = "!", .offset = 1}).code == "scope_conflict");
         expect(apply("owner-edit", {.kind = nodes::edit_kind::edit, .path = "target/x", .text = "!", .offset = 1}, true).code == "ok");
         expect(good(node, {.action = "tree", .revision = state.version}).base_version == moved_revision);
-        const auto reader =
-            good(node, {.action = "session_observe", .revision = before_move, .observations = {{{"dir/x"}, {}, {}, true}}}).coordination.get().session;
-        const auto range_reader =
-            good(node, {.action = "session_observe", .revision = before_move, .observations = {{{"dir/x", 0, 1}}}}).coordination.get().session;
+        const auto reader = bind_agent(node, "reader");
+        good(node, {.action = "session_observe", .revision = before_move, .session = reader, .observations = {{{"dir/x"}, {}, {}, true}}});
+        const auto range_reader = bind_agent(node, "range-reader");
+        good(node, {.action = "session_observe", .revision = before_move, .session = range_reader, .observations = {{{"dir/x", 0, 1}}}});
         const auto diagnostics = good(node, {.action = "scope_match_observations",
                                              .revision = state.version,
                                              .session = range_reader,
@@ -1013,15 +1046,10 @@ const auto cases = [] {
         const auto& observations = observed.coordination.get().observations;
         expect(observed.files.size() == 1u && observed.files.front().path == "target/x" && observations.size() == 1u &&
                observations.front().range.path == "dir/x");
-        // Forgetting drops only the holder's observations; its locks still refuse the next write.
-        good(node, {.action = "session_forget", .session = holder});
-        expect(good(node, {.action = "session_observations", .session = holder, .symbols = {"target/x"}}).coordination.get().observations.empty());
-        expect(good(node, {.action = "session_observations", .session = reader, .symbols = {"target/x"}}).coordination.get().observations.size() == 1u);
-        expect(attempt(node, {.action = "session_forget", .session = "unknown-session-name"}).code == "session_not_found");
-        expect(apply("reclaim-source", {.kind = nodes::edit_kind::create, .path = "dir/other", .text = "held"}).code == "scope_conflict");
+        expect(text(good(node, {.action = "read", .target = "target/x"}), "target/x") == "t!exts");
+        // Closing the holder releases its scopes.
         good(node, {.action = "session_close", .session = holder});
-        expect(apply("reuse-source", {.kind = nodes::edit_kind::create, .path = "dir/other", .text = "held"}).code == "scope_conflict");
-        expect(text(good(node, {.action = "read", .target = "target/x"}), "target/x") == "t!ext");
+        expect(apply("after-close", {.kind = nodes::edit_kind::edit, .path = "target/x", .text = "?", .offset = 0}).code == "ok");
     };
     "an apply from an older version lands unless its enclosing scope changed"_test = [] {
         using kind = decltype(semantic::records::scope::kind);
@@ -1088,7 +1116,7 @@ const auto cases = [] {
         const auto classified = good(workspace.a, {.action = "scope_classify", .revision = a.version, .target = base.version});
         expect(classified.classification && classified.classification->body_only && !classified.classification->sealed_body_only);
     };
-    "C++ module declarations and explicit namespace locks have source ranges"_test = [] {
+    "C++ module declaration and namespace locks have source ranges"_test = [] {
         peers workspace;
         const std::string path = "module.cppm";
         const std::string original = "export module scopes;\n"
@@ -1100,19 +1128,26 @@ const auto cases = [] {
                                      "enum class Kind { a, b };\n"
                                      "}\n";
         const auto base = workspace.seed(path, original);
-        const auto session = good(workspace.a, {.action = "session_resolve", .hold = true}).coordination.get().session;
+        const auto session = bind_agent(workspace.a, "holder");
         const auto held =
-            good(workspace.a, {.action = "scope_acquire", .session = session, .symbols = {path + "#second", path + "#Count", path + ":3", path + "#local"}});
-        const auto& locks = held.coordination.get().locks;
-        expect(fatal(locks.size() == 4u));
-        expect(locks[0].scope == path + "#second" && locks[0].begin == original.find("export constexpr"));
-        expect(locks[1].scope == path + "#Count" && locks[2].scope == path + ":3" && locks[3].scope == path + "#local");
+            good(workspace.a, {.action = "apply",
+                               .session = session,
+                               .hold = true,
+                               .operation = op("hold-declarations"),
+                               .expected = base.frontier,
+                               .edits = {{.kind = nodes::edit_kind::edit, .path = path, .text = "3", .offset = original.find("2;"), .count = 1},
+                                         {.kind = nodes::edit_kind::edit, .path = path, .text = "x", .offset = original.find("{ a") + 2, .count = 1}}});
+        const auto locks = good(workspace.a, {.action = "scope_list"}).coordination.get().locks;
+        // One declaration with two declarators is one scope, named by its first.
+        const auto declaration = std::ranges::find(locks, path + "#first", &nodes::scope_lock::scope);
+        expect(fatal(declaration != locks.end())) << locks.size() << (locks.empty() ? std::string{} : locks.front().scope);
+        expect(declaration->begin == original.find("export constexpr"));
         const auto refused =
             attempt(*workspace.b, {.action = "apply",
                                    .operation = op("change-enum"),
-                                   .expected = base.frontier,
+                                   .expected = held.frontier,
                                    .edits = {{.kind = nodes::edit_kind::edit, .path = path, .text = "c", .offset = original.find(", b") + 2, .count = 1}}});
-        expect(refused.code == "scope_conflict" && refused.reason.contains(path + "#local"));
+        expect(refused.code == "scope_conflict") << refused.code;
     };
     "C++ edits use syntax for functions outside the registered ranges"_test = [] {
         peers workspace;
@@ -1137,8 +1172,10 @@ const auto cases = [] {
         auto& node = work.a;
         const std::string code = "int f(){return 1;}\nint g(){return 2;}\n";
         const auto first = work.seed("math.cpp", code);
-        auto reading =
-            good(node, {.action = "session_observe", .revision = first.version, .observations = {{.range = {"math.cpp", code.find('1'), code.find('1') + 1}}}});
+        auto reading = good(node, {.action = "session_observe",
+                                   .revision = first.version,
+                                   .session = bind_agent(node, "reader"),
+                                   .observations = {{.range = {"math.cpp", code.find('1'), code.find('1') + 1}}}});
         const auto next = good(node, {.action = "apply",
                                       .operation = op("prefix"),
                                       .expected = first.frontier,

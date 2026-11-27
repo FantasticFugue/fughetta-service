@@ -172,7 +172,7 @@ auto exercise(harness& h, ctx& io) -> coroutine::task<> {
     expect(saved.content.front().text == read.body);
     auto decoded = json::read<front::api::section_view<config::settings>>(read.body).value();
     expect(config::write(decoded.value) == config::write(settings));
-    auto info = result(co_await invoke(h, io, "project_info", json::object{{"project", "app"}}, "sk_member", "/mcp"));
+    auto info = result(co_await invoke(h, io, "project_info", json::object{}, "sk_member", "/mcp/p/app"));
     expect(!info.isError) << info.content.front().text;
     auto project_info = json::read<json::value>(info.content.front().text)->to_object().value();
     expect(project_info.get("settings").value() == json::read<json::value>(read.body).value());

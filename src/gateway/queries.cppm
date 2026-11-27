@@ -42,9 +42,7 @@ struct language_query {
     };
     struct input {
         json::described<"Project; supplied by the execution context when absent", std::optional<std::string>> project{};
-        json::named<"handle", std::optional<std::string>> session{};
-        json::described<"A sub-agent's first call: the handle its parent handed it", std::optional<std::string>> parent{};
-        json::skip<bool> open_session{};
+        json::skip<std::optional<std::string>> session{};
         json::described<"Recorded revision. Defaults to the current project state.", std::optional<std::string>> version{};
         json::described<"Analysis configuration; the project's only one when absent", std::optional<std::string>> configuration{};
         json::described<"scopes, symbols, definitions, references, relations, impact, diagnostics (default), inspect, plan, describe or schema",
@@ -117,7 +115,7 @@ struct language_query {
         std::string column_encoding = "unicode_scalar";
         std::vector<semantic::shard_receipt> shard_receipts{};
         std::vector<semantic::artifact_receipt> artifact_receipts{};
-        std::optional<std::string> handle{}, parent{}, observed{};
+        std::optional<std::string> handle{}, observed{};
         std::optional<std::vector<active_scope_lock>> active_locks{};
         json::skip<std::map<std::string, std::string, std::less<>>> revision_labels{};
         json::skip<source_presentation> source{};
@@ -954,15 +952,14 @@ struct language_query {
         co_return out;
     }
 
-    static auto observe(services& s, const std::string& project, const std::optional<std::string>& session, const std::optional<std::string>& parent, bool open,
-                        output& result, const std::set<semantic::place>& shown, const worlds::actor& actor) -> coroutine::task<> {
-        const bool browse = !session && !parent && !open;
+    static auto observe(services& s, const std::string& project, const std::optional<std::string>& session, output& result,
+                        const std::set<semantic::place>& shown, const worlds::actor& actor) -> coroutine::task<> {
+        const bool browse = !session;
         if (result.version && (!browse || !shown.empty())) {
             nodes::node_request observation{.action = browse ? "scope_observe" : "session_observe",
                                             .worldline = result.worldline,
                                             .revision = *result.version,
-                                            .session = session.value_or(""),
-                                            .parent = parent.value_or("")};
+                                            .session = session.value_or("")};
             for (const auto& place : shown)
                 observation.observations.push_back({.range = place});
             if (!shown.empty())
@@ -970,17 +967,11 @@ struct language_query {
             auto observed = co_await node_call(s, project, std::move(observation), actor, browse);
             if (!browse)
                 result.handle = std::move(observed.coordination.get().session);
-            result.parent = std::move(observed.coordination.get().parent);
             result.active_locks = summarize_locks(observed);
         }
     }
 
     static auto query(services& s, input in, const worlds::actor& actor) -> coroutine::task<output> {
-        if ((in.session.value() && !in.session.value()->empty()) || (in.parent.value() && !in.parent.value()->empty())) {
-            co_await resolve_handle(s, project_of(in), in.session.value(), in.parent.value(), actor);
-            in.session = std::nullopt;
-            in.parent = std::nullopt;
-        }
         const auto action = in.action.value().value_or(semantic::tool_action::make<"diagnostics">());
         if (action.is<"schema">()) {
             static const auto schema = [] {
@@ -1037,11 +1028,6 @@ struct language_query {
 
     static auto prepare_view(services& s, mcp::call_context context, input in, mcp::notifier& note, worlds::actor actor,
                              std::shared_ptr<dependency_execution> dependencies = {}) -> coroutine::task<output> {
-        if ((in.session.value() && !in.session.value()->empty()) || (in.parent.value() && !in.parent.value()->empty())) {
-            co_await resolve_handle(s, project_of(in), in.session.value(), in.parent.value(), actor);
-            in.session = std::nullopt;
-            in.parent = std::nullopt;
-        }
         if (!dependencies)
             dependencies = std::make_shared<dependency_execution>(s.snapshot());
         const auto project = project_of(in);
@@ -1390,7 +1376,7 @@ auto language_query::schedule_validation(services& s, input in, const worlds::ac
 }
 
 struct symbol_selection {
-    std::optional<std::string> handle{}, parent{}, version{}, configuration{};
+    std::optional<std::string> version{}, configuration{};
     std::optional<std::vector<std::string>> outputs{}, include{};
     std::optional<language_query::scope_filter> scope{};
     json::described<"Symbol name, path, path#symbol or path:line", std::optional<std::string>> target{};
@@ -1399,10 +1385,9 @@ struct symbol_selection {
     json::described<"Deliver every matching row in a JSON artifact at the selected revision", std::optional<bool>> export_all{};
     json::described<"Inclusive source anchors from a group in the query overview", std::optional<overview::bounds>> range{};
 
-    auto query(std::optional<std::string> project, std::string action) && -> language_query::input {
+    auto query(std::string project, std::string session, std::string action) && -> language_query::input {
         return {.project = std::move(project),
-                .session = std::move(handle),
-                .parent = std::move(parent),
+                .session = std::move(session),
                 .version = std::move(version),
                 .configuration = std::move(configuration),
                 .action = std::move(action),
@@ -1421,7 +1406,6 @@ struct symbol_source {
 };
 
 auto symbol_source_of(services& s, language_query::input& query, const std::string& project, const worlds::actor& actor) -> coroutine::task<symbol_source> {
-    co_await resolve_handle(s, project, query.session.value(), query.parent.value(), actor);
     co_return symbol_source{"main", query.version.value().value_or("")};
 }
 
@@ -1953,9 +1937,9 @@ auto query_symbol(services& s, mcp::call_context context, language_query::input 
         throw tool_error(nodes::code::invalid_record, "Choose an ordered source anchor range.");
     json::object follow;
     if (!export_all) {
-        static constexpr std::array<std::string_view, 17> fields{
-            "project",   "handle",  "parent",    "version", "configuration", "action", "scope", "selector", "outputs", "include", "execution_receipts",
-            "relations", "changes", "direction", "depth",   "from",          "to",
+        static constexpr std::array<std::string_view, 14> fields{
+            "version", "configuration", "action", "scope", "selector", "outputs", "include", "execution_receipts", "relations", "changes", "direction", "depth",
+            "from",    "to",
         };
         auto data = json::to_value(query);
         follow = std::get<json::object>(std::move(data.get()));
@@ -1987,8 +1971,6 @@ auto query_symbol(services& s, mcp::call_context context, language_query::input 
             co_await validate_symbol_paths(s, query, files, actor);
         }
     }
-    if (query.session.value() || query.parent.value())
-        co_await symbol_source_of(s, query, project_of(query), actor);
     if constexpr (std::ranges::contains(Action::names, std::string_view{"impact"})) {
         if (action && *action == "impact" && !query.from.value()) {
             auto observed = co_await observed_comparison_base(s, query, actor);
@@ -1998,9 +1980,7 @@ auto query_symbol(services& s, mcp::call_context context, language_query::input 
         }
     }
     const auto project = project_of(query);
-    auto session = query.session.value();
-    const auto parent = query.parent.value();
-    const bool open = query.open_session.value();
+    const auto session = query.session.value();
     auto out = co_await language_query::query(s, std::move(query), actor);
     auto label_revisions = [&](semantic::snapshot_vector& snapshots) {
         for (auto& pin : snapshots)
@@ -2021,10 +2001,6 @@ auto query_symbol(services& s, mcp::call_context context, language_query::input 
     if (export_all)
         co_return co_await export_symbol_query(s, project, tool, requested_action, range, std::move(out));
     if (out.version && out.revision_labels.value().contains(project)) {
-        if (context.project == project)
-            std::erase_if(follow, [](const auto& field) { return field.first == "project"; });
-        else
-            follow["project"] = project;
         if (!out.configuration.empty())
             follow["configuration"] = out.configuration;
         const auto revision = out.revision_labels.value().at(project);
@@ -2043,21 +2019,9 @@ auto query_symbol(services& s, mcp::call_context context, language_query::input 
         if (range)
             overview::restrict_to(wire, project, primary, *range);
         std::set<semantic::place> shown;
-        bool opened = false;
         if (remember) {
-            if (!session && (open || parent)) {
-                co_await language_query::observe(s, project, {}, parent, open, observed, {}, actor);
-                session = observed.handle;
-                opened = true;
-            }
-            if (session) {
+            if (session)
                 root["handle"] = *session;
-                follow["handle"] = *session;
-                std::erase_if(follow, [](const auto& entry) { return entry.first == "parent"; });
-            }
-            const auto& returned_parent = opened ? observed.parent : parent;
-            if (returned_parent)
-                root["parent"] = *returned_parent;
             shown = wire_observations(wire, project);
             if (!shown.empty())
                 root["observed"] = revision;
@@ -2068,13 +2032,7 @@ auto query_symbol(services& s, mcp::call_context context, language_query::input 
         if (remember) {
             if (presentation == overview::presentation::overview)
                 shown.clear();
-            if (!opened || !shown.empty())
-                co_await language_query::observe(s, project, session, parent, false, observed, shown, actor);
-            if (observed.parent && root.find("parent") == root.end()) {
-                root["parent"] = *observed.parent;
-                if (overview::wire_bytes(wire, tool, budget) > budget)
-                    std::erase_if(root, [](const auto& entry) { return entry.first == "parent"; });
-            }
+            co_await language_query::observe(s, project, session, observed, shown, actor);
             if (observed.active_locks) {
                 root["active_locks"] = json::to_value(*observed.active_locks);
                 if (overview::wire_bytes(wire, tool, budget) > budget)
@@ -2092,17 +2050,17 @@ struct symbol_inspect : tool<"symbol_inspect",
                              "Cold revisions report when analysis is in progress.",
                              &read_only_annotations> {
     struct input {
-        json::described<"Project", std::optional<std::string>> project{};
+        injected<supplied::project> project{};
+        injected<supplied::handle> handle{};
         std::optional<json::literal<"inspect", "definitions", "symbols", "scopes">> action{};
         json::flatten<symbol_selection> selection;
-        json::described<"Set true to open a view handle and remember the source locations returned for this query", std::optional<bool>> open_handle{};
     };
     using output = language_query::output;
     static auto mcp_data(output out) -> json::value { return language_query::mcp_data(std::move(out)); }
     static auto run(services& s, mcp::call_context context, input in, mcp::notifier&, const worlds::actor& actor) -> coroutine::task<output> {
         auto& selection = in.selection.value();
-        auto query = std::move(selection).query(std::move(in.project.value()), in.action.value_or(decltype(in.action)::value_type{}).str());
-        query.open_session = in.open_handle.value().value_or(false);
+        auto query = std::move(selection).query(std::move(in.project.value()), std::move(in.handle.value()),
+                                                in.action.value_or(decltype(in.action)::value_type{}).str());
         // NOLINTNEXTLINE(bugprone-use-after-move): query() && moves only the members it consumes; target stays
         co_return co_await query_symbol(s, context, std::move(query), std::move(selection.target.value()), in.action, actor, true);
     }
@@ -2113,7 +2071,8 @@ using relation_direction = json::literal<"outgoing", "incoming", "both">;
 struct symbol_relations
     : tool<"symbol_relations", "Find references or follow relations such as calls, aliases, overrides, binds and emits.", &read_only_annotations> {
     struct input {
-        json::described<"Project", std::optional<std::string>> project{};
+        injected<supplied::project> project{};
+        injected<supplied::handle> handle{};
         std::optional<json::literal<"references", "relations">> action{};
         json::flatten<symbol_selection> selection;
         std::optional<std::vector<semantic::relation_kind>> relations{};
@@ -2124,7 +2083,7 @@ struct symbol_relations
     static auto mcp_data(output out) -> json::value { return language_query::mcp_data(std::move(out)); }
     static auto run(services& s, mcp::call_context context, input in, mcp::notifier&, const worlds::actor& actor) -> coroutine::task<output> {
         auto& selection = in.selection.value();
-        auto query = std::move(selection).query(std::move(in.project.value()), in.action.value_or(decltype(in.action)::value_type{}).str());
+        auto query = std::move(selection).query(std::move(in.project.value()), std::move(in.handle.value()), in.action.value_or(decltype(in.action)::value_type{}).str());
         query.relations = std::move(in.relations);
         query.direction = in.direction;
         query.depth = in.depth;
@@ -2136,11 +2095,12 @@ struct symbol_relations
 struct symbol_check
     : tool<"symbol_check", "Read diagnostics or compare the impact of declaration and body changes between source revisions.", &read_only_annotations> {
     struct input {
-        json::described<"Project", std::optional<std::string>> project{};
+        injected<supplied::project> project{};
+        injected<supplied::handle> handle{};
         std::optional<json::literal<"diagnostics", "impact">> action{};
         json::flatten<symbol_selection> selection;
-        json::described<"Impact base revision, such as @14. Omit when the session has a unique observation of this target", std::optional<std::string>> from{};
-        json::described<"Impact target revision, such as @15. Omit to use the current session-visible revision", std::optional<std::string>> to{};
+        json::described<"Impact base revision, such as @14. Omit when this agent has a unique observation of this target", std::optional<std::string>> from{};
+        json::described<"Impact target revision, such as @15. Omit to use the current revision", std::optional<std::string>> to{};
         std::optional<std::vector<json::literal<"declaration", "body">>> changes{};
         std::optional<std::vector<semantic::relation_kind>> relations{};
         std::optional<relation_direction> direction{};
@@ -2150,7 +2110,7 @@ struct symbol_check
     static auto mcp_data(output out) -> json::value { return language_query::mcp_data(std::move(out)); }
     static auto run(services& s, mcp::call_context context, input in, mcp::notifier&, const worlds::actor& actor) -> coroutine::task<output> {
         auto& selection = in.selection.value();
-        auto query = std::move(selection).query(std::move(in.project.value()), in.action.value_or(decltype(in.action)::value_type{}).str());
+        auto query = std::move(selection).query(std::move(in.project.value()), std::move(in.handle.value()), in.action.value_or(decltype(in.action)::value_type{}).str());
         query.from = std::move(in.from.value());
         query.to = std::move(in.to.value());
         if (in.changes) {

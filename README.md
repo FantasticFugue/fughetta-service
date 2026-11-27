@@ -9,8 +9,9 @@ diagnostics and test results instead of terminal scrollback. Capability is
 fine-grained (one provider per toolchain), while the agent-facing interface
 stays a few MCP tools.
 
-Orchestrators configure projects and worldlines. Agent reads through MCP open a
-session for navigating and editing the selected worldline. Builds, tests, and
+Orchestrators configure projects. Every agent reads and edits the same project
+history; the agent plugin names the caller on each MCP call, and the service
+tracks what each agent read and locks the scopes it writes. Builds, tests, and
 analysis preparation run against fixed revisions. Agents share incremental
 worker trees and a queue of deduplicated, cached jobs.
 
@@ -1222,22 +1223,20 @@ The agent workflow is described in [the Fughetta skill](SKILL.md).
 The [MCP tools reference](https://fughetta.dev/docs/mcp-tools) documents
 project-bound endpoints, tool inputs, and the mapping from the former actions.
 
-Source checks locks and staleness, and opens or touches the write's session,
-in the same write transaction as publication. Lock boundaries use source
-character identities, so disjoint edits can move a scope without invalidating
-its lock; a lock whose anchors disappeared is found again by its symbol. Lock
-ranges returned by `scope` are relative to that response's current version.
-An ancestor's explicit reservation can be claimed by a descendant with its
-own session. Committed writes are visible immediately in the current project
-state. `scope(release)` releases explicit reservations. A scope occupied by an
-active contribution is reported as `active_write`. Sessions and scopes survive
-source restarts. A changed input after a refused operation uses a new operation
-ID.
+Source checks locks and staleness, and opens or touches the writer's handle,
+in the same write transaction as publication. A write locks the smallest syntax
+scope that contains it; the handle holds the lock while the write is active.
+Lock boundaries use source character identities, so disjoint edits can move a
+scope without invalidating its lock; a lock whose anchors disappeared is found
+again by its symbol. Committed writes are visible immediately in the current
+project state. A scope occupied by an active contribution is reported as
+`active_write`. Handles and their locks survive source restarts. Closing a
+handle, which the plugin does when a sub-agent ends, releases its locks and
+keeps its contributions in history. A changed input after a refused operation
+uses a new operation ID. Use `contributions` with action `receipt` to recover
+a committed write by operation ID.
 
-`scope(close)` reports the revision and released reservations. Use
-`history(receipt)` to recover a committed write by operation ID.
-
-Locks live in local coordination metadata, outside worldline history, source
+Locks live in local coordination metadata, outside project history, source
 versions and build cache keys. Acquiring a lock does not invalidate
 analysis or build results. Range edits reuse the source engine's incremental
 history; workers receive missing source objects and update their existing
@@ -1266,7 +1265,7 @@ location, name, or compilation context.
 Overview Markdown shows the covered ranges that fit alongside the selections.
 Relation and impact details show calls as `caller → callee (path:line)` when
 the analysis recorded a source location. Impact uses each edge's own revision.
-Use the returned worldline, revision and configuration for a later query.
+Use the returned revision and configuration for a later query.
 The service selects the publication at request time using the effective analysis
 configuration and dependency revisions. An unpinned dependency uses the current
 revision. A publication that covers the requested
@@ -1412,7 +1411,7 @@ declared members and lookup edges. Reopened namespaces, nested blocks and
 unbraced branches retain separate regions. Lookup edges target published
 declaration IDs for using declarations/directives, enum imports, base classes
 and implicit namespace/enum lookup; the language provider performs exact name
-resolution. Source locations in the result can be opened through the scope tool.
+resolution. Source locations in the result can be opened with `source_read`.
 
 Use `action: "relations"` with `relations: ["calls", "overrides", "aliases"]`,
 `direction: "outgoing" | "incoming" | "both"` and `depth` to traverse a selected
@@ -1929,7 +1928,7 @@ behavioral acceptance, and remaining deployment limits are recorded once in the
 
 ### Named source checkpoints
 
-`worldline` action `reference` records a name in one worldline. Supply `version`
+The project node route's `reference` action records a name in the project history. Supply `version`
 (an opaque version, a name, or `@name`), `operation_id`, optional `intent`, and
 `reference: {name, kind, expected, attestations}`. `kind` is `tag` or `channel`;
 `expected` is empty when creating a name and is the previous reference receipt
@@ -1946,8 +1945,8 @@ with the original operation ID recovers the selection even after a channel moves
 
 `references` lists the current names; `reference_history` lists their append-only
 change records and accepts a `name` to select one reference. Both page by numeric `after` sequence and `limit`, with
-`truncated` indicating more results. Names are scoped to the selected worldline.
-Version inputs for `source_read`, `source_diff`, `worldline`, and `execute`
+`truncated` indicating more results. Names are scoped to the project.
+Version inputs for `source_read`, `source_diff`, and `execute`
 accept `@name` or a bare checkpoint name. Execution resolves a channel once before
 scheduling its fixed source input. Internal source snapshots are local derived
 state: `identity` reports their digest as `state_snapshot` and their coverage as
@@ -1964,8 +1963,8 @@ delivery and use the original text when submitting replacements.
 to match an RE2 expression within each source line. Both modes work with path,
 glob, and line filters. Set `export_all: true` to get the matching lines in a
 JSON artifact. The response gives the revision, selection, number of searched
-files, and match count. The artifact uses that same revision even when a
-worldline advances during the search.
+files, and match count. The artifact uses that same revision even when the
+project advances during the search.
 
 An MCP `execute` call can return `running` with progress and fixed retry
 arguments. The scheduler keeps the job after the response. Pass those

@@ -19,6 +19,15 @@ import mcp;
 namespace {
 using namespace boost::ut;
 
+// The arguments a call sends for `agent`: the plugin names the calling agent, and the service binds it to its handle.
+auto with_agent(std::string args, const std::optional<std::string>& agent) -> std::string {
+    if (!agent)
+        return args;
+    auto value = test::decode<json::value>(args);
+    std::get<json::object>(value.get())["agent"] = *agent;
+    return json::write(value);
+}
+
 class semantic_flow {
     using input = tools::language_query::input;
     using output = tools::language_query::output;
@@ -28,6 +37,10 @@ public:
 
     auto operator()(std::string args, bool prepare_first = true) -> std::string {
         auto request = test::decode<input>(args);
+        std::optional<std::string> agent;
+        if (const auto fields = test::decode<json::value>(args).to_object())
+            if (auto named = fields->get("agent"))
+                agent = json::from_value<std::string>(*named).value();
         auto action = request.action.value().value_or(semantic::tool_action{"diagnostics"}).str();
         if (action == "describe" || action == "plan" || action == "schema") {
             const auto project = request.project.value().value_or("app");
@@ -38,10 +51,8 @@ public:
         const bool prepare = prepare_first && action != "impact";
         std::optional<tools::results> prepared;
         if (prepare) {
-            tools::operation_call::input execute{.project = request.project.value(),
+            tools::operation_call::input execute{.project = request.project.value().value_or(""),
                                                  .operation = "prepare_analysis",
-                                                 .handle = request.session.value(),
-                                                 .parent = request.parent.value(),
                                                  .version = request.version.value(),
                                                  .analysis = tools::language_query::preparation{.configuration = request.configuration.value(),
                                                                                                 .outputs = request.outputs,
@@ -49,12 +60,12 @@ public:
                                                                                                 .action = semantic::query_action{action},
                                                                                                 .selector = request.selector.value(),
                                                                                                 .include = request.include}};
-            prepared = test::decode<tools::results>(call("execute", json::write(execute)));
+            prepared = test::decode<tools::results>(call("execute", with_agent(test::args(execute), agent)));
             test::require(prepared->ok && prepared->analysis && !prepared->revision.empty(), "execute did not publish analysis for a source revision");
             request.version = prepared->revision;
             request.configuration = prepared->analysis->configuration;
         }
-        auto out = test::decode<output>(query(action, request));
+        auto out = test::decode<output>(query(action, request, agent));
         if (prepared) {
             out.analyzed = true;
             out.timings = prepared->analysis->timings;
@@ -72,11 +83,11 @@ private:
         }
     }
 
-    auto query(std::string_view action, const input& request) const -> std::string {
+    auto query(std::string_view action, const input& request, const std::optional<std::string>& agent) const -> std::string {
         const auto name = action == "relations" || action == "references" ? "symbol_relations"
                           : action == "diagnostics" || action == "impact" ? "symbol_check"
                                                                           : "symbol_inspect";
-        return call(name, json::write(request));
+        return call(name, with_agent(json::write(request), agent));
     }
 
     std::uint16_t port_;
@@ -336,36 +347,36 @@ void managed_flow(bool kotlin) {
                              json::write(ran.string()) + ", \"run\\n\")\n";
     }
     auto initial = test::decode<tools::source_operations::output>(test::tool(port, "source_read", R"({"project":"app"})"));
-    tools::source_edit::input create{.project = "app", .observed = initial.version, .operation_id = "create-managed"};
+    // The fixture's author ends its handle once the files exist, so later editors find no write scopes held.
+    tools::source_edit::input create{.project = "app", .handle = "seeder", .observed = initial.version, .operation_id = "create-managed"};
     create.changes = std::vector<tools::change>{};
     for (const auto& [name, text] : files)
         create.changes.value()->push_back({.kind = "create", .path = name, .text = text});
-    auto created = test::decode<tools::source_operations::output>(test::tool(port, "source_edit", json::write(create)));
+    auto created = test::decode<tools::source_operations::output>(test::tool(port, "source_edit", test::args(create)));
     const auto native_initial = test::decode<tools::source_operations::output>(test::tool(port, "source_read", R"({"project":"native-lib"})"));
     const auto native_created = test::decode<tools::source_operations::output>(
         test::tool(port, "source_edit",
-                   json::write(tools::source_edit::input{
+                   test::args(tools::source_edit::input{
                        .project = "native-lib",
+                       .handle = "seeder",
                        .observed = native_initial.version,
                        .operation_id = "create-native-project",
                        .changes = std::vector<tools::change>{{.kind = "create", .path = "native.cpp", .text = files.at("native.cpp")}}})));
+    for (const auto* project : {"app", "native-lib"})
+        test::require(test::request(port, http::method::POST, std::format("/api/v1/projects/{}/handles/close", project), R"({"agent":"seeder"})").status == 200,
+                      "the fixture author's handle did not close");
     const auto native_version = test::decode<tools::source_operations::output>(test::tool(port, "source_read", R"({"project":"native-lib"})")).version;
     const auto analysis_timeout = std::chrono::seconds{language::timeout(profile.defaults.execution.limits)};
     semantic_flow analysis{port, analysis_timeout};
     auto agent = [&](const std::string& name, const std::string& args) { return test::tool(port, name, args, false, "sk_test", analysis_timeout); };
-    auto reserve_file = [&](std::string path, std::string operation, std::optional<std::string> session = {}) {
-        tools::scope::input reservation{
-            .project = "app", .action = "acquire", .handle = session, .symbols = std::vector<std::string>{path}, .operation_id = operation};
-        return test::decode<tools::scope::output>(test::tool(port, "scope", json::write(reservation)));
-    };
     auto query = [&](std::string output, std::optional<std::string> session = {}) {
         return test::decode<tools::language_query::output>(
-            analysis(json::write(tools::language_query::input{.project = "app",
-                                                              .session = std::move(session),
-                                                              .configuration = "managed",
-                                                              .action = std::string{"symbols"},
-                                                              .outputs = std::vector<std::string>{output},
-                                                              .include = std::vector<std::string>{"declarations"}})));
+            analysis(with_agent(json::write(tools::language_query::input{.project = "app",
+                                                                         .configuration = "managed",
+                                                                         .action = std::string{"symbols"},
+                                                                         .outputs = std::vector<std::string>{output},
+                                                                         .include = std::vector<std::string>{"declarations"}}),
+                                session)));
     };
     auto timing = [&](std::string_view phase, const tools::language_query::output& result) {
         std::cerr << (kotlin ? "Kotlin" : "F#") << " managed flow " << phase << ": " << json::write(result.timings) << "; reused_units=" << result.reused_units
@@ -480,17 +491,12 @@ void managed_flow(bool kotlin) {
                                                                                                              .outputs = std::vector<std::string>{"linked"}}),
                                                                     false));
     };
-    const auto native_lease = test::decode<tools::scope::output>(test::tool(port, "scope",
-                                                                            json::write(tools::scope::input{.project = "native-lib",
-                                                                                                            .action = std::string{"acquire"},
-                                                                                                            .symbols = std::vector<std::string>{"native.cpp"},
-                                                                                                            .operation_id = "edit-native-dependency"})));
     auto changed_native_text = files.at("native.cpp");
     changed_native_text.replace(changed_native_text.find("input * 2"), 9, "input * 3");
     const auto native_edited = test::decode<tools::source_operations::output>(test::tool(
         port, "source_edit",
-        json::write(tools::source_edit::input{.project = "native-lib",
-                                              .handle = native_lease.handle,
+        test::args(tools::source_edit::input{.project = "native-lib",
+                                              .handle = "native-editor",
                                               .observed = native_version,
                                               .operation_id = "change-native-dependency",
                                               .changes = std::vector<tools::change>{{.kind = "write", .path = "native.cpp", .text = changed_native_text}}})));
@@ -501,9 +507,6 @@ void managed_flow(bool kotlin) {
     const auto retained_link = read_linked();
     expect(semantic::snapshot_for(retained_link.snapshots, "native-lib").version == *native_edited.version)
         << "the same source revision finds analysis for the newly selected dependency snapshot";
-    test::tool(port, "scope",
-               json::write(tools::scope::input{
-                   .project = "native-lib", .action = "close", .handle = native_lease.handle, .reason = json::literal<"completed", "cancelled">{"completed"}}));
     timing("linked", linked);
     test::require(linked.version.has_value() && std::filesystem::exists(compiled), "linked output did not run the configured managed compilation");
     const std::string entry = kotlin ? "Java_sample_Bridge_nativeTwice" : "native_twice";
@@ -521,35 +524,34 @@ void managed_flow(bool kotlin) {
                  false));
     test::require(std::ranges::any_of(related.relations, [](const auto& relation) { return relation.kind == "binds"; }),
                   "native declaration has no managed binding in the prepared graph");
-    auto leased = reserve_file(path, "edit-managed");
+    const std::string editor = "managed-editor";
     auto edited_text = files.at(path);
     edited_text.replace(edited_text.find("input * 2"), 9, "input * 3");
     if (kotlin)
         edited_text.replace(edited_text.find("== 12"), 5, "== 15");
     tools::source_edit::input edit{.project = "app",
-                                   .handle = leased.handle,
+                                   .handle = editor,
                                    .observed = created.version,
                                    .operation_id = "change-managed",
                                    .changes = std::vector<tools::change>{{.kind = "write", .path = path, .text = edited_text}}};
     // F#'s test script follows the edited program's expected result in the
-    // same observed source mutation, under its own file lease.
+    // same observed source mutation.
     if (!kotlin) {
-        reserve_file("check.fsx", "edit-check", leased.handle);
         auto script = files.at("check.fsx");
         script.replace(script.find("<> 12"), 5, "<> 15");
         edit.changes.value()->push_back({.kind = "write", .path = "check.fsx", .text = script});
     }
-    const auto edited = test::decode<tools::source_operations::output>(agent("source_edit", json::write(edit)));
+    const auto edited = test::decode<tools::source_operations::output>(agent("source_edit", test::args(edit)));
     const auto before_compile = test::slurp(compiled);
     const auto before_configuration = kotlin ? test::slurp(configured) : "";
-    auto updated_source = query("source", leased.handle);
+    auto updated_source = query("source", editor);
     timing("edited source", updated_source);
     if (kotlin)
         expect(test::slurp(configured) == before_configuration && updated_source.timings.preparation_seconds == 0.0)
             << "a source content edit reuses the prepared model while analyzing the new snapshot";
     expect(updated_source.version == edited.version && updated_source.version != source_only.version && test::slurp(compiled) == before_compile)
         << "editing and rechecking source keeps compilation deferred";
-    auto updated = query("linked", leased.handle);
+    auto updated = query("linked", editor);
     timing("edited linked", updated);
     expect(updated.version == edited.version && updated.version != linked.version && test::slurp(compiled) != before_compile);
     const auto report =
@@ -608,13 +610,13 @@ void managed_flow(bool kotlin) {
         persistence = persisted_reuse{
             .consumer = consumer->ownership.owner_unit, .initial = publication_selection{source_only}, .before = publication_selection{updated_source}};
         const std::string library_path = "library/src/main/kotlin/Library.kt";
-        auto library_lease = reserve_file(library_path, "edit-read-library");
+        const std::string library_editor = "library-editor";
         auto version = edited.version;
         auto write_library = [&](std::string text, const std::string& operation) {
             const auto result = test::decode<tools::source_operations::output>(
-                agent("source_edit", json::write(tools::source_edit::input{
+                agent("source_edit", test::args(tools::source_edit::input{
                                          .project = "app",
-                                         .handle = library_lease.handle,
+                                         .handle = library_editor,
                                          .observed = version,
                                          .operation_id = operation,
                                          .changes = std::vector<tools::change>{{.kind = "write", .path = library_path, .text = std::move(text)}}})));
@@ -622,12 +624,12 @@ void managed_flow(bool kotlin) {
         };
         auto read_source = [&] {
             return test::decode<tools::language_query::output>(
-                analysis(json::write(tools::language_query::input{.project = "app",
-                                                                  .session = library_lease.handle,
-                                                                  .configuration = "managed",
-                                                                  .action = std::string{"symbols"},
-                                                                  .outputs = std::vector<std::string>{"source"},
-                                                                  .include = std::vector<std::string>{"declarations", "type"}})));
+                analysis(with_agent(json::write(tools::language_query::input{.project = "app",
+                                                                             .configuration = "managed",
+                                                                             .action = std::string{"symbols"},
+                                                                             .outputs = std::vector<std::string>{"source"},
+                                                                             .include = std::vector<std::string>{"declarations", "type"}}),
+                                    library_editor)));
         };
         auto body_text = files.at(library_path);
         body_text.replace(body_text.find("input * 2"), 9, "input + input");
@@ -691,24 +693,24 @@ void managed_flow(bool kotlin) {
                                                               .outputs = std::vector<std::string>{"source"},
                                                               .include = std::vector<std::string>{"declarations"}})));
         timing("previous revision source", previous);
-        const auto returned = query("source", library_lease.handle);
+        const auto returned = query("source", library_editor);
         timing("return to current source", returned);
         expect(previous.version == created.version && returned.version == version && !previous.items.empty() && !returned.items.empty())
             << "alternating revisions keeps each prepared model and source result attached to its requested snapshot";
         persistence->previous = publication_selection{previous};
         persistence->returned = publication_selection{returned};
 
-        const auto build_lease = reserve_file("build.gradle", "edit-gradle-script");
+        const std::string build_editor = "build-editor";
         const auto before_build_edit = test::slurp(configured);
         const auto build_edit = test::decode<tools::source_operations::output>(agent(
             "source_edit",
-            json::write(tools::source_edit::input{
+            test::args(tools::source_edit::input{
                 .project = "app",
-                .handle = build_lease.handle,
+                .handle = build_editor,
                 .observed = version,
                 .operation_id = "change-gradle-script",
                 .changes = std::vector<tools::change>{{.kind = "write", .path = "build.gradle", .text = files.at("build.gradle") + "\n// revised build\n"}}})));
-        const auto changed_model = query("source", build_lease.handle);
+        const auto changed_model = query("source", build_editor);
         timing("edited Gradle script", changed_model);
         expect(changed_model.version == build_edit.version && test::slurp(configured) == before_build_edit + "configure\n")
             << "a build script edit reevaluates the Gradle model";
@@ -771,9 +773,15 @@ static constexpr auto cases = [] {
         test::spit(tmp.dir / "config.json", json::write(doc));
         test::child gateway{test::gateway_command(SERVICE_EXECUTABLE, tmp.dir, {"config.json"})};
         test::ready(gateway, port);
-        auto project_tool = [&](std::string_view name, std::string_view args) {
-            auto bound = test::request(port, http::method::POST, "/mcp/p/app",
-                                       std::format(R"({{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"{}","arguments":{}}}}})", name, args));
+        auto project_tool = [&](std::string_view name, std::string_view args, std::string_view agent = {}) {
+            auto arguments = std::string{args};
+            auto meta = test::plugin_meta(arguments);
+            if (!agent.empty())
+                meta["fughetta/agent"] = std::string{agent};
+            auto bound = test::request(
+                port, http::method::POST, "/mcp/p/app",
+                std::format(R"({{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"{}","arguments":{},"_meta":{}}}}})", name, arguments,
+                            json::write(meta)));
             test::require(bound.status == 200, bound.body);
             const auto rpc = test::decode<mcp::response>(bound.body);
             test::require(rpc.result.value.has_value(), bound.body);
@@ -782,26 +790,21 @@ static constexpr auto cases = [] {
             return json::from_value<tools::source_operations::output>(*result->structuredContent).value();
         };
         const auto browse = project_tool("source_read", "{}");
-        auto initial = project_tool("source_read", R"({"open_handle":true})");
-        expect(!browse.handle && browse.project == "app" && browse.version == initial.version);
+        auto initial = project_tool("source_read", "{}", "drafter");
+        expect(browse.handle != initial.handle && browse.project == "app" && browse.version == initial.version);
         test::require(initial.handle && initial.version, "project read did not establish its editing context");
         expect(test::request(port, http::method::POST, "/api/v1/projects/app/node", R"({"action":"scope_register","analyzed_scopes":[]})").status == 403);
         auto pending = project_tool(
             "source_edit",
-            std::format(R"({{"handle":{},"observed":{},"operation_id":"draft","changes":[{{"kind":"create","path":"draft.txt","text":"draft"}}]}})",
-                        json::write(initial.handle), json::write(initial.version)));
+            std::format(R"({{"observed":{},"operation_id":"draft","changes":[{{"kind":"create","path":"draft.txt","text":"draft"}}]}})", json::write(initial.version)),
+            "drafter");
         expect(pending.handle == initial.handle);
-        const auto independent = project_tool("source_read", R"({"open_handle":true})");
-        const auto second_draft = project_tool(
-            "source_edit", std::format(R"({{"handle":{},"operation_id":"other-draft","changes":[{{"kind":"create","path":"other.txt","text":"other"}}]}})",
-                                       json::write(independent.handle)));
+        const auto independent = project_tool("source_read", "{}", "other");
+        expect(independent.handle != initial.handle);
+        const auto second_draft =
+            project_tool("source_edit", R"({"operation_id":"other-draft","changes":[{"kind":"create","path":"other.txt","text":"other"}]})", "other");
         expect(second_draft.base_version == pending.version && second_draft.files && second_draft.files->size() == 1u &&
                second_draft.files->front().path == "other.txt");
-        auto sessions = [&] {
-            const auto listed = test::decode<tools::scope::output>(test::tool(port, "scope", R"({"project":"app","action":"list"})"));
-            return listed.handles.value().size() + listed.holding_handles.value().size();
-        };
-        const auto sessions_before = sessions();
         expect(test::worldline(port, "app", "apply", R"("operation_id":"settled","changes":[{"kind":"create","path":"settled.txt","text":"settled"}])", true)
                    .contains("observation_required"));
         auto settled = test::decode<tools::source_operations::output>(
@@ -816,14 +819,11 @@ static constexpr auto cases = [] {
             std::ranges::sort(names);
             return names;
         };
-        expect(!settled.handle && sessions() == sessions_before);
+        expect(!settled.handle);
         expect(settled.base_version == second_draft.version && paths(settled) == std::vector<std::string>{"settled.txt"});
         auto public_diff = project_tool("source_diff", std::format(R"({{"base":{{"version":{}}},"head":{{}}}})", json::write(initial.version)));
-        auto handle_diff = project_tool(
-            "source_diff", std::format(R"({{"parent":{},"base":{{"version":{}}},"head":{{}}}})", json::write(initial.handle), json::write(settled.version)));
         expect(public_diff.version == settled.version && paths(public_diff) == std::vector<std::string>{"draft.txt", "other.txt", "settled.txt"});
-        expect(handle_diff.version == settled.version && paths(handle_diff).empty());
-        const auto history = project_tool("history", R"({"action":"history"})");
+        const auto history = project_tool("contributions", R"({"action":"history"})");
         expect(history.entries && history.entries->size() == 3u && history.version == settled.version);
         expect(source->stop() == 0);
         source = start_source(tmp.dir, source_port);
@@ -1053,17 +1053,19 @@ static constexpr auto cases = [] {
                                          "target_include_directories(app PRIVATE \"" +
                                          (tmp.dir / "sdk/include").generic_string() + "\")\nenable_testing()\nadd_test(NAME answer COMMAND app)\n";
         auto created =
-            line("source_edit", "{\"project\":\"app\",\"observed\":" + json::write(initial.version) +
+            line("source_edit", "{\"project\":\"app\",\"agent\":\"seeder\",\"observed\":" + json::write(initial.version) +
                                     ",\"operation_id\":\"create\",\"changes\":[{\"kind\":\"create\",\"path\":\"main.cpp\",\"text\":" + json::write(before) +
                                     "},{\"kind\":\"create\",\"path\":\"CMakeLists.txt\",\"text\":" + json::write(cmake_source) +
                                     "},{\"kind\":\"create\",\"path\":\"shared.hpp\",\"text\":" + json::write(shared_header) +
                                     "},{\"kind\":\"create\",\"path\":\"other.cpp\",\"text\":" + json::write(other_source) + "}]}");
-        auto read = line("source_read", R"({"project":"app","path":"main.cpp","open_handle":true})");
+        // The fixture's author ends its handle, so the writers below find no whole-file scopes held.
+        test::require(test::request(port, http::method::POST, "/api/v1/projects/app/handles/close", R"({"agent":"seeder"})").status == 200,
+                      "the fixture author's handle did not close");
+        auto read = line("source_read", R"({"project":"app","path":"main.cpp","agent":"reader"})");
         test::require(read.handle && read.observed == read.version && read.text == before, "read returns source, its revision and a parent session");
         const auto first_child_read =
             test::decode<tools::language_query::output>(agent("symbol_inspect", "{\"project\":\"app\",\"configuration\":\"cpp\",\"action\":\"definitions\","
-                                                                                "\"target\":\"main.cpp#twice\",\"parent\":" +
-                                                                                    json::write(read.handle) + "}"));
+                                                                                "\"target\":\"main.cpp#twice\",\"agent\":\"child\",\"parent\":\"reader\"}"));
         test::require(first_child_read.handle && first_child_read.handle != read.handle && first_child_read.version == created.version,
                       "a cold definitions query opens its own child session on the parent's worldline");
         const auto batched_request =
@@ -1559,35 +1561,31 @@ static constexpr auto cases = [] {
                                                    ",\"end_line\":" + std::to_string(selected->location.position->end_line) + "}");
         expect(scoped_text.text && scoped_text.text->contains(before.substr(range.begin, range.end - range.begin)));
         const auto scope_line = std::to_string(std::ranges::count(before.substr(0, replacement), '\n') + 1);
-        tools::scope::input acquire{.project = "app",
-                                    .action = std::string{"acquire"},
-                                    .symbols = std::vector<std::string>{"main.cpp:" + scope_line},
-                                    .note = "fix twice",
-                                    .operation_id = "claim"};
-        auto leased = test::decode<tools::scope::output>(test::tool(port, "scope", json::write(acquire)));
-        auto replay = test::decode<tools::scope::output>(test::tool(port, "scope", json::write(acquire)));
-        test::require(leased.handle && leased.locks.size() == 1u, "acquire held no scope");
-        expect(leased.version == *created.version && replay.handle == leased.handle && replay.locks.at(0).scope == leased.locks.at(0).scope);
-        expect(leased.locks.at(0).begin <= replacement && leased.locks.at(0).end > replacement);
-        const auto held_begin = leased.locks.at(0).begin;
-        const auto token = *leased.handle;
         auto edit = [&](const std::string& observed, std::string operation, bool held) {
-            return std::string{R"({"project":"app",)"} + (held ? "\"handle\":" + json::write(token) + "," : "") + "\"observed\":" + json::write(observed) +
+            return std::string{R"({"project":"app",)"} + (held ? R"("agent":"fixer",)" : "") + "\"observed\":" + json::write(observed) +
                    ",\"operation_id\":" + json::write(operation) +
                    ",\"changes\":[{\"kind\":\"edit\",\"path\":\"main.cpp\",\"offset\":" + std::to_string(replacement) +
                    ",\"count\":" + std::to_string(replaced_expression.size()) + ",\"text\":" + json::write(replacement_expression) + "}]}";
         };
-        // A lock persists across a source restart and fences writes that do not present it.
+        // The write holds the function it lands in; the hold persists across a source restart and fences other writers.
+        const auto original_edit = line("source_edit", edit(*created.version, "fix-function", true));
+        test::require(original_edit.handle.has_value(), "a write by a named agent reports its handle");
+        const auto token = *original_edit.handle;
+        expect(line("source_edit", edit(*created.version, "fix-function", true)).version == original_edit.version);
+        const auto held = line("source_read", R"({"project":"app","path":"main.cpp"})");
+        test::require(held.active_locks.has_value(), "the read lists no active locks");
+        const auto lock = std::ranges::find(*held.active_locks, token, &std::ranges::range_value_t<decltype(*held.active_locks)>::session);
+        test::require(lock != held.active_locks->end(), "the write held no scope");
+        expect(lock->begin <= replacement && lock->end > replacement);
+        const auto held_begin = lock->begin;
+        const auto held_scope = lock->scope;
         expect(source->stop() == 0);
         source = start_source(tmp.dir, source_port);
-        auto refused = test::tool(port, "source_edit", edit(*created.version, "unclaimed", false), true);
+        auto refused = test::tool(port, "source_edit", edit(*original_edit.version, "unclaimed", false), true);
         expect(refused.contains("scope_conflict"));
-        const auto unobserved = test::tool(port, "source_edit",
-                                           std::format(R"({{"project":"app","path":"main.cpp","operation_id":"unobserved","old_text":{},"new_text":{}}})",
-                                                       json::write(replaced_expression), json::write(replacement_expression)),
-                                           true);
-        expect(unobserved.contains(R"("code":"scope_conflict")"));
-        const auto original_edit = line("source_edit", edit(*created.version, "fix-function", true));
+        const auto conflicting_write = std::format(R"({{"project":"app","path":"main.cpp","operation_id":"rewrite-held-scope","old_text":{},"new_text":{}}})",
+                                                   json::write(replacement_expression), json::write(replaced_expression));
+        expect(agent("source_edit", conflicting_write, true).contains(R"("code":"scope_conflict")"));
         // A disjoint edit in this file moves the function without invalidating its anchored lock.
         const std::string prefix = "// concurrent note\n";
         auto edited =
@@ -1598,26 +1596,21 @@ static constexpr auto cases = [] {
                                               ",\"known_digest\":" + json::write(read.digest) + "}");
         expect(reread.text == prefix + after);
         expect(reread.active_locks &&
-               std::ranges::any_of(*reread.active_locks, [&](const auto& lock) { return lock.session == token && lock.scope == leased.locks.front().scope; }));
+               std::ranges::any_of(*reread.active_locks, [&](const auto& moved) {
+                   return moved.session == token && moved.scope == held_scope && moved.begin == held_begin + prefix.size();
+               }));
         auto compared = line("source_diff", "{\"project\":\"app\",\"base\":{\"version\":" + json::write(created.version) +
                                                 "},\"head\":{\"version\":" + json::write(edited.version) + "}}");
         expect(compared.changes && compared.changes->size() == 1u && compared.files && compared.files->size() == 1u);
         expect(compared.diff && compared.diff->starts_with("--- a/main.cpp\n+++ b/main.cpp\n@@ ") && compared.diff->contains("+// concurrent note"));
         expect(edited.files && edited.files->size() == 1u && edited.files->at(0).path == "main.cpp");
-        auto unchanged = line("source_read", "{\"project\":\"app\",\"handle\":" + json::write(token) +
-                                                 ",\"path\":\"main.cpp\",\"known_digest\":" + json::write(reread.digest) + "}");
+        auto unchanged = line("source_read", R"({"project":"app","agent":"fixer","path":"main.cpp","known_digest":)" + json::write(reread.digest) + "}");
         expect(unchanged.unchanged.value_or(false) && !unchanged.text && !unchanged.data_base64);
-        auto listed = test::decode<tools::scope::output>(test::tool(port, "scope", json::write(tools::scope::input{.project = "app", .action = "list"})));
-        expect(listed.version == *edited.version && listed.locks.at(0).begin == held_begin + prefix.size());
-        test::tool(port, "scope",
-                   json::write(tools::scope::input{
-                       .project = "app", .action = "close", .handle = token, .reason = json::literal<"completed", "cancelled">{"completed"}}));
-        const auto after_close =
-            test::decode<tools::scope::output>(test::tool(port, "scope", json::write(tools::scope::input{.project = "app", .action = "list"})));
-        expect(after_close.locks.size() == 1u && after_close.locks.front().session == token);
-        const auto conflicting_write = std::format(R"({{"project":"app","path":"main.cpp","operation_id":"rewrite-closed-scope","old_text":{},"new_text":{}}})",
-                                                   json::write(replacement_expression), json::write(replaced_expression));
-        expect(agent("source_edit", conflicting_write, true).contains(R"("code":"scope_conflict")"));
+        // The plugin closes the handle when its agent ends, which releases the scopes its writes hold.
+        const auto closed = test::request(port, http::method::POST, "/api/v1/projects/app/handles/close", R"({"agent":"fixer"})");
+        expect(closed.status == 200) << closed.body;
+        const auto after_close = line("source_read", R"({"project":"app","path":"main.cpp"})");
+        expect(!after_close.active_locks || std::ranges::none_of(*after_close.active_locks, [&](const auto& left) { return left.session == token; }));
         auto historical = test::decode<tools::language_query::output>(analysis(json::write(inspect), false));
         expect(historical.version == created.version && historical.version == published.version);
         auto second_use = test::decode<tools::language_query::output>(analysis(json::write(references), false));
@@ -1926,7 +1919,7 @@ pathlib.Path(sys.argv[1]).write_text(json.dumps({"files": files}))
             analysis(json::write(comment_base));
             const auto shifted_factor_pos = factor_pos + std::string{"// zero-compile comment\n"}.size();
             auto body_only_edit =
-                line("source_edit", "{\"project\":\"app\",\"handle\":" + json::write(token) + ",\"observed\":" + json::write(comment_edit.version) +
+                line("source_edit", R"({"project":"app","agent":"fixer","observed":)" + json::write(comment_edit.version) +
                                         ",\"operation_id\":\"sealed-body-only\",\"changes\":[{\"kind\":\"edit\",\"path\":\"main.cpp\",\"offset\":" +
                                         std::to_string(shifted_factor_pos) + ",\"count\":" + std::to_string(old_factor.size()) +
                                         ",\"text\":" + json::write(new_factor) + "}]}");

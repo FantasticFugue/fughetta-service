@@ -127,7 +127,7 @@ auto local_node::call(const node_request& in) -> node_reply {
             e.code != nodes::code::missing_objects && e.code != nodes::code::outcome_unknown && e.code != nodes::code::storage_failure && e.missing.empty();
         if (s.head)
             out.frontier = *s.head;
-        static const std::set<std::string, std::less<>> recorded{"apply", "reverse", "redo", "resolve", "scope_acquire"};
+        static const std::set<std::string, std::less<>> recorded{"apply", "reverse", "redo", "resolve"};
         if (!s.read_only && recorded.contains(in.action) && content::is_hash(in.operation) && !s.project.empty() && e.code != nodes::code::storage_failure) {
             try {
                 s.record_refusal(in, out);

@@ -168,8 +168,8 @@ void trial(std::span<const unsigned> input, const std::filesystem::path& parent,
                     {.id = "unit", .ownership = owner, .location = {.source = semantic::place{"text", 0, 20}}, .kind = scope_kind::make<"translation_unit">()},
                     {.id = "first", .ownership = owner, .location = {.source = semantic::place{"text", 0, 10}}, .kind = scope_kind::make<"function">()},
                     {.id = "second", .ownership = owner, .location = {.source = semantic::place{"text", 10, 20}}, .kind = scope_kind::make<"function">()}}});
-    const auto parent_session = good(node, {.action = "session_observe", .revision = base.version}).coordination.get().session;
-    const auto child = good(node, {.action = "session_observe", .revision = base.version, .parent = parent_session}).coordination.get().session;
+    const auto parent_session = good(node, {.action = "session_bind", .agent = "parent"}).coordination.get().session;
+    const auto child = good(node, {.action = "session_bind", .agent = "child", .parent_agent = "parent"}).coordination.get().session;
     out.observations = {base.version, base.version};
     const auto left =
         good(node, {.action = "apply", .session = parent_session, .operation = operation("left"), .expected = base.frontier, .edits = {a.edit()}});

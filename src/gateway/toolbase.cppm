@@ -6,6 +6,7 @@ import knowledge;
 import json;
 import coroutine;
 import meta;
+import fields;
 import protocol;
 import mcp;
 import markdown;
@@ -62,6 +63,22 @@ concept tool_for = requires(services& s, mcp::call_context context, typename T::
     { T::run(s, context, std::move(in), out, actor) } -> std::same_as<coroutine::task<typename T::output>>;
 };
 
+// What the agent plugin supplies with a call instead of the model: the project, the calling agent's view handle and the
+// operation number a retried write reuses. None appears in a tool's schema or arguments.
+enum class supplied : std::uint8_t { project, handle, operation };
+template <supplied Kind> struct injected : json::skip<std::string> {
+    using json::skip<std::string>::skip;
+    using json::skip<std::string>::operator=;
+    // The `_meta` key the plugin sends it under; the handle comes from the agent the plugin names.
+    static constexpr std::string_view meta_key = std::array{"fughetta/project", "fughetta/agent", "fughetta/operation"}[std::to_underlying(Kind)];
+};
+
+template <class In, supplied Kind>
+inline constexpr bool supplies = []<std::size_t... I>(std::index_sequence<I...>) {
+    using members = decltype(meta::members(std::declval<In&>()));
+    return (std::same_as<std::remove_cvref_t<std::tuple_element_t<I, members>>, injected<Kind>> || ...);
+}(std::make_index_sequence<std::tuple_size_v<decltype(meta::members(std::declval<In&>()))>>{});
+
 template <class In>
 concept on_project = requires(const In& in) { in.project.value(); };
 
@@ -73,8 +90,15 @@ template <on_project In> auto project_name(const In& in) -> std::string {
 }
 template <on_project In> auto project_of(const In& in) -> std::string {
     auto name = project_name(in);
+    if (name.empty())
+        throw std::invalid_argument("no project is bound to this call; connect through a project endpoint or the agent plugin");
     config::check_name("project", name);
     return name;
+}
+
+// The handle key of one agent of one caller. A client without the plugin names no agent and shares the caller's default handle.
+inline auto agent_key(const worlds::actor& who, std::string_view agent) -> std::string {
+    return content::hash_of(worlds::identity_key(who) + "\n" + std::string{agent}).str();
 }
 
 struct tool_refusal {
@@ -126,10 +150,8 @@ template <class... Tools> struct toolbox {
                 return markdown::source_read(data);
             else if constexpr (name == "source_search")
                 return markdown::source_search(data);
-            else if constexpr (name == "source_edit" || name == "source_diff" || name == "history")
+            else if constexpr (name == "source_edit" || name == "source_diff" || name == "contributions")
                 return markdown::source_change(name, data);
-            else if constexpr (name == "scope")
-                return markdown::scope_result(data);
             else if constexpr (name == "symbol_inspect")
                 return markdown::symbol_inspect(data);
             else if constexpr (name.starts_with("symbol_"))
@@ -140,23 +162,52 @@ template <class... Tools> struct toolbox {
                 return json::write(data);
         }
 
+        // The view handle bound to the calling agent: the same one for every call it makes, a child of its parent agent's.
+        static auto bind_handle(services& s, const mcp::call_context& context, const std::string& project, const worlds::actor& who)
+            -> coroutine::task<std::string> {
+            nodes::node_request request{.action = "session_bind", .agent = agent_key(who, context.agent)};
+            if (!context.parent.empty())
+                request.parent_agent = agent_key(who, context.parent);
+            auto reply = co_await s.files.node(s.core, project, std::move(request), who, false);
+            if (reply.code != "ok")
+                throw tool_error(reply.code, std::move(reply.reason));
+            co_return std::move(reply.coordination.get().session);
+        }
+
         template <class T>
         auto invoke(services& s, mcp::call_context context, json::value args, mcp::notifier& note, const worlds::actor& who)
             -> coroutine::task<mcp::tool_outcome> {
             auto started = std::chrono::steady_clock::now();
+            // A sub-agent's handle names its parent; history, directions and configuration belong to the main agent.
+            if constexpr (requires { requires T::main_agent_only; })
+                if (!context.parent.empty())
+                    co_return refuse_tool({"main_agent_only", std::format("{} is open to the main agent only", T::name)});
             auto in = json::from_value<typename T::input, json::strict>(args);
             if (!in)
                 co_return refuse_tool({"invalid_argument", std::format("{}: bad arguments: {}", T::name, in.error().what())});
+            using input = typename T::input;
             std::optional<std::string> where;
-            if constexpr (on_project<typename T::input>)
+            // A workspace with one project needs no project named.
+            if (context.project.empty())
+                if (const auto snapshot = s.snapshot(); snapshot->projects.size() == 1)
+                    context.project = snapshot->projects.begin()->first;
+            if constexpr (supplies<input, supplied::project>)
+                in->project = context.project;
+            if constexpr (on_project<input>)
                 if (config::valid_name(project_name(*in)))
                     where = project_name(*in);
+            if constexpr (supplies<input, supplied::operation>)
+                // A retried write finds its receipt by agent and operation number, after its handle closed or went idle too.
+                in->operation_id = context.operation.empty() ? nodes::hex(nodes::random_bytes(16))
+                                                             : content::hash_of(agent_key(who, context.agent) + "\n" + context.operation).str();
             auto& actor = who;
 
             std::optional<typename T::output> value;
             std::string error, code;
             std::optional<nodes::source_feedback> conflict_source;
             try {
+                if constexpr (supplies<input, supplied::handle>)
+                    in->handle = co_await bind_handle(s, context, project_of(*in), who);
                 value.emplace(co_await T::run(s, context, std::move(*in), note, actor));
             } catch (const tool_error& e) {
                 error = e.what();

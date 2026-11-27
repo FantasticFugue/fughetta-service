@@ -126,11 +126,9 @@ auto textual(std::string_view bytes) -> bool {
 }
 auto bytes_of(const nodes::file_view& f) -> std::string { return f.encoding == "hex" ? unhex(f.text) : f.text; }
 // Caller-chosen operation IDs become the engine's 32-byte operation identities.
-auto operation_of(std::string_view id, std::string_view session = {}) -> std::string {
+auto operation_of(std::string_view id) -> std::string {
     if (id.empty() || id.size() > 256)
         throw tool_error(nodes::code::invalid_record, "an operation_id of 1 through 256 characters is required");
-    if (!session.empty())
-        return content::hash_of("session-operation:" + json::write(std::tuple{session, id})).str();
     return content::hash_of("operation:" + std::string{id}).str();
 }
 // The length of the longest prefix of `text` within `most` bytes that ends between characters.
@@ -199,14 +197,6 @@ auto chosen_line(const std::optional<std::string>& selected) -> std::string {
     if (selected && *selected != "main")
         throw tool_error("invalid_argument", "select a project revision");
     return "main";
-}
-
-auto resolve_handle(services& s, const std::string& project, const std::optional<std::string>& handle, const std::optional<std::string>& parent,
-                    const worlds::actor& actor) -> coroutine::task<std::string> {
-    if (!handle && !parent)
-        co_return std::string{};
-    auto reply = co_await node_call(s, project, {.action = "session_resolve", .session = handle.value_or(""), .parent = parent.value_or("")}, actor);
-    co_return std::move(reply.coordination.get().session);
 }
 
 struct source_positions {
@@ -639,8 +629,7 @@ struct source_operations {
     struct input {
         json::described<"Project", std::optional<std::string>> project{};
         json::described<"inspect, read, compare, apply, receipt, history, contribution, reverse, redo, export or restore", std::string> action;
-        json::described<"The view handle returned by an earlier call", std::optional<std::string>> session{};
-        json::described<"A sub-agent's first call: its parent's handle", std::optional<std::string>> parent{};
+        json::skip<std::optional<std::string>> session{};
         json::described<"Selected revision", std::optional<std::string>> version{};
         json::described<"Observed revision for apply, reverse, redo or compare", std::optional<std::string>> observed{};
         json::described<"read: first Unicode scalar to return in a text file", std::optional<std::uint64_t>> offset{};
@@ -648,7 +637,6 @@ struct source_operations {
         json::described<"read: omit content when this digest is unchanged", std::optional<std::string>> known_digest{};
         json::described<"read: file path", std::optional<std::string>> path{};
         json::skip<std::optional<std::uint64_t>> start_line{}, end_line{};
-        json::skip<bool> open_session{};
         json::described<"apply/reverse/redo/restore: caller-chosen ID of this operation", std::optional<std::string>> operation_id{};
         json::described<"apply/reverse/redo: what this change is for", std::optional<std::string>> intent{};
         json::described<"apply: one atomic batch", std::optional<std::vector<change>>> changes{};
@@ -677,8 +665,8 @@ struct source_operations {
     };
     struct output {
         std::optional<std::string> version{}, base_version{}, path{}, digest{}, kind{}, data_base64{}, receipt{}, operation_id{}, text{};
-        // The view handle for later calls.
-        std::optional<std::string> handle{}, parent{};
+        // The calling agent's view handle.
+        std::optional<std::string> handle{};
         std::optional<std::string> project{}, observed{};
         // Apply reach uses the observed revision. syntax_body_only leaves caller impact open.
         std::optional<std::string> reach{};
@@ -858,15 +846,12 @@ struct source_operations {
         co_return result;
     }
 
-    static auto remember_read(services& s, const std::string& project, const std::optional<std::string>& session, const std::optional<std::string>& parent,
-                              bool open_session, output& out, const worlds::actor& actor) -> coroutine::task<> {
-        const bool browse = !session && !parent && !open_session;
+    static auto remember_read(services& s, const std::string& project, const std::string& session, output& out, const worlds::actor& actor)
+        -> coroutine::task<> {
+        const bool browse = session.empty();
         if (browse && !out.path)
             co_return;
-        nodes::node_request observation{.action = browse ? "scope_observe" : "session_observe",
-                                        .revision = out.version.value(),
-                                        .session = session.value_or(""),
-                                        .parent = parent.value_or("")};
+        nodes::node_request observation{.action = browse ? "scope_observe" : "session_observe", .revision = out.version.value(), .session = session};
         if (out.path && out.kind) {
             const auto begin = out.offset.value_or(0), end = begin + out.count.value_or(0);
             const bool whole = !out.offset || (begin == 0 && out.count && out.count == out.total_scalars);
@@ -875,7 +860,6 @@ struct source_operations {
         auto observed = co_await node_call(s, project, std::move(observation), actor, browse);
         if (!browse)
             out.handle = std::move(observed.coordination.get().session);
-        out.parent = std::move(observed.coordination.get().parent);
         out.active_locks = summarize_locks(observed);
     }
 
@@ -1040,7 +1024,6 @@ struct source_operations {
         out.no_changes = receipt.no_changes;
         if (!coordination.session.empty())
             out.handle = coordination.session;
-        out.parent = coordination.parent;
         if (!receipt.reach.empty())
             out.reach = receipt.reach;
         co_return out;
@@ -1128,7 +1111,7 @@ struct source_operations {
             co_return co_await render_receipt(s, project, receipt, actor);
         }
         if (mutates || action == "receipt") {
-            operation = lines::operation_of(in.operation_id.value().value_or(""), in.session.value().value_or(""));
+            operation = lines::operation_of(in.operation_id.value().value_or(""));
             if (mutates)
                 operation_input = content::hash_of(json::write(in)).str();
             if (auto receipt = co_await source_receipt(s, project, operation, operation_input, actor)) {
@@ -1139,7 +1122,7 @@ struct source_operations {
                 throw tool_error(nodes::code::outcome_unknown, "original receipt has not been committed");
         }
         const bool line_read = action == "source_read";
-        const auto session = co_await resolve_handle(s, project, in.session.value(), in.parent.value(), actor);
+        const auto session = in.session.value().value_or("");
         const auto session_out = session.empty() ? std::nullopt : std::optional{session};
         output out{.handle = session_out};
         if (action == "inspect") {
@@ -1200,7 +1183,7 @@ struct source_operations {
                 if (out.path)
                     out.observed = out.version;
                 if (mode == session_mode::agent)
-                    co_await remember_read(s, project, in.session.value(), in.parent.value(), in.open_session.value(), out, actor);
+                    co_await remember_read(s, project, session, out, actor);
             }
         } else if (action == "compare") {
             if (!in.observed.value())
@@ -1218,8 +1201,7 @@ struct source_operations {
             auto observed = co_await node_call(s, project, {.action = "head", .revision = in.observed.value().value_or("")}, actor, true);
             nodes::node_request request{.action = action,
                                         .session = session,
-                                        .parent = in.parent.value().value_or(""),
-                                        .hold = mode == session_mode::agent,
+                                        .hold = mode == session_mode::agent && !session.empty(),
                                         .note = in.intent.value().value_or("").substr(0, 200),
                                         .operation = operation,
                                         .caller_operation = std::string{in.operation_id.value().value_or("")},
@@ -1257,7 +1239,7 @@ struct source_operations {
                 }
                 if (request.edits.empty())
                     throw tool_error(nodes::code::invalid_record, "apply needs at least one change");
-                if (mode == session_mode::agent && (!session.empty() || in.parent.value())) {
+                if (mode == session_mode::agent && !session.empty()) {
                     request.scope_hints.contract_revision = observed.version;
                     request.scope_hints.contracts = co_await contract_candidates(s, project, observed.version, request.edits);
                 }
@@ -1355,19 +1337,16 @@ struct source_operations {
 
 struct source_read : tool<"source_read",
                           "Read text at numbered lines or list the direct entries of a directory. Omit path for the root. "
-                          "Pass open_handle on the first read for collaboration, or parent to join a parent handle. "
                           "Pass a known digest to omit the unchanged bytes.",
                           &read_only_annotations> {
     struct input {
-        json::described<"Project", std::optional<std::string>> project{};
-        json::described<"The view handle returned by an earlier call", std::optional<std::string>> handle{};
-        json::described<"Parent session on a sub-agent's first read", std::optional<std::string>> parent{};
+        injected<supplied::project> project{};
+        injected<supplied::handle> handle{};
         json::described<"Recorded revision. Defaults to the current project state.", std::optional<std::string>> version{};
         json::described<"File or directory path, relative to the project root", std::optional<std::string>> path{};
         json::described<"First requested line, starting at 1", std::optional<std::uint64_t>> start_line{};
         json::described<"Last requested line, inclusive", std::optional<std::uint64_t>> end_line{};
         json::described<"Digest of cached file contents", std::optional<std::string>> known_digest{};
-        json::described<"Set true to open a view handle and remember the source returned in this read", std::optional<bool>> open_handle{};
     };
     using output = source_operations::output;
     static auto run(services& s, mcp::call_context context, input in, mcp::notifier& note, const worlds::actor& actor) -> coroutine::task<output>;
@@ -1380,8 +1359,9 @@ struct source_search : tool<"source_search",
                             "Pass a revision to search recorded source.",
                             &read_only_annotations> {
     struct input {
-        json::described<"Project", std::optional<std::string>> project{};
-        std::optional<std::string> version{}, handle{}, parent{};
+        injected<supplied::project> project{};
+        injected<supplied::handle> handle{};
+        std::optional<std::string> version{};
         json::flatten<nodes::search_request> search{};
         json::described<"Deliver all matching source lines in a JSON artifact", std::optional<bool>> export_all{};
     };
@@ -1394,7 +1374,7 @@ struct source_search : tool<"source_search",
     };
     static auto run(services& s, mcp::call_context, input in, mcp::notifier&, const worlds::actor& actor) -> coroutine::task<output> {
         const auto project = project_of(in);
-        const auto handle = co_await resolve_handle(s, project, in.handle, in.parent, actor);
+        const auto& handle = in.handle.value();
         const auto version = in.version.value_or("");
         const auto limits = config::resolve(*s.snapshot(), project).limits;
         nodes::node_request request{.action = "search",
@@ -1469,14 +1449,12 @@ struct source_diff : tool<"source_diff", "Compare two project revisions and retu
         json::described<"Recorded revision. Defaults to the current project state.", std::optional<std::string>> version{};
     };
     struct input {
-        json::described<"Project", std::optional<std::string>> project{};
+        injected<supplied::project> project{};
         revision base, head;
-        std::optional<std::string> handle{}, parent{};
     };
     using output = source_operations::output;
     static auto run(services& s, mcp::call_context, input in, mcp::notifier&, const worlds::actor& actor) -> coroutine::task<output> {
         const auto project = project_of(in);
-        co_await resolve_handle(s, project, in.handle, in.parent, actor);
         const auto base = in.base.version.value().value_or("");
         const auto head = in.head.version.value().value_or("");
         auto out = co_await source_operations::delta(s, project, base, head, actor);
@@ -1491,8 +1469,10 @@ struct source_edit : tool<"source_edit", "Replace unique old_text in one file or
         .readOnlyHint = false, .destructiveHint = true, .idempotentHint = false, .openWorldHint = false, .title = "Edit source"};
 
     struct input {
-        json::described<"Project", std::optional<std::string>> project{};
-        std::optional<std::string> handle{}, parent{}, observed{}, operation_id{}, intent{};
+        injected<supplied::project> project{};
+        injected<supplied::handle> handle{};
+        injected<supplied::operation> operation_id{};
+        std::optional<std::string> observed{}, intent{};
         json::described<"One file for a replacement", std::optional<std::string>> path{};
         json::described<"Unique source text to replace", std::optional<std::string>> old_text{};
         json::described<"Replacement text", std::optional<std::string>> new_text{};
@@ -1503,30 +1483,34 @@ struct source_edit : tool<"source_edit", "Replace unique old_text in one file or
     static auto run(services& s, mcp::call_context context, input in, mcp::notifier& note, const worlds::actor& actor) -> coroutine::task<output>;
 };
 
-struct history : tool<"history", "Read project history, inspect or undo a contribution, redo a reversal, or recover a write receipt.", &write_annotations> {
+struct contributions
+    : tool<"contributions", "Read project history, inspect or undo a contribution, redo a reversal, or recover a write receipt.", &write_annotations> {
     using history_action = json::literal<"history", "contribution", "reverse", "redo", "receipt">;
     struct input {
-        json::described<"Project", std::optional<std::string>> project{};
+        injected<supplied::project> project{};
+        injected<supplied::handle> handle{};
+        injected<supplied::operation> operation_id{};
         history_action action{};
-        std::optional<std::string> handle{}, parent{}, version{}, observed{}, operation_id{}, intent{}, target{};
+        std::optional<std::string> version{}, observed{}, intent{}, target{};
         json::described<"Reverse dependent contributions with the selected contribution", std::optional<bool>> include_dependents{};
         json::described<"History scope by path prefix, handle or inclusive first and last contribution numbers", std::optional<nodes::history_filter>> filter{};
     };
     using output = source_operations::output;
     static auto run(services& s, mcp::call_context context, input in, mcp::notifier& note, const worlds::actor& actor) -> coroutine::task<output> {
-        co_return co_await source_operations::run(s, context,
-                                                  {.project = std::move(in.project.value()),
-                                                   .action = in.action.view(),
-                                                   .session = std::move(in.handle),
-                                                   .parent = std::move(in.parent),
-                                                   .version = std::move(in.version),
-                                                   .observed = std::move(in.observed),
-                                                   .operation_id = std::move(in.operation_id),
-                                                   .intent = std::move(in.intent),
-                                                   .target = std::move(in.target),
-                                                   .include_dependents = in.include_dependents.value(),
-                                                   .filter = in.filter.value()},
-                                                  note, actor);
+        co_return co_await source_operations::run(
+            s, context,
+            {.project = std::move(in.project.value()),
+             .action = in.action.view(),
+             .session = std::move(in.handle.value()),
+             .version = std::move(in.version),
+             .observed = std::move(in.observed),
+             // Only a write takes the plugin's operation number; a receipt is read by its contribution.
+             .operation_id = in.action.view() == "reverse" || in.action.view() == "redo" ? std::optional{std::move(in.operation_id.value())} : std::nullopt,
+             .intent = std::move(in.intent),
+             .target = std::move(in.target),
+             .include_dependents = in.include_dependents.value(),
+             .filter = in.filter.value()},
+            note, actor);
     }
 };
 

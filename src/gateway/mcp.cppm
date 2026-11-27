@@ -112,9 +112,13 @@ inline auto cancelled_request(const request& r) -> std::optional<key> {
     return std::nullopt;
 }
 
+// What a call carries besides its arguments. The agent plugin supplies the project, the calling agent, the parent agent of a
+// sub-agent and the operation number a retry reuses; a client without the plugin supplies none of them.
 struct call_context {
     std::optional<double> client_sync_seconds{};
-    std::string_view project{};
+    std::string project{}, agent{}, parent{}, operation{};
+    // The client's Mcp-Session-Id. A call whose agent the plugin does not name uses the connection's default handle.
+    std::string connection{};
     bool bounded_execution = false;
 };
 
@@ -267,8 +271,19 @@ public:
                     if (seconds && std::isfinite(*seconds) && *seconds >= 0 && *seconds <= std::chrono::duration<double>(constants::client_sync_limit).count())
                         context.client_sync_seconds = *seconds;
                 }
+                // A project the plugin names takes the place of the endpoint's.
+                for (auto [key, field] : {std::pair{"fughetta/project", &call_context::project}, std::pair{"fughetta/agent", &call_context::agent},
+                                          std::pair{"fughetta/parent", &call_context::parent}, std::pair{"fughetta/operation", &call_context::operation}})
+                    if (auto value = meta->get(key))
+                        if (auto text = value->to_string(); text && !text->empty()) {
+                            if (text->size() > 256)
+                                co_return fail(*req.id, code::invalid_params, std::format("_meta {} exceeds 256 characters", key));
+                            context.*field = std::string{*text};
+                        }
             }
         }
+        if (context.agent.empty() && !context.connection.empty())
+            context.agent = "connection:" + context.connection;
         try {
             auto outcome = co_await tools.call(params->name, params->arguments.value_or(json::object{}), progress, who, context);
             co_return reply(*req.id,

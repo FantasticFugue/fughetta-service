@@ -37,14 +37,9 @@ struct mail_message {
     std::uint64_t id = 0, at = 0;
     std::string sender, recipient, body, operation;
 };
-// A scope a session holds, named by its symbol: writes into it from other sessions are refused until the session
-// releases it or ends.
+// A scope a session's write holds, named by its symbol: writes into it from other sessions are refused until the write is
+// undone or the session ends.
 using semantic::scope_lock;
-struct scope_release {
-    std::string symbol, status;
-    std::optional<scope_lock> lock{};
-    std::optional<std::string> next{};
-};
 // A view handle and its parent.
 struct session_view {
     std::string id, note;
@@ -157,15 +152,15 @@ struct node_request {
     std::string revision{};
     // The agent session making this call; a write under a session holds the scopes it edits.
     std::string session{};
-    // The parent of a new view handle.
-    std::string parent{};
+    // session_bind and session_close: the key of the agent the plugin names, and of its parent agent for a sub-agent's first call.
+    std::string agent{}, parent_agent{};
     std::uint64_t session_idle = 0;
-    // session_resolve: open a session when none is named. apply/reverse/redo: the write belongs to a session (the one named, or a new one).
-    // session_close: the sessions to close. session_forget: drops the session's observations.
+    // apply/reverse/redo: the write holds the scopes it edits for its session.
     bool hold = false;
+    // session_close: the sessions to close.
     std::vector<std::string> sessions{};
     std::optional<std::string> end_reason{};
-    // scope_acquire/scope_release: scope symbols (path#name) or whole paths.
+    // Scope symbols (path#name) or whole paths.
     std::vector<std::string> symbols{};
     std::string note{};
     std::string operation{};
@@ -234,10 +229,8 @@ struct history_entry {
 };
 struct coordination_reply {
     std::vector<scope_lock> locks{};
-    std::optional<std::vector<scope_release>> releases{};
     std::optional<std::uint64_t> lock_observed_at{};
     std::string session{};
-    std::optional<std::string> parent{};
     std::vector<session_view> sessions{};
     std::vector<session_view> holding_sessions{};
     std::optional<std::vector<session_close>> closures{};

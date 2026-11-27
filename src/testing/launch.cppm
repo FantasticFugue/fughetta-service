@@ -9,6 +9,7 @@ export import configuration;
 import keyring;
 import usage;
 import utility;
+import fields;
 
 export namespace test {
 void require(bool condition, std::string_view message) {
@@ -208,6 +209,48 @@ auto save(std::uint16_t port, std::string path, std::string value) -> response {
     };
     return request(port, http::method::PUT, path, std::format(R"({{"revision":{},"value":{}}})", decode<revision>(current.body).revision, value));
 }
+// Moves what the agent plugin supplies out of a test's tool arguments into the call's _meta: the project, the agent, its parent
+// agent and the operation number. A test names agents, not handles; one that names none is the caller's default agent.
+// A tool input's arguments with the fields the plugin supplies under their `_meta` keys. A test names the calling agent in
+// the handle field; the service binds the agent to its handle.
+template <class In> auto args(const In& input) -> std::string {
+    auto value = json::to_value(input);
+    auto& fields = std::get<json::object>(value.get());
+    std::apply(
+        [&](const auto&... field) {
+            (
+                [&] {
+                    using field_type = std::remove_cvref_t<decltype(field)>;
+                    if constexpr (requires { field_type::meta_key; })
+                        if (!field.value().empty())
+                            fields[std::string{field_type::meta_key}] = field.value();
+                }(),
+                ...);
+        },
+        meta::members(const_cast<In&>(input)));
+    return json::write(value);
+}
+auto plugin_meta(std::string& args) -> json::object {
+    json::object meta;
+    auto value = decode<json::value>(args);
+    auto* fields = std::get_if<json::object>(&value.get());
+    if (!fields)
+        return meta;
+    for (auto [key, name] : {std::pair{"project", "fughetta/project"}, std::pair{"agent", "fughetta/agent"}, std::pair{"parent", "fughetta/parent"},
+                             std::pair{"operation_id", "fughetta/operation"}})
+        if (auto found = fields->find(key); found != fields->end()) {
+            meta[name] = found->second;
+            fields->erase(found);
+        }
+    for (auto found = fields->begin(); found != fields->end();)
+        if (found->first.starts_with("fughetta/")) {
+            meta[found->first] = found->second;
+            found = fields->erase(found);
+        } else
+            ++found;
+    args = json::write(value);
+    return meta;
+}
 auto tool(std::uint16_t port, std::string name, std::string args, bool error = false, std::string credential = "sk_test",
           std::chrono::seconds timeout = request_timeout) -> std::string {
     const auto endpoint = name == "project_configure" || name == "schema" ? "/mcp/config" : "/mcp";
@@ -222,9 +265,12 @@ auto tool(std::uint16_t port, std::string name, std::string args, bool error = f
     struct reply {
         std::optional<payload> result;
     };
+    // The configuration endpoint names its project in the arguments; only project tools take it from the plugin.
+    auto meta = endpoint == std::string_view{"/mcp"} ? plugin_meta(args) : json::object{};
     for (;;) {
         auto response = request(port, http::method::POST, endpoint,
-                                std::format(R"({{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"{}","arguments":{}}}}})", name, args),
+                                std::format(R"({{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"{}","arguments":{},"_meta":{}}}}})", name, args,
+                                            json::write(meta)),
                                 credential, timeout);
         require(response.status == 200, response.body);
         auto parsed = decode<reply>(response.body);
@@ -233,11 +279,7 @@ auto tool(std::uint16_t port, std::string name, std::string args, bool error = f
             const auto& result = parsed.result->structuredContent.value();
             const auto fields = result.to_object();
             if (fields && fields->get("status").value_or(nullptr) == json::value{"running"}) {
-                auto retry = fields->get("retry")->to_object().value();
-                auto original = decode<json::value>(args).to_object().value();
-                if (const auto project = original.get("project"))
-                    retry["project"] = *project;
-                args = json::write(retry);
+                args = json::write(fields->get("retry")->to_object().value());
                 continue;
             }
         }

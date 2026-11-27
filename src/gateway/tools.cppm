@@ -22,12 +22,13 @@ import native;
 import delivery;
 
 export import :analysis;
+export import :surface;
 
 export namespace tools {
 struct project_info
     : tool<"project_info", "Read project settings, the effective configuration and the available build and run operations.", &read_only_annotations> {
     struct input {
-        json::described<"Project; supplied by the execution context when absent", std::optional<std::string>> project{};
+        injected<supplied::project> project{};
     };
     struct config_view {
         std::string name;
@@ -86,15 +87,13 @@ struct operation_call : tool<"execute", "Run an operation on a fixed project rev
         .readOnlyHint = false, .destructiveHint = true, .idempotentHint = false, .openWorldHint = true, .title = "Execute project code"};
 
     struct input {
-        json::described<"Project; supplied by the execution context when absent", std::optional<std::string>> project{};
+        injected<supplied::project> project{};
         json::described<"Operation to run, such as build or test; or name a saved run configuration in `run` instead", std::optional<std::string>> operation{};
         json::described<"Saved run configuration: its operation, parameters, environment and limits", std::optional<std::string>> run{};
         json::described<"Build configurations to run; omit to select the defaults", std::optional<std::vector<std::string>>> configurations{};
         json::described<"Targets, if the operation accepts them; configured targets if absent", std::optional<std::vector<std::string>>> targets{};
         json::described<"Test filter, if the operation accepts one", std::optional<std::string>> filter{};
         json::described<"Test labels, if the operation accepts them", std::optional<std::string>> labels{};
-        json::described<"The view handle returned by an earlier call", std::optional<std::string>> handle{};
-        json::described<"A sub-agent's first call: its parent's handle", std::optional<std::string>> parent{};
         json::described<"Recorded revision to build or test. Defaults to the current project state.", std::optional<std::string>> version{};
         json::described<"Build from a clean working tree, bypassing cached and in-flight build results", std::optional<bool>> fresh{};
         json::described<"Analysis configuration and scope for operation prepare_analysis", std::optional<language_query::preparation>> analysis{};
@@ -125,8 +124,6 @@ struct operation_call : tool<"execute", "Run an operation on a fixed project rev
                 throw tool_error("invalid_argument", "Pass preparation parameters in analysis, including analysis.configuration.");
             auto preparation = in.analysis.value().value_or(language_query::preparation{});
             language_query::input request{.project = project,
-                                          .session = in.handle.value(),
-                                          .parent = in.parent.value(),
                                           .version = in.version.value(),
                                           .configuration = std::move(preparation.configuration.value()),
                                           .scope = std::move(preparation.scope),
@@ -179,7 +176,6 @@ struct operation_call : tool<"execute", "Run an operation on a fixed project rev
                                                  observe_tests));
         }
         const bool cacheable = chosen == "build";
-        co_await resolve_handle(s, project, in.handle.value(), in.parent.value(), actor);
         const auto view = in.version.value().value_or("");
         co_return co_await execute_all(s, context, project, chosen, cacheable, cacheable && in.fresh.value().value_or(false), std::move(jobs), note, "main",
                                        view, actor, replace_pending);
@@ -202,7 +198,7 @@ struct operation_call : tool<"execute", "Run an operation on a fixed project rev
         std::shared_ptr<backlog::execution_ticket> work;
         if (in.job.value()) {
             if (in.operation.value() || in.run.value() || in.configurations.value() || in.targets.value() || in.filter.value() || in.labels.value() ||
-                in.fresh.value() || in.analysis.value() || in.parent.value() || in.handle.value())
+                in.fresh.value() || in.analysis.value())
                 throw tool_error("invalid_argument", "Use job to read the fixed execution result.");
             work = co_await s.job_queue().running_execution(s.core, *in.job.value(), project, actor);
             if (in.version.value() && *in.version.value() != work->request.version)
@@ -215,14 +211,11 @@ struct operation_call : tool<"execute", "Run an operation on a fixed project rev
             auto settings = s.snapshot();
             services pinned{settings, s.workers, s.files, s.core, s.queue};
             const auto preparation = in.operation.value() == "prepare_analysis";
-            co_await resolve_handle(pinned, project, in.handle.value(), in.parent.value(), actor);
             const bool replace_pending = !in.version.value();
             auto view = in.version.value().value_or("");
             const std::string line{"main"};
             const auto head = co_await node_call(pinned, project, {.action = "head", .worldline = line, .revision = view}, actor, true);
             in.version = head.version;
-            in.handle = std::nullopt;
-            in.parent = std::nullopt;
             std::shared_ptr<language_query::dependency_execution> dependencies;
             if (preparation) {
                 const auto parameters = in.analysis.value().value_or(language_query::preparation{});
@@ -262,9 +255,6 @@ struct operation_call : tool<"execute", "Run an operation on a fixed project rev
         waiting.job = std::to_string(work->id);
         waiting.progress = work->progress();
         waiting.retry = json::object{{"job", work->id}, {"version", request.version}};
-        // A project endpoint supplies the project itself and refuses one in the arguments.
-        if (context.project.empty())
-            (*waiting.retry)["project"] = request.project;
         co_return waiting;
     }
 };
@@ -306,99 +296,6 @@ auto generate_globally(services& s, const std::string& project, templates::param
     co_return co_await generate_files(s, project, std::move(parameters), actor, std::move(operation_id), false);
 }
 
-struct scope : tool<"scope",
-                    "Reserve project scopes ahead of a large change. Name a scope by path#name, path:line, or the whole file path. "
-                    "Writes under a handle hold their edited scopes while the contributions are active. "
-                    "list shows handles and held scopes. close ends the handle's read tracking and releases its reservations. "
-                    "forget drops recorded reads so the handle can observe the source again.",
-                    &write_annotations> {
-    struct input {
-        json::described<"Project", std::optional<std::string>> project{};
-        json::described<"acquire, release, list, close or forget", json::literal<"acquire", "release", "list", "close", "forget">> action;
-        json::described<"The view handle returned by an earlier call; acquire opens one when absent", std::optional<std::string>> handle{};
-        json::described<"A sub-agent's first call: its parent's handle", std::optional<std::string>> parent{};
-        json::described<"acquire/release: path#name, path:line or path; release without symbols releases all of the session's",
-                        std::optional<std::vector<std::string>>>
-            symbols{};
-        json::described<"acquire: what the scopes are held for, shown to writes they refuse", std::optional<std::string>> note{};
-        json::described<"close: handles to close; defaults to handle", std::optional<std::vector<std::string>>> handles{};
-        json::described<"acquire: operation ID, so a retry opens the same session", std::optional<std::string>> operation_id{};
-        json::described<"close: completed for normal delivery, or cancelled (the default)", std::optional<json::literal<"completed", "cancelled">>> reason{};
-    };
-    struct output {
-        std::string version{};
-        std::optional<std::string> handle{};
-        std::vector<nodes::scope_lock> locks{};
-        std::optional<std::vector<nodes::session_view>> handles{};
-        std::optional<std::vector<nodes::scope_release>> releases{};
-        std::optional<std::string> parent{};
-        std::optional<std::vector<nodes::session_close>> closures{};
-        std::optional<std::vector<nodes::session_view>> holding_handles{};
-    };
-    static auto run(services& s, mcp::call_context, input in, mcp::notifier&, const worlds::actor& actor) -> coroutine::task<output> {
-        auto project = project_of(in), action = in.action.value().str();
-        if (in.reason.value() && action != "close")
-            throw tool_error("invalid_argument", "reason belongs to scope close");
-        if (action == "close") {
-            nodes::node_request request{
-                .action = "session_close", .session = in.handle.value().value_or(""), .sessions = in.handles.value().value_or(std::vector<std::string>{})};
-            if (request.session.empty() && request.sessions.empty())
-                throw tool_error(nodes::code::invalid_record, "close names its handles");
-            if (in.reason.value())
-                request.end_reason = in.reason.value()->str();
-            auto result = co_await node_call(s, project, std::move(request), actor);
-            co_return output{.closures = std::move(result.coordination.get().closures)};
-        }
-        if (action == "forget") {
-            auto session = in.handle.value().value_or("");
-            if (session.empty())
-                throw tool_error(nodes::code::invalid_record, "forget names its handle");
-            auto result = co_await node_call(s, project, {.action = "session_forget", .session = session, .parent = in.parent.value().value_or("")}, actor);
-            co_return output{.handle = std::move(result.coordination.get().session), .parent = std::move(result.coordination.get().parent)};
-        }
-        const bool acquiring = action == "acquire";
-        auto symbols = in.symbols.value().value_or(std::vector<std::string>{});
-        if (acquiring && symbols.empty())
-            throw tool_error(nodes::code::invalid_record, "acquire names the scopes to hold");
-        const auto render = [&action](nodes::node_reply result) {
-            const auto& version = revision_name(result.labels.get().revision_name, result.version);
-            auto& coordination = result.coordination.get();
-            for (auto& lock : coordination.locks)
-                lock.version = version;
-            if (coordination.releases)
-                for (auto& release : *coordination.releases)
-                    if (release.lock)
-                        release.lock->version = version;
-            return output{.version = version,
-                          .handle = coordination.session.empty() ? std::nullopt : std::optional{std::move(coordination.session)},
-                          .locks = std::move(coordination.locks),
-                          .handles = action == "list" ? std::optional{std::move(coordination.sessions)} : std::nullopt,
-                          .releases = std::move(coordination.releases),
-                          .parent = std::move(coordination.parent),
-                          .holding_handles = action == "list" ? std::optional{std::move(coordination.holding_sessions)} : std::nullopt};
-        };
-        std::string operation, operation_input;
-        if (acquiring) {
-            operation = lines::operation_of(in.operation_id.value().value_or(""), in.handle.value().value_or(""));
-            operation_input = content::hash_of(json::write(in)).str();
-            if (auto receipt = co_await source_receipt(s, project, operation, operation_input, actor))
-                co_return render(std::move(*receipt));
-        }
-        const auto handle = co_await resolve_handle(s, project, in.handle.value(), in.parent.value(), actor);
-        auto result = co_await node_call(s, project,
-                                         {.action = "scope_" + action,
-                                          .session = handle,
-                                          .parent = in.parent.value().value_or(""),
-                                          .symbols = std::move(symbols),
-                                          .note = in.note.value().value_or(""),
-                                          .operation = operation,
-                                          .caller_operation = in.operation_id.value().value_or(""),
-                                          .operation_input = operation_input},
-                                         actor, action == "list");
-        co_return render(std::move(result));
-    }
-};
-
 struct artifact : tool<"artifact",
                        "Retrieve a build/test/run export or execution log by its project and digest. "
                        "Use the export metadata returned by execution tools. Read bounded base64 chunks, "
@@ -406,7 +303,7 @@ struct artifact : tool<"artifact",
                        "Continue at next_offset until eof; no source synchronization is required.",
                        &read_only_annotations> {
     struct input {
-        json::described<"Project that produced the artifact; supplied by execution context when absent", std::optional<std::string>> project{};
+        injected<supplied::project> project{};
         json::described<"Digest from an export or step log, or an artifact name from a semantic query", std::string> digest;
         json::described<"Byte offset; defaults to zero", std::optional<std::uint64_t>> offset{};
         json::described<"Bytes to retrieve, 1 through 65536; defaults to 65536", std::optional<std::uint64_t>> length{};
@@ -452,13 +349,11 @@ auto source_read::run(services& s, mcp::call_context context, input in, mcp::not
                                               {.project = std::move(in.project.value()),
                                                .action = "source_read",
                                                .session = std::move(in.handle.value()),
-                                               .parent = std::move(in.parent.value()),
                                                .version = std::move(in.version.value()),
                                                .known_digest = std::move(in.known_digest.value()),
                                                .path = std::move(in.path.value()),
                                                .start_line = in.start_line.value(),
-                                               .end_line = in.end_line.value(),
-                                               .open_session = in.open_handle.value().value_or(false)},
+                                               .end_line = in.end_line.value()},
                                               note, actor);
 }
 
@@ -481,33 +376,29 @@ auto source_edit::run(services& s, mcp::call_context context, input in, mcp::not
     co_return co_await source_operations::run(s, context,
                                               {.project = std::move(in.project.value()),
                                                .action = "apply",
-                                               .session = std::move(in.handle),
-                                               .parent = std::move(in.parent),
+                                               .session = std::move(in.handle.value()),
                                                .observed = std::move(in.observed),
-                                               .operation_id = std::move(in.operation_id),
+                                               .operation_id = std::move(in.operation_id.value()),
                                                .intent = std::move(in.intent),
                                                .changes = std::move(in.changes.value())},
                                               note, actor);
 }
 
-// Sent to every client at initialization. The service does not tell agents apart, so a main agent that hands work to
-// sub-agents passes them the second paragraph in their prompts.
+// Sent to every client at initialization.
 inline constexpr std::string_view guidance =
     "Use source_read to list or read files, source_search to find text or regex matches, "
     "and symbol_inspect to locate symbols and read their types and bodies. "
-    "Set open_handle: true on your first source_read or symbol_inspect to open a view handle. "
-    "Pass its name to later calls so source_edit can use the exact source ranges you read. "
+    "The Fughetta plugin names each calling agent, so source_edit checks the exact source ranges that agent read. "
     "Reads, symbol queries, and execute select the current project state by default. Pass version to select a recorded revision. "
-    "Use history to inspect or undo contributions and to recover write receipts. "
+    "Use contributions to inspect or undo contributions and to recover write receipts. "
     "A handle holds the smallest edited scopes. A conflict tells you what to reread or who holds the scope. "
-    "Use scope with action close when your work is done. Use scope with action acquire to reserve locations before coordinated edits. "
     "Use symbol_relations for references and calls, and symbol_check for diagnostics and impact. "
     "To narrow an overview, send its group's select arguments to the same tool. "
-    "Use project_info to find build and run operations, and execute to run them on one revision.\n\n"
-    "Give each sub-agent this instruction: \"Use Fughetta on <project>. Pass parent: <my handle> "
-    "to your first source_read or symbol_inspect call. Use the handle you receive for later reads, edits, queries, and execution. Coordinate scope "
-    "conflicts with me and close your handle when finished.\"";
+    "Use project_info to find build and run operations, and execute to run them on one revision.";
 
-using standard = toolbox<source_read, source_search, source_diff, source_edit, symbol_inspect, symbol_relations, symbol_check, project_info, history, scope,
-                         operation_call, artifact>;
+// The twenty tools of the surface, then the interim tools that answer until each surface tool is connected.
+using standard = toolbox<surface::read, surface::grep, surface::edit, surface::write, surface::move, surface::remove, surface::run, surface::wait_for,
+                         surface::query, surface::cancel, surface::configurations, surface::symbol, surface::usages, surface::impact, surface::diff,
+                         surface::undo, surface::redo, surface::history, surface::fork, surface::configure, source_read, source_search, source_diff,
+                         source_edit, symbol_inspect, symbol_relations, symbol_check, project_info, contributions, operation_call, artifact>;
 } // namespace tools

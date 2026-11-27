@@ -258,9 +258,12 @@ struct local_node::impl {
     void expire_sessions();
     // Ended sessions no longer own observations or read activity.
     void forget_sessions(const std::set<std::string, std::less<>>& ended);
-    // Opens a view handle, making room by dropping the stalest one that holds nothing.
-    auto open_session(std::vector<session_record>& live, const std::vector<lock_record>& locks, const node_request& in) -> std::string;
-    // The session a write belongs to: the one it carries, touched, or a new one.
+    // Opens a view handle under a parent handle, making room by dropping the stalest one that holds nothing.
+    auto open_session(std::vector<session_record>& live, std::vector<lock_record>& locks, const std::string& parent, const node_request& in) -> std::string;
+    // The live handle bound to an agent key.
+    auto bound_session(const std::vector<session_record>& live, const std::string& agent) -> std::optional<std::string>;
+    auto follows_parent(const std::vector<session_record>& live, const std::string& id, const std::string& parent_agent) -> bool;
+    // The session a write belongs to, touched.
     auto writing_session(const node_request& in) -> std::string;
     auto symbol_lock(const source_state& state, const std::string& symbol) -> lock_record;
     auto lock_range(const lock_record& lock, const source_state& state, syntax_outlines& outlines) -> std::optional<lock_extent>;
@@ -283,17 +286,16 @@ struct local_node::impl {
         std::uint64_t now = 0;
     };
     auto scope_call(const node_request& in) -> node_reply;
-    auto resolve_session(const node_request& in, scope_table& table, node_reply& out) -> bool;
+    // The handle bound to an agent key, opened on its first call under its parent agent's handle.
+    auto bind_session(const node_request& in, scope_table& table) -> std::string;
     void observe_session(const node_request& in, scope_table& table, node_reply& out);
     void list_observations(const node_request& in, scope_table& table, node_reply& out);
-    auto close_members(std::vector<session_record>& live, const std::vector<lock_record>& locks, const std::vector<std::string>& ids, std::string_view reason)
+    auto close_members(std::vector<session_record>& live, std::vector<lock_record>& locks, const std::vector<std::string>& ids, std::string_view reason)
         -> std::vector<session_close>;
     void close_sessions(const node_request& in, scope_table& table, node_reply& out);
     void list_scopes(const node_request& in, scope_table& table, const source_state& state, node_reply& out);
     auto session_parent(std::string_view session) -> std::optional<std::string>;
     auto can_claim(const lock_record& lock, const std::vector<session_record>& live, std::string_view session) -> bool;
-    void release_scopes(const node_request& in, scope_table& table, const source_state& state, node_reply& out);
-    void acquire_scopes(const node_request& in, scope_table& table, const source_state& state, node_reply& out);
     void collect_locks(const node_request& in, const scope_table& table, const source_state& state, std::string_view other_than, node_reply& out);
     // An apply into a scope another session holds is refused.
     void check_scope_locks(const node_request& in, const std::vector<std::string>& prior, std::span<const std::string> unlocated = {});

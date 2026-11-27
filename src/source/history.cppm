@@ -910,9 +910,6 @@ auto local_node::impl::receipt(const std::string& id, bool replayed) -> node_rep
     out.result = get(row.data(2), "blob").at("data").raw();
     if (auto recorded = coordination("receipt-session:" + id))
         out.coordination.get().session = recorded->at("id").text();
-    else if (auto first = coordination("session-operation:" + row.data(0)))
-        out.coordination.get().session = first->at("id").text();
-    out.coordination.get().parent = session_parent(out.coordination.get().session);
     out.replayed = replayed;
     return out;
 }

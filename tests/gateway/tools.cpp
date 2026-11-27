@@ -159,12 +159,11 @@ auto published_calls(tools::services& services, mcp::notifier& note, const world
     const auto to = co_await publish("\n\nint callee() { return 2; }\n\nint caller() { return callee(); }\n", "shift-call-site", "private", true);
     tools::standard::bound query{services};
     const auto edges = co_await query.call("symbol_relations",
-                                           json::object{{"project", project},
-                                                        {"configuration", configuration},
+                                           json::object{{"configuration", configuration},
                                                         {"action", "relations"},
                                                         {"version", to},
                                                         {"scope", json::object{{"files", json::array{path, "analysis.c"}}}}},
-                                           note, actor);
+                                           note, actor, {.project = project});
     test::require(!edges.error && edges.data.has_value(), edges.text);
     const auto publication = edges.data->to_object().value();
     const auto coverage = json::from_value<semantic::coverage>(publication.get("coverage").value()).value();
@@ -173,8 +172,8 @@ auto published_calls(tools::services& services, mcp::notifier& note, const world
         << edges.text << json::write(coverage);
     const auto impact = co_await query.call(
         "symbol_check",
-        json::object{{"project", project}, {"configuration", configuration}, {"action", "impact"}, {"from", from}, {"to", to}, {"direction", "incoming"}}, note,
-        actor);
+        json::object{{"configuration", configuration}, {"action", "impact"}, {"from", from}, {"to", to}, {"direction", "incoming"}}, note, actor,
+        {.project = project});
     expect(!impact.error && impact.text.contains("caller → callee (call-site.c:3)") && impact.text.contains("caller → callee (call-site.c:5)")) << impact.text;
     co_await fixture::remove_file(services, {.project = project, .path = path, .operation_id = "cleanup-call-site"}, note, actor);
 }
@@ -1029,31 +1028,26 @@ while True:
                     auto diagnostic_query = fixed_source;
                     diagnostic_query.action = semantic::tool_action::make<"diagnostics">();
                     const auto before_lock = co_await tools::language_query::query(services, diagnostic_query, tester);
-                    const auto held = co_await tools::scope::run(services, {},
-                                                                 {.project = "app",
-                                                                  .action = "acquire",
-                                                                  .symbols = std::vector<std::string>{"analysis"
-                                                                                                      ".c"},
-                                                                  .operation_id = "diagnostic-"
-                                                                                  "scope"},
-                                                                 note, tester);
+                    // A write by a bound handle holds the declaration it lands in; diagnostics at the pinned revision name that holder.
+                    const auto handle = (co_await services.files.node(services.core, "app", {.action = "session_bind", .agent = "diagnostic-writer"}, tester, false))
+                                            .coordination.get()
+                                            .session;
+                    co_await tools::source_read::run(services, {}, {.project = "app", .handle = handle, .path = std::string{"analysis.c"}}, note, tester);
+                    const auto held = co_await tools::source_edit::run(
+                        services, {}, {.project = "app", .handle = handle, .operation_id = "diagnostic-scope", .path = "analysis.c", .old_text = "int probe()", .new_text = "int probe(void)"},
+                        note, tester);
                     const auto locked = co_await tools::language_query::query(services, diagnostic_query, tester);
-                    expect(held.handle && locked.version == prepared.revision && !before_lock.diagnostics.empty() &&
+                    expect(held.handle == handle && locked.version == prepared.revision && !before_lock.diagnostics.empty() &&
                            locked.diagnostics.size() == before_lock.diagnostics.size() &&
                            std::ranges::equal(before_lock.diagnostics, locked.diagnostics, {}, &semantic::records::diagnostic::message,
                                               &semantic::records::diagnostic::message) &&
                            std::ranges::any_of(locked.diagnostics,
                                                [&](const auto& diagnostic) {
-                                                   return diagnostic.location.lock && diagnostic.location.lock->session == held.handle &&
-                                                          diagnostic.location.lock->scope == "an"
-                                                                                             "al"
-                                                                                             "ys"
-                                                                                             "is"
-                                                                                             "."
-                                                                                             "c";
+                                                   return diagnostic.location.lock && diagnostic.location.lock->session == handle &&
+                                                          diagnostic.location.lock->path == "analysis.c";
                                                }))
                         << json::write(std::tie(held, before_lock.diagnostics, locked.diagnostics, locked.version, prepared.revision));
-                    co_await tools::scope::run(services, {}, {.project = "app", .action = "close", .handle = held.handle}, note, tester);
+                    co_await services.files.node(services.core, "app", {.action = "session_close", .session = handle, .end_reason = "completed"}, tester, false);
                     auto allowed = config.current(0);
                     auto denied = *allowed;
                     denied.limits.builds_per_hour = 0;
@@ -1102,9 +1096,9 @@ while True:
                                                                                 "requested wait "
                                                                                 "deadline");
                     auto follow = *waiting.retry;
-                    follow["project"] = "app";
-                    const auto partial = co_await tools::operation_call::run(services, {.bounded_execution = true},
-                                                                             json::from_value<tools::operation_call::input>(follow).value(), note, tester);
+                    auto follow_input = json::from_value<tools::operation_call::input>(follow).value();
+                    follow_input.project = std::string{"app"};
+                    const auto partial = co_await tools::operation_call::run(services, {.bounded_execution = true}, std::move(follow_input), note, tester);
                     expect(fatal(partial.analysis && partial.analysis->status == "partial")) << json::write(partial);
                     batch.version = partial.revision_label.value();
                     const auto complete = co_await tools::operation_call::run(services, {}, batch, note, tester);
@@ -1129,7 +1123,7 @@ while True:
                     bounded.limits.read_max_bytes = response_budget;
                     config.set(0, std::make_shared<const config::document>(std::move(bounded)));
                     const auto grouped = co_await query_tools.call("symbol_check",
-                                                                   json::object{{"project", "app"},
+                                                                   json::object{
 
                                                                                 {"version", *batch.version.value()},
                                                                                 {"configuratio"
@@ -1137,7 +1131,7 @@ while True:
                                                                                  "Batched"},
                                                                                 {"action", "diagnostic"
                                                                                            "s"}},
-                                                                   note, tester);
+                                                                   note, tester, {.project = "app"});
                     test::require(!grouped.error && grouped.data.has_value(), grouped.text);
                     const auto response_size = [](const mcp::tool_outcome& result) {
                         return json::write(mcp::tool_result{.content = {{.text = result.text}}, .isError = result.error, .structuredContent = result.data})
@@ -1148,13 +1142,13 @@ while True:
                     const auto groups = overview.get("groups").value().to_array().value();
                     test::require(overview.get("matches").value().to_int64().value() == 2 && groups.size() == 2, grouped.text);
                     const auto reference = groups.back().to_object()->get("select").value();
-                    const auto narrowed = co_await query_tools.call("symbol_check", reference, note, tester);
+                    const auto narrowed = co_await query_tools.call("symbol_check", reference, note, tester, {.project = "app"});
                     test::require(!narrowed.error && narrowed.data.has_value(), narrowed.text);
                     const auto one = narrowed.data->to_object()->get("diagnostics").value().to_array().value();
                     expect(one.size() == 1u && narrowed.text.contains("analysis.c:1")) << narrowed.text;
                     config.set(0, before_budget);
                     auto delivered = co_await query_tools.call("symbol_inspect",
-                                                               json::object{{"project", "app"},
+                                                               json::object{
 
                                                                             {"version", *batch.version.value()},
                                                                             {"configuratio"
@@ -1162,7 +1156,7 @@ while True:
                                                                              "Batched"},
                                                                             {"action", "symbols"},
                                                                             {"export_all", true}},
-                                                               note, tester);
+                                                               note, tester, {.project = "app"});
                     test::require(!delivered.error && delivered.data.has_value(), delivered.text);
                     const auto summary = delivered.data->to_object().value();
                     const auto artifact = json::from_value<tools::query_artifact>(summary.get("artifact").value());
@@ -1184,7 +1178,7 @@ while True:
                                                                    "cleanup"},
                                                   note, tester);
                     auto source_export = co_await query_tools.call("source_search",
-                                                                   json::object{{"project", "app"},
+                                                                   json::object{
 
                                                                                 {"version", *batch.version.value()},
                                                                                 {"query", "int[[:space:"
@@ -1193,7 +1187,7 @@ while True:
                                                                                 {"glob", "analysis*."
                                                                                          "c"},
                                                                                 {"export_all", true}},
-                                                                   note, tester);
+                                                                   note, tester, {.project = "app"});
                     test::require(!source_export.error && source_export.data.has_value(), source_export.text);
                     const auto source_summary = source_export.data->to_object().value();
                     const auto source_artifact = json::from_value<tools::query_artifact>(source_summary.get("artifact").value()).value();
@@ -1222,7 +1216,7 @@ while True:
                     search_limits.limits.read_max_bytes = response_budget;
                     config.set(0, std::make_shared<const config::document>(std::move(search_limits)));
                     const auto long_match = co_await query_tools.call(
-                        "source_search", json::object{{"project", "app"}, {"version", long_line.version}, {"glob", "long.txt"}, {"query", "xx"}}, note, tester);
+                        "source_search", json::object{{"version", long_line.version}, {"glob", "long.txt"}, {"query", "xx"}}, note, tester, {.project = "app"});
                     test::require(!long_match.error && long_match.data.has_value(), long_match.text);
                     expect(long_match.data->to_object()->get("overview")->to_bool() == true && response_size(long_match) <= response_budget);
                     config.set(0, before_budget);
@@ -1250,7 +1244,7 @@ while True:
                 }
                 tools::standard::bound box{services};
                 auto malformed = co_await box.call(
-                    "execute", json::read<json::value>(R"({"project":"app","operation":"build","fresh":"not-a-boolean"})").value(), note, tester);
+                    "execute", json::read<json::value>(R"({"operation":"build","fresh":"not-a-boolean"})").value(), note, tester, {.project = "app"});
                 expect(malformed.error && malformed.text.starts_with("error "
                                                                      "invalid_argument:"))
                     << malformed.text;
