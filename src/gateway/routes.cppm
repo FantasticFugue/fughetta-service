@@ -13,6 +13,7 @@ import registry;
 import fleet;
 import commands;
 import tools;
+import syntax;
 import protocol;
 import world;
 import client;
@@ -385,11 +386,10 @@ struct post_node : endpoint<"POST", "/api/v1/projects/{project}/node", access::o
             throw coded_error(400, nodes::code::invalid_record, in.error().what());
         if (in->worldline != "main")
             throw coded_error(400, nodes::code::invalid_record, "source requests select a project revision");
-        if (in->action.starts_with("scope_") || in->action.starts_with("session_") || !in->session.empty() || !in->agent.empty() || !in->parent_agent.empty() || !in->sessions.empty() ||
-            in->hold || in->session_idle || !in->observations.empty() ||
-            std::ranges::any_of(in->edits, [](const auto& edit) { return !edit.observed_revision.empty() || !edit.observed_path.empty(); }) ||
-            !in->symbols.empty() || !in->analyzed_scopes.empty() || !in->body_ranges.empty() || !in->scope_hints.sealed_bodies.empty() ||
-            !in->scope_hints.ffi_boundaries.empty() || !in->scope_hints.reproject_places.empty() || !in->scope_refs.empty())
+        if (in->action.starts_with("scope_") || in->action.starts_with("session_") || !in->session.empty() || !in->agent.empty() || !in->parent_agent.empty() ||
+            !in->sessions.empty() || in->hold || in->session_idle || !in->observations.empty() || !in->symbols.empty() || !in->analyzed_scopes.empty() ||
+            !in->body_ranges.empty() || !in->scope_hints.sealed_bodies.empty() || !in->scope_hints.ffi_boundaries.empty() ||
+            !in->scope_hints.reproject_places.empty() || !in->scope_refs.empty())
             throw coded_error(403, nodes::code::permission_denied, "scope coordination requires its typed tools");
         in->caller_operation.clear();
         in->operation_input.clear();
@@ -445,7 +445,7 @@ struct get_node_file : endpoint<"GET", "/api/v1/projects/{project}/node/source/f
             out.first_line = target.number("offset", 1, 10000000);
             if (!out.first_line)
                 throw coded_error(400, "invalid_offset", "line offset starts at one");
-            out.binary = file->kind == "binary" || file->text.find('\0') != std::string::npos;
+            out.binary = file->kind == content::kind::binary || file->text.find('\0') != std::string::npos;
             if (out.binary)
                 return out;
             auto limit = target.number("limit", 200, 1000);
@@ -453,8 +453,7 @@ struct get_node_file : endpoint<"GET", "/api/v1/projects/{project}/node/source/f
                 throw coded_error(400, "invalid_limit", "line limit must be positive");
             std::size_t pos = 0;
             while (pos < file->text.size()) {
-                auto end = file->text.find('\n', pos);
-                auto next = end == std::string::npos ? file->text.size() : end + 1;
+                const auto next = syntax::next_line(file->text, pos).value_or(file->text.size());
                 ++out.total_lines;
                 if (out.total_lines >= out.first_line && out.lines < limit) {
                     if (!out.truncated) {
@@ -1057,13 +1056,13 @@ template <class... Endpoints> struct routes {
     }
 };
 
-using admin_api =
-    routes<api::get_config, api::get_server, api::put_server, api::get_limits, api::put_limits, api::get_granted, api::put_granted, api::get_runtime,
-           api::put_runtime, api::post_source, api::post_handle_close, api::post_analysis, api::get_analysis_schema, api::get_export, api::post_mail, api::get_mail, api::get_source,
-           api::post_node, api::post_node_capture, api::get_node_source, api::get_node_file, api::get_templates, api::post_generate, api::list_projects,
-           api::get_project, api::put_project, api::delete_project, api::get_effective, api::get_build_adapters, api::get_settings_schema, api::plan_build,
-           api::abandon_operation, api::get_calls, api::get_builds, api::get_workers, api::register_worker, api::pair_worker, api::delete_worker,
-           api::rename_worker, api::get_usage, api::get_events, api::get_stats, api::get_me, api::get_host_activity, api::get_health, api::get_metrics>;
+using admin_api = routes<api::get_config, api::get_server, api::put_server, api::get_limits, api::put_limits, api::get_granted, api::put_granted,
+                         api::get_runtime, api::put_runtime, api::post_source, api::post_handle_close, api::post_analysis, api::get_analysis_schema,
+                         api::get_export, api::post_mail, api::get_mail, api::get_source, api::post_node, api::post_node_capture, api::get_node_source,
+                         api::get_node_file, api::get_templates, api::post_generate, api::list_projects, api::get_project, api::put_project,
+                         api::delete_project, api::get_effective, api::get_build_adapters, api::get_settings_schema, api::plan_build, api::abandon_operation,
+                         api::get_calls, api::get_builds, api::get_workers, api::register_worker, api::pair_worker, api::delete_worker, api::rename_worker,
+                         api::get_usage, api::get_events, api::get_stats, api::get_me, api::get_host_activity, api::get_health, api::get_metrics>;
 
 auto route(context& c, std::string_view method, const web::target& target, std::string_view body) -> coroutine::task<web::reply> {
     co_return co_await admin_api::handle(c, method, target, body);

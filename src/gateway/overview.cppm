@@ -402,9 +402,7 @@ auto wire_bytes(const json::value& value, std::string_view tool, std::uint64_t s
     const auto structured = wrapper + json::write(value).size();
     if (structured > stop_after)
         return structured;
-    const auto text = tool == "symbol_inspect"  ? markdown::symbol_inspect(value)
-                      : tool == "source_search" ? markdown::source_search(value)
-                                                : markdown::symbol_query(tool, value);
+    const auto text = tool == "symbol_inspect" ? markdown::symbol_inspect(value) : markdown::symbol_query(tool, value);
     return structured + json::write(text).size();
 }
 

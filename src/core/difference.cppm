@@ -9,6 +9,11 @@ struct text_edit {
 
 auto text_edits(std::string_view before, std::string_view after) -> std::vector<text_edit>;
 auto unified(std::string_view before, std::string_view after, std::string_view old_path, std::string_view new_path) -> std::string;
+// The 1-based line ranges of `after` that differ from `before`; an empty range [first, first) marks lines removed before line first.
+struct line_range {
+    std::uint64_t first, end;
+};
+auto changed_lines(std::string_view before, std::string_view after) -> std::vector<line_range>;
 } // namespace difference
 
 namespace difference {
@@ -174,6 +179,15 @@ auto text_edits(std::string_view before, std::string_view after) -> std::vector<
         offset += old_text.size();
         previous = lines.old_end;
     }
+    return out;
+}
+
+auto changed_lines(std::string_view before, std::string_view after) -> std::vector<line_range> {
+    std::vector<line_range> out;
+    if (before == after)
+        return out;
+    for (const auto& lines : changes(tokens::split<granularity::line>(before), tokens::split<granularity::line>(after)))
+        out.push_back({lines.new_begin + 1, lines.new_end + 1});
     return out;
 }
 

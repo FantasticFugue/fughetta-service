@@ -188,6 +188,17 @@ const auto cases = [] {
         const auto refused = attempt(node, edit);
         expect(refused.code == "callee_contract_changed" && refused.reason.contains("int callee(long value)") && refused.coordination.get().conflict_source &&
                refused.coordination.get().conflict_source->ranges.size() == 2u);
+        // Reading another function of the caller's file after the change does not answer for the caller.
+        const auto other = bind_agent(node, "other");
+        good(node,
+             {.action = "session_observe", .revision = base.version, .session = other, .observations = {{{path, source.find("int caller"), source.size()}}}});
+        good(node, {.action = "session_observe", .revision = changed.version, .session = other, .observations = {{{path, 0, source.find('\n')}}}});
+        auto unrelated = edit;
+        unrelated.session = other;
+        unrelated.operation = op("caller-unrelated-read");
+        unrelated.expected = changed.frontier;
+        ++unrelated.edits.front().offset;
+        expect(attempt(node, unrelated).code == "callee_contract_changed");
         edit.operation = op("caller-updated-contract");
         edit.expected = changed.frontier;
         ++edit.edits.front().offset;
@@ -834,7 +845,7 @@ const auto cases = [] {
             expect(current.contains("int status;") && current.contains("return 2;") && merged.conflicts.empty());
             const auto listed = good(workspace.a, {.action = "scope_list"});
             expect(std::ranges::any_of(listed.coordination.get().locks, [&](const auto& lock) {
-                return lock.session == skeleton && lock.kind == "scope" && lock.ranges && lock.ranges->size() == 2;
+                return lock.session == skeleton && lock.kind == semantic::lock_extent::scope && lock.ranges && lock.ranges->size() == 2;
             }));
             auto remove = attempt(workspace.a, {.action = "apply",
                                                 .session = skeleton,
@@ -875,7 +886,8 @@ const auto cases = [] {
                imports.find("#include <memory>", duplicate + 1) != std::string::npos);
         expect(dependencies.contains("alpha = \"1\"") && dependencies.contains("beta = \"2\""));
         const auto locks = good(workspace.a, {.action = "scope_list"}).coordination.get().locks;
-        expect(locks.size() == 4u && std::ranges::all_of(locks, [](const auto& lock) { return lock.kind == "scope" && lock.ranges.has_value(); }));
+        expect(locks.size() == 4u &&
+               std::ranges::all_of(locks, [](const auto& lock) { return lock.kind == semantic::lock_extent::scope && lock.ranges.has_value(); }));
     };
     "adjacent edits to one line reserve their own characters"_test = [] {
         peers workspace;
@@ -1167,6 +1179,30 @@ const auto cases = [] {
         expect(stale.code == "stale_scope" && stale.reason.contains("second") && stale.reason.contains(changed.labels.get().revision_name))
             << stale.code << stale.reason;
     };
+    "text no read showed is checked from the frontier the edit was matched at"_test = [] {
+        peers work;
+        auto& node = work.a;
+        const std::string code = "int f(){int a=1;int b=2;return a+b;}\nint g(){return 2;}\n";
+        const auto first = work.seed("math.cpp", code);
+        const auto reader = bind_agent(node, "reader");
+        const auto two = code.find("return 2");
+        good(node, {.action = "session_observe", .revision = first.version, .session = reader, .observations = {{.range = {"math.cpp", two, two + 8}}}});
+        const auto rival = bind_agent(node, "rival");
+        good(node, {.action = "apply",
+                    .session = rival,
+                    .operation = op("rival-a"),
+                    .expected = first.frontier,
+                    .edits = {{.kind = nodes::edit_kind::edit, .path = "math.cpp", .text = "7", .offset = code.find("a=1") + 2, .count = 1}}});
+        good(node, {.action = "session_close", .sessions = {rival}});
+        // The gateway matched the reader's edit of b before the rival's change landed, and the reader never read f.
+        const auto refused =
+            attempt(node, {.action = "apply",
+                           .session = reader,
+                           .operation = op("reader-b"),
+                           .expected = first.frontier,
+                           .edits = {{.kind = nodes::edit_kind::edit, .path = "math.cpp", .text = "3", .offset = code.find("b=2") + 2, .count = 1}}});
+        expect(refused.code == "stale_scope") << refused.code << refused.reason;
+    };
     "one session publishes ranges read at different revisions in a single atomic batch"_test = [] {
         peers work;
         auto& node = work.a;
@@ -1187,59 +1223,49 @@ const auto cases = [] {
                     .observations = {{.range = {"math.cpp", later, later + 1}}}});
         auto records = good(node, {.action = "session_observations", .session = reading.coordination.get().session, .symbols = {"math.cpp"}});
         expect(records.coordination.get().observations.size() == 2_u);
-        const auto file = records.coordination.get().observations.at(0).file;
+        const auto prefix = std::string_view{"// math\n"}.size();
         nodes::node_request write{.action = "apply",
                                   .session = reading.coordination.get().session,
-                                  .hold = true,
                                   .operation = op("both"),
                                   .expected = next.frontier,
-                                  .edits = {{.kind = nodes::edit_kind::edit,
-                                             .path = "math.cpp",
-                                             .text = "3",
-                                             .offset = code.find('1'),
-                                             .count = 1,
-                                             .document = file,
-                                             .observed_revision = first.version},
-                                            {.kind = nodes::edit_kind::edit,
-                                             .path = "math.cpp",
-                                             .text = "4",
-                                             .offset = later,
-                                             .count = 1,
-                                             .document = file,
-                                             .observed_revision = next.version}}};
+                                  .edits = {{.kind = nodes::edit_kind::edit, .path = "math.cpp", .text = "3", .offset = prefix + code.find('1'), .count = 1},
+                                            {.kind = nodes::edit_kind::edit, .path = "math.cpp", .text = "4", .offset = later, .count = 1}}};
         auto published = good(node, write);
-        const auto expected = "// math\nint f(){return 3;}\nint g(){return 4;}\n";
+        const auto expected = std::string{"// math\nint f(){return 3;}\nint g(){return 4;}\n"};
         expect(text(good(node, {.action = "read", .target = "math.cpp"}), "math.cpp") == expected);
-        write.operation = op("both-stale");
-        write.operation_input = op("both-stale-input");
-        write.caller_operation = "both-stale";
-        auto refused = attempt(node, write);
+        // Another handle rewrites f after the reader's batch, which holds no scope; a later edit of f from the reader must read it first.
+        const auto digit = expected.find('3');
+        const auto rival = bind_agent(node, "other");
+        good(node, {.action = "session_observe", .revision = published.version, .session = rival, .observations = {{.range = {"math.cpp", digit, digit + 1}}}});
+        const auto other = good(node, {.action = "apply",
+                                       .session = rival,
+                                       .hold = true,
+                                       .operation = op("other-edit"),
+                                       .expected = published.frontier,
+                                       .edits = {{.kind = nodes::edit_kind::edit, .path = "math.cpp", .text = "7", .offset = digit, .count = 1}}});
+        good(node, {.action = "session_close", .sessions = {rival}});
+        nodes::node_request stale{.action = "apply",
+                                  .session = write.session,
+                                  .operation = op("both-stale"),
+                                  .operation_input = op("both-stale-input"),
+                                  .caller_operation = "both-stale",
+                                  .expected = published.frontier,
+                                  .edits = {{.kind = nodes::edit_kind::edit, .path = "math.cpp", .text = "5", .offset = digit, .count = 1}}};
+        auto refused = attempt(node, stale);
         expect(refused.code == "stale_scope") << refused.reason;
         const auto& conflict = refused.coordination.get().conflict_source;
         expect(fatal(conflict && conflict->ranges.size() == 1u));
-        expect(conflict->version == published.labels.get().revision_name && conflict->ranges.front().text == "{return 3;}");
-        expect(good(node, {.action = "head"}).version == published.version);
+        expect(conflict->version == other.labels.get().revision_name && conflict->ranges.front().text == "{return 7;}");
+        expect(good(node, {.action = "head"}).version == other.version);
         auto observations = [&] {
             return good(node, {.action = "session_observations", .session = write.session, .symbols = {"math.cpp"}}).coordination.get().observations;
         };
-        const auto refreshed = observations();
         expect(
-            std::ranges::any_of(refreshed, [&](const auto& row) { return row.version == published.version && row.range == conflict->ranges.front().range; }));
-        expect(std::ranges::any_of(refreshed, [&](const auto& row) { return row.version == next.version && row.range.begin == later; }));
-        const auto digit = std::string_view{expected}.find('3');
-        const auto newer = good(node, {.action = "apply",
-                                       .session = write.session,
-                                       .hold = true,
-                                       .operation = op("later-edit"),
-                                       .expected = published.frontier,
-                                       .edits = {{.kind = nodes::edit_kind::edit, .path = "math.cpp", .text = "5", .offset = digit, .count = 1}}});
-        good(node,
-             {.action = "session_observe", .revision = newer.version, .session = write.session, .observations = {{.range = {"math.cpp", digit, digit + 1}}}});
-        const auto replay = attempt(node, write);
+            std::ranges::any_of(observations(), [&](const auto& row) { return row.version == other.version && row.range == conflict->ranges.front().range; }));
+        const auto replay = attempt(node, stale);
         const auto& replayed_source = replay.coordination.get().conflict_source;
         expect(replay.replayed && replay.receipt == refused.receipt && replayed_source && replayed_source->version == conflict->version &&
                replayed_source->ranges.front().text == conflict->ranges.front().text);
-        expect(std::ranges::any_of(observations(), [&](const auto& row) { return row.version == newer.version && row.range.begin == digit; }));
     };
     "adjacent edits and boundary insertions share one observed batch"_test = [] {
         peers workspace;

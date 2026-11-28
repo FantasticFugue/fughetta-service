@@ -6,6 +6,7 @@ import std;
 import number;
 import constants;
 import content;
+import meta;
 import codec;
 import kernel;
 import durability;
@@ -107,7 +108,7 @@ auto local_node::impl::manifest_files(const std::string& version_id) -> std::map
             file->id = std::move(id);
             file->path = q.data(2);
             file->digest = q.data(3);
-            file->kind = q.data(4);
+            file->kind = meta::parse<content::kind>(q.data(4)).value();
             file->stored_bytes = q.number(5);
             file->executable = q.number(6) != 0;
             file->stored = &causal;
@@ -170,7 +171,7 @@ auto local_node::impl::manifest_record(const std::string& version_id, const std:
         file->id = file_id;
         file->path = f.data(1);
         file->digest = f.data(2);
-        file->kind = f.data(3);
+        file->kind = meta::parse<content::kind>(f.data(3)).value();
         file->stored_bytes = f.number(4);
         file->executable = f.number(5) != 0;
         file->stored = &causal;
@@ -224,7 +225,7 @@ void local_node::impl::record_revision(const std::string& version_id, const std:
         if (file.stored)
             return;
         const auto& content = file.content();
-        write_blob(file.digest, file.kind, content.size(), file.kind == "text" ? scalar_count(content) : content.size(), content);
+        write_blob(file.digest, file.kind, content.size(), file.kind == content::kind::text ? scalar_count(content) : content.size(), content);
     };
     if (!recorded && (!unchanged || full)) {
         statement drop_files{*db, "DELETE FROM manifest_files WHERE version_id=?1"};
@@ -253,7 +254,7 @@ void local_node::impl::record_revision(const std::string& version_id, const std:
             file_row.number(3, present ? 1 : 0);
             file_row.text(4, path);
             file_row.text(5, present ? std::string_view{file.digest} : std::string_view{none});
-            file_row.text(6, present ? std::string_view{file.kind} : std::string_view{none});
+            file_row.text(6, present ? meta::name(file.kind) : std::string_view{none});
             file_row.number(7, present ? file.bytes() : 0);
             file_row.number(8, present && file.executable ? 1 : 0);
             file_row.next();
@@ -391,14 +392,13 @@ auto local_node::impl::view(const std::vector<std::string>& frontier, bool inclu
     auto out = identity();
     out.frontier = source.frontier(frontier);
     out.version = version(frontier);
-    auto append = [&](const std::string& id, const std::string& file_path, const std::string& kind, const std::string& digest, std::uint64_t size,
-                      bool executable) {
+    auto append = [&](const std::string& id, const std::string& file_path, content::kind kind, const std::string& digest, std::uint64_t size, bool executable) {
         std::string shown;
         if (include_text) {
             auto content = read_blob(digest);
-            shown = kind == "binary" ? hex(content) : std::move(content);
+            shown = kind == content::kind::binary ? hex(content) : std::move(content);
         }
-        out.files.push_back({id, file_path, kind, digest, std::move(shown), size, executable, kind == "binary" ? "hex" : "utf8"});
+        out.files.push_back({id, file_path, kind, digest, std::move(shown), size, executable, kind == content::kind::binary ? "hex" : "utf8"});
     };
     // A recorded version answers from its manifest chain and content cache; only an unrecorded selection projects events.
     if (auto data = revision(out.version); data) {
@@ -434,8 +434,8 @@ auto local_node::impl::view(const std::vector<std::string>& frontier, bool inclu
     out.source_digest = state.digest;
     out.conflicts = state.conflicts;
     auto append_file = [&](const std::string& id, const std::shared_ptr<const source_file>& f) {
-        out.files.push_back({id, f->path, f->kind, f->digest, include_text ? (f->kind == "binary" ? hex(f->content()) : f->content()) : "", f->bytes(),
-                             f->executable, f->kind == "binary" ? "hex" : "utf8"});
+        out.files.push_back({id, f->path, f->kind, f->digest, include_text ? (f->kind == content::kind::binary ? hex(f->content()) : f->content()) : "",
+                             f->bytes(), f->executable, f->kind == content::kind::binary ? "hex" : "utf8"});
     };
     if (path.empty()) {
         for (auto& [id, file] : state.files)
@@ -517,7 +517,7 @@ auto local_node::impl::search(const node_request& in, const std::vector<std::str
             if (owners->empty() || (!pattern.empty() && !content::detail::match_segments(pattern, content::detail::split(path))))
                 continue;
             const auto& file = *picture->files.at(*owners->begin());
-            if (file.kind == "text" && !visit(path, file))
+            if (file.kind == content::kind::text && !visit(path, file))
                 break;
         }
     };
@@ -586,6 +586,7 @@ auto local_node::impl::search(const node_request& in, const std::vector<std::str
             matching.push_back(hit);
         return true;
     });
+    report.matching_files = matching.size();
     if (!report.overview)
         return out;
 
@@ -616,29 +617,23 @@ auto local_node::impl::search(const node_request& in, const std::vector<std::str
             select.start_line = middle + 1;
             select.end_line = hit.last;
             add(hit.count - first_count, std::move(select));
-        }
-    } else {
-        constexpr std::size_t max_groups = 8;
-        const auto groups = std::min(max_groups, matching.size());
-        for (std::size_t group = 0; group < groups; ++group) {
-            const auto begin = group * matching.size() / groups, end = (group + 1) * matching.size() / groups;
+        } else
+            add(hit.count, std::move(select));
+    } else
+        // One count per matching file, as many as the budget holds.
+        for (const auto& hit : matching) {
             auto select = scope;
-            select.first_path = matching[begin].file.get().path;
-            select.last_path = matching[end - 1].file.get().path;
-            std::uint64_t count = 0;
-            for (auto place = begin; place < end; ++place)
-                count += matching[place].count;
-            add(count, std::move(select));
+            select.first_path = select.last_path = hit.file.get().path;
+            add(hit.count, std::move(select));
         }
-    }
     return out;
 }
 
 auto local_node::impl::difference_side(const source_file& f, std::optional<shown>& budget) -> file_view {
     std::string text;
     if (!budget)
-        text = f.kind == "binary" ? hex(f.content()) : f.content();
-    else if (f.kind == "text" && budget->per_side && budget->total) {
+        text = f.kind == content::kind::binary ? hex(f.content()) : f.content();
+    else if (f.kind == content::kind::text && budget->per_side && budget->total) {
         const auto& all = f.content();
         auto most = std::min<std::uint64_t>({budget->per_side, budget->total, all.size()});
         while (most > 0 && most < all.size() && (static_cast<unsigned char>(all[most]) & 0xC0) == 0x80)
@@ -646,7 +641,7 @@ auto local_node::impl::difference_side(const source_file& f, std::optional<shown
         text = all.substr(0, most);
         budget->total -= most;
     }
-    return {f.id, f.path, f.kind, f.digest, std::move(text), f.bytes(), f.executable, f.kind == "binary" ? "hex" : "utf8"};
+    return {f.id, f.path, f.kind, f.digest, std::move(text), f.bytes(), f.executable, f.kind == content::kind::binary ? "hex" : "utf8"};
 }
 
 auto local_node::impl::differences(const std::vector<std::string>& before_heads, const std::vector<std::string>& after_heads, std::optional<shown> budget)

@@ -4,6 +4,8 @@ export module content;
 import std;
 
 export namespace content {
+// Whether a file holds text edited by character or opaque bytes replaced whole.
+enum class kind : std::uint8_t { text, binary };
 inline auto hex_encode(std::span<const unsigned char> bytes) -> std::string {
     std::string out(bytes.size() * 2 + 1, '\0');
     sodium_bin2hex(out.data(), out.size(), bytes.data(), bytes.size());

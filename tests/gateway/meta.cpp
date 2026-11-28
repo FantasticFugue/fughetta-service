@@ -113,9 +113,13 @@ static constexpr auto meta_suite = [] {
         };
         const auto check = [&](const mcp::tool& tool) {
             const auto& schema = std::get<json::object>(tool.inputSchema.get());
-            const auto& defs = std::get<json::object>(schema.find("$defs")->second.get());
+            const auto found = schema.find("$defs");
+            const auto defs = found == schema.end() ? json::object{} : std::get<json::object>(found->second.get());
             for (const auto& [name, definition] : defs)
                 expect(valid(name)) << tool.name << name;
+            // Strict: an unknown argument is refused.
+            const auto strict = schema.find("additionalProperties");
+            expect(strict != schema.end() && strict->second == json::value{false}) << tool.name;
             const auto visit = [&](this auto&& self, const json::value& value) -> void {
                 if (const auto* fields = std::get_if<json::object>(&value.get())) {
                     for (const auto& [key, child] : *fields) {
@@ -177,8 +181,7 @@ static constexpr auto meta_suite = [] {
             expect(tool.name == name) << i << tool.name;
             const auto schema = tool.inputSchema.to_object().value();
             // Flat and strict: no shared definitions, no unknown arguments, no argument the plugin supplies.
-            const auto defs = schema.get("$defs");
-            expect(!defs || defs->to_object()->empty()) << name;
+            expect(!schema.get("$defs")) << name;
             expect(schema.get("additionalProperties") == json::value{false}) << name << json::write(tool.inputSchema);
             const auto properties = schema.get("properties")->to_object().value();
             std::set<std::string> listed;
@@ -187,6 +190,14 @@ static constexpr auto meta_suite = [] {
             std::set<std::string> wanted{required.begin(), required.end()};
             wanted.insert(optional.begin(), optional.end());
             expect(listed == wanted) << name;
+            // Flat: every argument is a scalar, a list of scalars or a string map; configure's value is the one nested argument.
+            for (const auto& [key, value] : properties) {
+                const auto spec = value.to_object().value();
+                const auto items = spec.get("items");
+                const bool nested =
+                    spec.get("$ref") || spec.get("properties") || (items && (items->to_object()->get("properties") || items->to_object()->get("$ref")));
+                expect(!nested || (name == "configure" && key == "value")) << name << '.' << key;
+            }
             std::set<std::string> demanded;
             if (const auto list = schema.get("required"))
                 for (const auto& item : list->to_array().value())
@@ -207,6 +218,9 @@ static constexpr auto meta_suite = [] {
         const worlds::actor someone{.issuer = "token", .user = "tester", .caller = "test-suite", .role = "owner"};
         const auto pending = *cores::run(context, standard.call("configurations", json::object{}, drop, someone));
         expect(pending.error && pending.text.starts_with("error not_implemented:") && pending.text.contains("project_info")) << pending.text;
+        // A misspelled argument is refused instead of writing an empty file.
+        const auto misspelled = *cores::run(context, standard.call("write", json::object{{"path", "notes.txt"}, {"new_text", "kept"}}, drop, someone));
+        expect(misspelled.error && misspelled.text.contains("new_text")) << misspelled.text;
         for (const auto* name : {"history", "fork", "configure"}) {
             const auto refused = *cores::run(context, standard.call(name, json::object{}, drop, someone, {.agent = "worker", .parent = "lead"}));
             expect(refused.error && refused.text.starts_with("error main_agent_only:")) << name << refused.text;

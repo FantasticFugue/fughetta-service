@@ -567,17 +567,13 @@ public:
         }
         if (files.empty())
             return;
-        auto initial = test::decode<value>(test::tool(port_, "source_read", R"({"project":"app"})"));
-        array changes;
         for (const auto& [path, file] : files)
-            changes.emplace_back(object{{"kind", "create"}, {"path", std::string{prefix} + path}, {"text", test::slurp(file)}});
-        auto seeded = test::decode<value>(test::tool(port_, "source_edit",
-                                                     json::write(object{{"project", "app"},
-                                                                        {"agent", "fixture"},
-                                                                        {"operation_id", std::string{prefix} + "fixture-seed"},
-                                                                        {"observed", field(initial, "version")},
-                                                                        {"changes", std::move(changes)}})));
-        test::require(property(seeded, "receipt").has_value(), "fixture seed failed");
+            test::tool(port_, "write",
+                       json::write(object{{"project", "app"},
+                                          {"agent", "fixture"},
+                                          {"operation_id", std::string{prefix} + "fixture-seed-" + path},
+                                          {"path", std::string{prefix} + path},
+                                          {"content", test::slurp(file)}}));
         test::request(port_, http::method::POST, "/api/v1/projects/app/handles/close", R"({"agent":"fixture"})");
     }
 

@@ -5,6 +5,7 @@ import mnemonic;
 import std;
 import provider;
 import knowledge;
+import syntax;
 import json;
 import coroutine;
 import meta;
@@ -144,15 +145,19 @@ auto scalars(std::string_view text) -> std::uint64_t {
     return static_cast<std::uint64_t>(std::ranges::count_if(text, [](char c) { return (static_cast<unsigned char>(c) & 0xC0) != 0x80; }));
 }
 
+// A listed path: a file of either content kind, or a directory that holds files.
+enum class entry_kind : std::uint8_t { text, binary, directory };
+constexpr auto entry_of(content::kind of) -> entry_kind { return of == content::kind::text ? entry_kind::text : entry_kind::binary; }
 struct entry {
-    std::string path, digest, kind;
+    std::string path, digest;
+    entry_kind kind = entry_kind::text;
     std::uint64_t size = 0;
     bool executable = false;
 };
 auto manifest(const nodes::node_reply& tree) -> std::vector<entry> {
     std::vector<entry> out;
     for (auto& f : tree.files)
-        out.push_back({f.path, f.digest, f.kind, f.size, f.executable});
+        out.push_back({f.path, f.digest, entry_of(f.kind), f.size, f.executable});
     std::ranges::sort(out, {}, &entry::path);
     return out;
 }
@@ -283,8 +288,6 @@ auto contract_candidates(services& s, const std::string& project, const std::str
     -> coroutine::task<std::vector<nodes::contract_candidate>> {
     std::map<std::string, std::vector<semantic::place>, std::less<>> changed;
     for (const auto& edit : edits) {
-        if (!edit.observed_revision.empty() && edit.observed_revision != revision)
-            continue;
         if (edit.kind == nodes::edit_kind::edit) {
             const auto end = edit.offset + std::min(edit.count, std::numeric_limits<std::uint64_t>::max() - edit.offset);
             changed[edit.path].push_back({edit.path, edit.offset, end});
@@ -415,63 +418,61 @@ auto leading_indent(std::string_view line) -> std::string_view { return line.sub
 auto shift_indentation(std::string_view text, std::string_view from, std::string_view to) -> std::optional<std::string> {
     std::string out;
     while (!text.empty()) {
-        const auto newline = text.find('\n');
-        const auto line = text.substr(0, newline);
-        if (line.empty() || line == "\r")
-            out += line;
-        else {
+        const auto next = syntax::next_line(text, 0).value_or(text.size());
+        const auto line = text.substr(0, std::min(next, text.find_first_of("\r\n")));
+        if (!line.empty()) {
             if (!line.starts_with(from))
                 return std::nullopt;
             out += to;
             out += line.substr(from.size());
         }
-        if (newline == std::string_view::npos)
-            break;
-        out += '\n';
-        text.remove_prefix(newline + 1);
+        out += text.substr(line.size(), next - line.size());
+        text.remove_prefix(next);
     }
     return out;
 }
 
-auto find_replacements(std::string_view text, std::size_t begin, std::size_t end, std::string_view old_text) -> std::vector<replacement_match> {
+// How many matches an ambiguous replacement lists.
+constexpr std::size_t shown_matches = 8;
+
+// Where old_text occurs in [begin, end), exactly or else with its indentation shifted, up to `limit` places.
+auto find_replacements(std::string_view text, std::size_t begin, std::size_t end, std::string_view old_text, std::size_t limit)
+    -> std::vector<replacement_match> {
     if (old_text.empty())
         return {};
     const auto window = text.substr(begin, end - begin);
     std::vector<replacement_match> found;
-    constexpr std::size_t shown_matches = 8;
-    for (auto at = window.find(old_text); at != std::string_view::npos && found.size() < shown_matches; at = window.find(old_text, at + 1))
+    for (auto at = window.find(old_text); at != std::string_view::npos && found.size() < limit; at = window.find(old_text, at + 1))
         found.push_back({begin + at, begin + at + old_text.size()});
     if (!found.empty())
         return found;
-    const auto first_line = old_text.substr(0, old_text.find('\n'));
+    const auto first_line = old_text.substr(0, old_text.find_first_of("\r\n"));
     const auto original = leading_indent(first_line);
     if (first_line.size() == original.size())
         return found;
     auto at = begin;
-    if (at != 0 && text[at - 1] != '\n') {
-        const auto newline = text.find('\n', at);
-        at = newline == std::string_view::npos ? end : newline + 1;
-    }
-    while (at < end && found.size() < shown_matches) {
+    // Shifted matches start a line.
+    if (at != 0 && text[at - 1] != '\n' && !(text[at - 1] == '\r' && text[at] != '\n'))
+        at = syntax::next_line(text, at).value_or(end);
+    while (at < end && found.size() < limit) {
         const auto remaining = text.substr(at, end - at);
-        const auto newline = remaining.find('\n');
-        const auto actual = leading_indent(remaining.substr(0, newline));
+        const auto next = syntax::next_line(remaining, 0);
+        const auto actual = leading_indent(remaining.substr(0, remaining.find_first_of("\r\n")));
         if (remaining.substr(actual.size()).starts_with(first_line.substr(original.size()))) {
             if (auto expected = shift_indentation(old_text, original, actual); expected && remaining.starts_with(*expected))
                 found.push_back({at, at + expected->size(), original, actual});
         }
-        if (newline == std::string_view::npos)
+        if (!next)
             break;
-        at += newline + 1;
+        at += *next;
     }
     return found;
 }
 
 auto replacement_position(std::string_view source, const std::string& path, replacement_match match, const std::string& version,
                           const std::optional<std::string>& scope) -> nodes::source_excerpt {
-    const auto first = static_cast<std::uint64_t>(std::ranges::count(source.substr(0, match.begin), '\n')) + 1;
-    const auto last_byte = match.end == match.begin ? match.end : match.end - 1;
-    const auto last = static_cast<std::uint64_t>(std::ranges::count(source.substr(0, last_byte), '\n')) + 1;
+    const auto first = syntax::line_of(source, match.begin);
+    const auto last = syntax::line_of(source, match.end == match.begin ? match.end : match.end - 1);
     return {.range = {path, lines::scalars(source.substr(0, match.begin)), lines::scalars(source.substr(0, match.end))},
             .start_line = first,
             .end_line = last,
@@ -510,7 +511,7 @@ auto edits_of(const std::vector<change>& changes, const nodes::node_reply& obser
                 throw tool_error("invalid_argument", "choose scope or offset and count for the replacement window");
             if (found == files.end())
                 throw tool_error("not_found", path + " is absent from the observed revision");
-            if (found->second.get().kind != "text")
+            if (found->second.get().kind != content::kind::text)
                 throw tool_error("invalid_argument", path + " is binary in the observed revision");
             const std::string_view text = found->second.get().text;
             std::uint64_t first = c.offset.value().value_or(0), last = std::numeric_limits<std::uint64_t>::max();
@@ -526,7 +527,7 @@ auto edits_of(const std::vector<change>& changes, const nodes::node_reply& obser
                 last = range->second.end;
             }
             const auto begin = byte_of(text, first), end = std::max(begin, byte_of(text, last));
-            const auto matches = find_replacements(text, begin, end, *c.old_text.value());
+            const auto matches = find_replacements(text, begin, end, *c.old_text.value(), shown_matches);
             if (matches.empty())
                 throw tool_error("text_not_found", "old_text does not occur in the window of " + path);
             if (matches.size() > 1) {
@@ -549,8 +550,8 @@ auto edits_of(const std::vector<change>& changes, const nodes::node_reply& obser
                            .count = lines::scalars(text.substr(match.begin, match.end - match.begin))});
         } else if (kind == change_kind::make<"write">() || kind == change_kind::make<"create">()) {
             auto bytes = content();
-            const bool text =
-                kind == change_kind::make<"write">() && bytes.empty() && found != files.end() ? found->second.get().kind == "text" : lines::textual(bytes);
+            const bool text = kind == change_kind::make<"write">() && bytes.empty() && found != files.end() ? found->second.get().kind == content::kind::text
+                                                                                                            : lines::textual(bytes);
             if (kind == change_kind::make<"create">())
                 out.push_back({.kind = text ? nodes::edit_kind::create : nodes::edit_kind::binary_create,
                                .path = path,
@@ -559,7 +560,7 @@ auto edits_of(const std::vector<change>& changes, const nodes::node_reply& obser
             else {
                 if (found == files.end())
                     throw tool_error(nodes::code::invalid_record, path + " does not exist; create it");
-                if (text != (found->second.get().kind == "text"))
+                if (text != (found->second.get().kind == content::kind::text))
                     throw tool_error(nodes::code::invalid_record, "a write keeps a file text or binary; remove and create it to change that");
                 out.push_back({.kind = text ? nodes::edit_kind::write : nodes::edit_kind::binary, .path = path, .text = text ? bytes : lines::hex(bytes)});
             }
@@ -645,6 +646,10 @@ struct source_operations {
         json::described<"reverse/redo/contribution: the history entry to undo, restore or describe", std::optional<std::string>> target{};
         json::described<"Reverse dependent contributions with the selected contribution", std::optional<bool>> include_dependents{};
         json::described<"History scope by path prefix, handle or inclusive first and last contribution numbers", std::optional<nodes::history_filter>> filter{};
+        // The tool and version history shows for the write, such as edit/1.
+        json::skip<std::optional<std::string>> tool{};
+        // The digest of the file tool call that made the batch. A retry matches its receipt by it before deriving a batch again.
+        json::skip<std::optional<std::string>> input_digest{};
     };
     struct history_entry {
         std::string id, operation_id, intent, tool;
@@ -653,7 +658,8 @@ struct source_operations {
     };
     // One side of a changed file. Text is included up to the project's read limit; binary content never is.
     struct file_side {
-        std::string path, digest, kind;
+        std::string path, digest;
+        content::kind kind = content::kind::text;
         std::uint64_t size = 0;
         bool executable = false;
         std::optional<std::string> text{};
@@ -664,7 +670,9 @@ struct source_operations {
         std::optional<file_side> before{}, after{};
     };
     struct output {
-        std::optional<std::string> version{}, base_version{}, path{}, digest{}, kind{}, data_base64{}, receipt{}, operation_id{}, text{};
+        std::optional<std::string> version{}, base_version{}, path{}, digest{};
+        std::optional<content::kind> kind{};
+        std::optional<std::string> data_base64{}, receipt{}, operation_id{}, text{};
         // The calling agent's view handle.
         std::optional<std::string> handle{};
         std::optional<std::string> project{}, observed{};
@@ -693,12 +701,29 @@ struct source_operations {
         std::optional<std::uint64_t> last{};
     };
 
-    static auto next_line(std::string_view bytes, std::size_t begin) -> std::optional<std::size_t> {
-        const auto newline = bytes.find_first_of("\r\n", begin);
-        if (newline == std::string_view::npos)
-            return std::nullopt;
-        return newline + 1 + (bytes[newline] == '\r' && newline + 1 < bytes.size() && bytes[newline + 1] == '\n');
+    // Bytes of `text` as part of a JSON string; line breaks count as the \n each shown line ends with.
+    static auto escaped_size(std::string_view text) -> std::uint64_t {
+        std::uint64_t size = 0;
+        for (const auto c : text)
+            switch (c) {
+            case '"':
+            case '\\':
+            case '\b':
+            case '\f':
+            case '\n':
+            case '\t':
+                size += 2;
+                break;
+            case '\r':
+                break;
+            default:
+                size += static_cast<unsigned char>(c) < 0x20 ? 6 : 1;
+            }
+        return size + (text.ends_with('\r') ? 2 : 0);
     }
+
+    // The escaped `number<TAB>` before a shown line.
+    static auto number_size(std::uint64_t line) -> std::uint64_t { return std::formatted_size("{}", line) + 2; }
 
     static auto select_lines(output& out, std::string_view bytes, line_window window, std::uint64_t max_bytes, std::uint32_t max_lines) -> std::string_view {
         if (window.first == 0)
@@ -707,7 +732,7 @@ struct source_operations {
             throw tool_error("invalid_argument", std::format("end_line {} precedes start_line {}", *window.last, window.first));
         std::size_t begin = 0;
         for (std::uint64_t line = 1; line < window.first; ++line) {
-            const auto next = next_line(bytes, begin);
+            const auto next = syntax::next_line(bytes, begin);
             if (!next)
                 throw tool_error("invalid_argument", std::format("start_line {} exceeds the file's {} lines", window.first, line));
             begin = *next;
@@ -716,26 +741,41 @@ struct source_operations {
         const auto allowed_lines = std::min<std::uint64_t>(requested_lines, max_lines);
         auto line_end = begin;
         for (std::uint64_t line = 0; line < allowed_lines; ++line) {
-            const auto next = next_line(bytes, line_end);
+            const auto next = syntax::next_line(bytes, line_end);
             if (!next) {
                 line_end = bytes.size();
                 break;
             }
             line_end = *next;
         }
-        auto end = begin + std::min<std::uint64_t>(max_bytes, line_end - begin);
-        if (end < line_end) {
-            while (end > begin && (static_cast<unsigned char>(bytes[end]) & 0xC0) == 0x80)
+        // The read tool shows each line as `number<TAB>line`, once in its text and once in its structured result, both JSON strings, and
+        // the budget bounds the whole response. Whole lines fit or wait for the next read, unless the first line alone exceeds the budget.
+        const auto budget = (max_bytes - std::min(max_bytes, constants::read_reserve_bytes)) / 2;
+        std::uint64_t used = 0;
+        auto end = begin;
+        for (auto line = window.first; end < line_end; ++line) {
+            const auto next = std::min<std::size_t>(syntax::next_line(bytes, end).value_or(bytes.size()), line_end);
+            const auto cost = number_size(line) + escaped_size(bytes.substr(end, next - end));
+            if (used + cost > budget)
+                break;
+            used += cost;
+            end = next;
+        }
+        if (end == begin && begin < line_end) {
+            used = number_size(window.first);
+            while (end < line_end && used + escaped_size(bytes.substr(end, 1)) <= budget)
+                used += escaped_size(bytes.substr(end++, 1));
+            while (end > begin && end < bytes.size() && (static_cast<unsigned char>(bytes[end]) & 0xC0) == 0x80)
                 --end;
-            if (end > begin && bytes[end - 1] == '\r' && bytes[end] == '\n')
+            if (end > begin && end < bytes.size() && bytes[end - 1] == '\r' && bytes[end] == '\n')
                 --end;
         }
         const auto selected = bytes.substr(begin, end - begin);
         auto last = window.first;
-        for (auto next = next_line(selected, 0); next; next = next_line(selected, *next))
+        for (auto next = syntax::next_line(selected, 0); next; next = syntax::next_line(selected, *next))
             ++last;
         auto total = last;
-        for (auto next = next_line(bytes, end); next; next = next_line(bytes, *next))
+        for (auto next = syntax::next_line(bytes, end); next; next = syntax::next_line(bytes, *next))
             ++total;
         if ((selected.ends_with('\n') || selected.ends_with('\r')) && (end < bytes.size() || last - window.first >= allowed_lines))
             --last;
@@ -750,100 +790,6 @@ struct source_operations {
         out.total_scalars = *out.next_offset + lines::scalars(bytes.substr(end));
         out.truncated = end < line_end || (allowed_lines < requested_lines && line_end < bytes.size());
         return selected;
-    }
-
-    static auto observed_edits(services& s, const std::string& project, const std::string& session, const std::vector<change>& changes,
-                               const config::effective_limits& limits, const worlds::actor& actor) -> coroutine::task<std::vector<nodes::edit>> {
-        std::set<std::string, std::less<>> paths;
-        for (const auto& change : changes)
-            paths.insert(change.path.value());
-        auto stored = co_await node_call(
-            s, project, {.action = "session_observations", .session = session, .symbols = std::vector<std::string>{paths.begin(), paths.end()}}, actor);
-        std::map<std::pair<std::string, std::string>, nodes::node_reply> snapshots;
-        std::vector<nodes::edit> result;
-        for (const auto& original : changes) {
-            const auto& path = original.path.value();
-            const auto kind = original.kind.value().view();
-            if (kind == "create") {
-                result.push_back(edits_of({original}, {}, limits).front());
-                continue;
-            }
-            const auto current = std::ranges::find(stored.files, path, &nodes::file_view::path);
-            if (current == stored.files.end())
-                throw tool_error("observation_required", path + " is absent from the current revision; read its current location before editing");
-            std::map<std::tuple<std::string, std::uint64_t, std::uint64_t>, nodes::edit> candidates;
-            for (const auto& observation : stored.coordination.get().observations) {
-                if (observation.file != current->id || (!observation.whole && kind != "replace" && kind != "edit"))
-                    continue;
-                const auto& observed_path = observation.range.path;
-                auto [snapshot, inserted] = snapshots.try_emplace({observed_path, observation.version});
-                if (inserted)
-                    snapshot->second =
-                        co_await node_call(s, project, {.action = "read", .revision = observation.version, .target = observed_path}, actor, true);
-                change selected = original;
-                selected.path = observed_path;
-                std::uint64_t first = observation.range.begin, last = observation.range.end;
-                if (kind == "replace") {
-                    if (selected.scope.value()) {
-                        auto scope = replacement_scope(original);
-                        if (observed_path != path && scope.starts_with(path) && scope.size() > path.size() &&
-                            (scope[path.size()] == '#' || scope[path.size()] == ':'))
-                            scope.replace(0, path.size(), observed_path);
-                        if (selected.offset.value() || selected.count.value())
-                            throw tool_error(nodes::code::invalid_record, "choose a scope or an offset window");
-                        auto scopes =
-                            co_await node_call(s, project, {.action = "scope_locate", .revision = observation.version, .scope_refs = {scope}}, actor, true);
-                        const auto& location = scopes.located.at(scope);
-                        if (location.path != observed_path)
-                            continue;
-                        first = std::max<std::uint64_t>(first, location.begin);
-                        last = std::min<std::uint64_t>(last, location.end);
-                        selected.scope = std::nullopt;
-                    } else {
-                        auto start = selected.offset.value().value_or(0);
-                        first = std::max<std::uint64_t>(first, start);
-                        if (auto count = selected.count.value())
-                            last = std::min<std::uint64_t>(last, start + std::min(*count, std::numeric_limits<std::uint64_t>::max() - start));
-                    }
-                    if (last < first)
-                        continue;
-                    selected.offset = first;
-                    selected.count = last - first;
-                    const auto file = std::ranges::find(snapshot->second.files, observed_path, &nodes::file_view::path);
-                    if (file == snapshot->second.files.end() || file->kind != "text" || !selected.old_text.value())
-                        continue;
-                    const auto bytes = std::string_view{file->text};
-                    if (find_replacements(bytes, byte_of(bytes, first), byte_of(bytes, last), *selected.old_text.value()).empty())
-                        continue;
-                }
-                auto edit = edits_of({selected}, snapshot->second, limits).front();
-                if (edit.kind == nodes::edit_kind::edit && (edit.offset < first || edit.offset > last || edit.count > last - edit.offset))
-                    continue;
-                edit.path = path;
-                edit.observed_path = observed_path;
-                edit.observed_revision = observation.version;
-                edit.document = observation.file;
-                candidates.try_emplace({observation.version, edit.offset, edit.count}, std::move(edit));
-            }
-            if (candidates.empty())
-                throw tool_error("observation_required", "read the target range of " + path);
-            if (candidates.size() > 1) {
-                nodes::source_feedback locations;
-                for (const auto& [position, edit] : candidates) {
-                    const auto& snapshot = snapshots.at({edit.observed_path, edit.observed_revision});
-                    const auto file = std::ranges::find(snapshot.files, edit.observed_path, &nodes::file_view::path);
-                    if (file == snapshot.files.end() || file->kind != "text")
-                        continue;
-                    const auto bytes = std::string_view{file->text};
-                    locations.ranges.push_back(replacement_position(bytes, edit.observed_path,
-                                                                    {byte_of(bytes, edit.offset), byte_of(bytes, edit.offset + edit.count)},
-                                                                    snapshot.labels.get().revision_name, original.scope.value()));
-                }
-                throw tool_error("ambiguous_edit", "select a scope or offset for " + path, std::move(locations));
-            }
-            result.push_back(std::move(candidates.begin()->second));
-        }
-        co_return result;
     }
 
     static auto remember_read(services& s, const std::string& project, const std::string& session, output& out, const worlds::actor& actor)
@@ -875,11 +821,11 @@ struct source_operations {
         output out{.path = file.path, .digest = file.digest, .kind = file.kind, .size = bytes.size(), .executable = file.executable};
         auto selected = bytes;
         if (window) {
-            if (file.kind != "text")
+            if (file.kind != content::kind::text)
                 throw tool_error(nodes::code::invalid_record, "source line ranges require a text file");
             selected = select_lines(out, bytes, *window, max_bytes, max_lines);
         } else if (offset_input || count_input) {
-            if (file.kind != "text")
+            if (file.kind != content::kind::text)
                 throw tool_error(nodes::code::invalid_record, "source scalar ranges require a text file");
             const auto offset = offset_input.value_or(0);
             const auto wanted = count_input.value_or(std::numeric_limits<std::uint64_t>::max());
@@ -926,7 +872,7 @@ struct source_operations {
         }
         if (unchanged && !out.truncated.value_or(false))
             out.unchanged = true;
-        else if (file.kind == "text")
+        else if (file.kind == content::kind::text)
             out.text = std::string{selected};
         else
             out.data_base64 = lines::base64(selected);
@@ -947,9 +893,9 @@ struct source_operations {
                 continue;
             if (const auto slash = file.path.find('/', prefix.size()); slash != std::string::npos) {
                 auto directory = file.path.substr(0, slash);
-                entries.try_emplace(directory, lines::entry{.path = directory, .digest = {}, .kind = "directory"});
+                entries.try_emplace(directory, lines::entry{.path = directory, .digest = {}, .kind = lines::entry_kind::directory});
             } else
-                entries.try_emplace(file.path, lines::entry{file.path, file.digest, file.kind, file.size, file.executable});
+                entries.try_emplace(file.path, lines::entry{file.path, file.digest, lines::entry_of(file.kind), file.size, file.executable});
         }
         if (entries.empty() && !path.empty())
             throw tool_error(nodes::code::missing_objects, path + " is not in this version");
@@ -980,9 +926,9 @@ struct source_operations {
                                     change.after ? std::optional{side(*change.after)} : std::nullopt});
             if (change.after) {
                 const auto& f = *change.after;
-                out.files->push_back({f.path, f.digest, f.kind, f.size, f.executable});
+                out.files->push_back({f.path, f.digest, lines::entry_of(f.kind), f.size, f.executable});
             }
-            if (!include_patch || (change.before && change.before->kind != "text") || (change.after && change.after->kind != "text"))
+            if (!include_patch || (change.before && change.before->kind != content::kind::text) || (change.after && change.after->kind != content::kind::text))
                 continue;
             const auto bytes = [](const std::optional<nodes::file_view>& f) -> std::string_view { return f ? std::string_view{f->text} : ""; };
             const auto path = [](const std::optional<nodes::file_view>& f) -> std::string_view { return f ? std::string_view{f->path} : ""; };
@@ -1112,7 +1058,9 @@ struct source_operations {
         }
         if (mutates || action == "receipt") {
             operation = lines::operation_of(in.operation_id.value().value_or(""));
-            if (mutates)
+            if (in.input_digest.value())
+                operation_input = *in.input_digest.value();
+            else if (mutates)
                 operation_input = content::hash_of(json::write(in)).str();
             if (auto receipt = co_await source_receipt(s, project, operation, operation_input, actor)) {
                 receipt->replayed = true;
@@ -1163,7 +1111,7 @@ struct source_operations {
                     directory = true;
                 } else {
                     std::optional<line_window> window;
-                    if (line_read && (file->kind == "text" || start || end))
+                    if (line_read && (file->kind == content::kind::text || start || end))
                         window = line_window{start.value_or(1), end};
                     const auto bounded = window || in.offset.value() || in.count.value();
                     const auto unchanged = in.known_digest.value() == file->digest;
@@ -1190,10 +1138,11 @@ struct source_operations {
                 throw tool_error(nodes::code::invalid_record, "compare requires observed");
             co_return co_await delta(s, project, *in.observed.value(), in.version.value().value_or(""), actor);
         } else if (action == "apply" || action == "reverse" || action == "redo") {
-            const bool implicit = !in.observed.value() && action == "apply" && !session.empty();
+            // An agent edits what it reads at the current revision; the node checks those edits against what its handle read.
+            const bool current = !in.observed.value() && action == "apply" && !session.empty();
             const auto changes = in.changes.value().value_or(std::vector<change>{});
             const auto limits = config::resolve(*s.snapshot(), project).limits;
-            if (!implicit && !in.observed.value()) {
+            if (!current && !in.observed.value()) {
                 if (action == "apply")
                     co_await check_unobserved_locks(s, project, session, changes, limits, actor);
                 throw tool_error("observation_required", "read the target first or supply its observed revision");
@@ -1208,30 +1157,18 @@ struct source_operations {
                                         .expected = observed.frontier,
                                         .target = in.target.value().value_or(""),
                                         .intent = in.intent.value().value_or(""),
+                                        .tool = in.tool.value().value_or(""),
                                         .operation_input = operation_input,
                                         .contributions = {.include_dependents = in.include_dependents.value().value_or(false)}};
             if (action == "apply") {
-                std::exception_ptr missing_observation;
                 try {
-                    if (implicit)
-                        request.edits = co_await observed_edits(s, project, session, changes, limits, actor);
-                    else {
-                        const auto located = co_await load_edit_sources(s, project, observed, changes, actor);
-                        request.edits = edits_of(changes, observed, limits, located);
-                    }
+                    const auto located = co_await load_edit_sources(s, project, observed, changes, actor);
+                    request.edits = edits_of(changes, observed, limits, located);
                 } catch (const tool_error& error) {
-                    if (error.code == "observation_required")
-                        missing_observation = util::capture_current_exception();
-                    else if (!error.conflict_source || (error.code != "ambiguous_edit" && error.code != "ambiguous_observation"))
+                    if (!error.conflict_source || (error.code != "ambiguous_edit" && error.code != "ambiguous_observation"))
                         throw;
-                    else {
-                        request.action = "edit_refusal";
-                        request.refusal = nodes::edit_refusal{error.code, error.what(), *error.conflict_source};
-                    }
-                }
-                if (missing_observation) {
-                    co_await check_unobserved_locks(s, project, session, changes, limits, actor);
-                    std::rethrow_exception(missing_observation);
+                    request.action = "edit_refusal";
+                    request.refusal = nodes::edit_refusal{error.code, error.what(), *error.conflict_source};
                 }
                 if (request.refusal) {
                     auto recorded = co_await node_call(s, project, std::move(request), actor);
@@ -1310,7 +1247,7 @@ struct source_operations {
             auto r = co_await node_call(s, project, std::move(ask), actor, true);
             auto side = [most](const nodes::file_view& f) {
                 file_side out{.path = f.path, .digest = f.digest, .kind = f.kind, .size = f.size, .executable = f.executable};
-                if (f.kind == "text") {
+                if (f.kind == content::kind::text) {
                     out.text_truncated = f.text.size() > most || f.text.size() < f.size;
                     out.text = f.text.substr(0, lines::cut(f.text, most));
                 }
@@ -1335,115 +1272,6 @@ struct source_operations {
     }
 };
 
-struct source_read : tool<"source_read",
-                          "Read text at numbered lines or list the direct entries of a directory. Omit path for the root. "
-                          "Pass a known digest to omit the unchanged bytes.",
-                          &read_only_annotations> {
-    struct input {
-        injected<supplied::project> project{};
-        injected<supplied::handle> handle{};
-        json::described<"Recorded revision. Defaults to the current project state.", std::optional<std::string>> version{};
-        json::described<"File or directory path, relative to the project root", std::optional<std::string>> path{};
-        json::described<"First requested line, starting at 1", std::optional<std::uint64_t>> start_line{};
-        json::described<"Last requested line, inclusive", std::optional<std::uint64_t>> end_line{};
-        json::described<"Digest of cached file contents", std::optional<std::string>> known_digest{};
-    };
-    using output = source_operations::output;
-    static auto run(services& s, mcp::call_context context, input in, mcp::notifier& note, const worlds::actor& actor) -> coroutine::task<output>;
-};
-
-struct source_search : tool<"source_search",
-                            "Find text on source lines. Set regex: true for an RE2 expression. Narrow by path_prefix, glob, first_path and last_path, or "
-                            "start_line and end_line. "
-                            "Returns matching lines or groups with narrower queries. Set export_all to deliver all matches in a JSON artifact. "
-                            "Pass a revision to search recorded source.",
-                            &read_only_annotations> {
-    struct input {
-        injected<supplied::project> project{};
-        injected<supplied::handle> handle{};
-        std::optional<std::string> version{};
-        json::flatten<nodes::search_request> search{};
-        json::described<"Deliver all matching source lines in a JSON artifact", std::optional<bool>> export_all{};
-    };
-    struct output {
-        std::string project, version;
-        std::optional<std::string> handle{};
-        std::optional<nodes::search_request> selection{};
-        json::flatten<nodes::search_report> report{};
-        std::optional<query_artifact> artifact{};
-    };
-    static auto run(services& s, mcp::call_context, input in, mcp::notifier&, const worlds::actor& actor) -> coroutine::task<output> {
-        const auto project = project_of(in);
-        const auto& handle = in.handle.value();
-        const auto version = in.version.value_or("");
-        const auto limits = config::resolve(*s.snapshot(), project).limits;
-        nodes::node_request request{.action = "search",
-                                    .revision = version,
-                                    .max_bytes = limits.read_max_bytes,
-                                    .limit = limits.search_max_matches,
-                                    .search = nodes::search_command{.selection = std::move(in.search.value())}};
-        if (in.export_all.value().value_or(false)) {
-            request.search->transfer.emplace();
-            request.max_bytes = nodes::search_transfer_bytes;
-        }
-        auto reply = co_await node_call(s, project, request, actor, true);
-        output out{.project = project,
-                   .version = revision_name(reply.labels.get().revision_name, reply.version),
-                   .handle = handle.empty() ? std::nullopt : std::optional{handle},
-                   .selection = request.search->selection.value()};
-        const auto fits = [&] { return overview::wire_bytes(json::to_value(out), "source_search", limits.read_max_bytes) <= limits.read_max_bytes; };
-        if (!request.search->transfer) {
-            auto& report = out.report.value();
-            report = std::move(reply.search.value());
-            if (fits())
-                co_return out;
-            if (!report.overview && !report.items.empty()) {
-                request.revision = reply.version;
-                request.limit = 0;
-                auto grouped = co_await node_call(s, project, request, actor, true);
-                report = std::move(grouped.search.value());
-            }
-            while (!fits()) {
-                if (report.groups.empty())
-                    throw tool_error(nodes::code::resource_limit, "The source search summary exceeds the response budget.");
-                report.groups.pop_back();
-            }
-            co_return out;
-        }
-        request.revision = std::move(reply.version);
-        auto report = json::write(json::object{{"project", project}, {"version", out.version}, {"selection", json::to_value(out.selection)}});
-        report.pop_back();
-        report += R"(,"items":[)";
-        bool has_rows = false;
-        auto& counts = out.report.value();
-        for (;;) {
-            auto chunk = std::move(reply.search_export.value());
-            counts.files += chunk.files;
-            counts.matches += chunk.matches;
-            auto records = std::string_view{chunk.records};
-            if (!has_rows && !records.empty()) {
-                records.remove_prefix(1);
-                has_rows = true;
-            }
-            if (records.size() > constants::export_bytes - report.size())
-                throw tool_error(nodes::code::resource_limit, "The source search report exceeds the export size limit. Narrow the search scope.");
-            report.append(records);
-            if (!chunk.next)
-                break;
-            request.search->transfer->from = std::move(chunk.next);
-            reply = co_await node_call(s, project, request, actor, true);
-        }
-        report += std::format(R"(],"matches":{},"files":{}}})", counts.matches, counts.files);
-        out.artifact = co_await deliver_query_report(s, project, "source-search.json", std::move(report), counts.matches);
-        if (!fits()) {
-            out.selection.reset();
-            if (!fits())
-                throw tool_error(nodes::code::resource_limit, "The search artifact receipt exceeds the response budget.");
-        }
-        co_return out;
-    }
-};
-
 struct source_diff : tool<"source_diff", "Compare two project revisions and return a unified diff for changed text.", &read_only_annotations> {
     struct revision {
         json::described<"Recorded revision. Defaults to the current project state.", std::optional<std::string>> version{};
@@ -1461,26 +1289,6 @@ struct source_diff : tool<"source_diff", "Compare two project revisions and retu
         out.project = project;
         co_return out;
     }
-};
-
-struct source_edit : tool<"source_edit", "Replace unique old_text in one file or submit one atomic changes batch. Read the target before editing. "
-                                         "Pass observed for an explicit revision. A scope such as src/parser.cpp#parse narrows a replacement."> {
-    static constexpr mcp::tool_annotations annotations{
-        .readOnlyHint = false, .destructiveHint = true, .idempotentHint = false, .openWorldHint = false, .title = "Edit source"};
-
-    struct input {
-        injected<supplied::project> project{};
-        injected<supplied::handle> handle{};
-        injected<supplied::operation> operation_id{};
-        std::optional<std::string> observed{}, intent{};
-        json::described<"One file for a replacement", std::optional<std::string>> path{};
-        json::described<"Unique source text to replace", std::optional<std::string>> old_text{};
-        json::described<"Replacement text", std::optional<std::string>> new_text{};
-        json::described<"Scope reference such as path#name or path:line", std::optional<std::string>> scope{};
-        json::described<"An atomic batch of file changes", std::optional<std::vector<change>>> changes{};
-    };
-    using output = source_operations::output;
-    static auto run(services& s, mcp::call_context context, input in, mcp::notifier& note, const worlds::actor& actor) -> coroutine::task<output>;
 };
 
 struct contributions

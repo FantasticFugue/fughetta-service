@@ -89,10 +89,14 @@ struct causal_reader {
     virtual auto projection(const std::vector<std::string>& heads) -> std::shared_ptr<const source_state> = 0;
     // The newest recorded manifest a version without one was written against, and its frontier.
     virtual auto base(const std::vector<std::string>& heads) -> std::pair<std::vector<std::string>, std::shared_ptr<const source_state>> = 0;
-    virtual auto file_changed(const std::string& file, const causal_set& missing) -> bool = 0;
+    // The events of `missing` that changed a file's content or presence: one of its effects, or the activation of one. A move or a
+    // mode change keeps what a reader saw.
+    virtual auto file_writers(const std::string& file, const causal_set& missing) -> std::vector<std::string> = 0;
 };
 struct source_file {
-    std::string id, path, kind = "text", digest;
+    std::string id, path;
+    content::kind kind = content::kind::text;
+    std::string digest;
     mutable std::string text;
     bool executable = false, present = true;
     mutable std::vector<fragment> fragments;
@@ -538,7 +542,7 @@ class kernel {
     }
     auto extend_text(const cached_file& previous, cached_file& next) const -> bool {
         auto count = previous.effects.size();
-        if (!count || count >= next.effects.size() || !previous.conflicts.empty() || previous.file->kind != "text")
+        if (!count || count >= next.effects.size() || !previous.conflicts.empty() || previous.file->kind != content::kind::text)
             return false;
         for (std::size_t i = 0; i < count; ++i)
             if (previous.effects[i] != next.effects[i] || previous.activation[i] != next.activation[i])
@@ -706,7 +710,7 @@ class kernel {
             if (type == "mode")
                 f.executable = selected.boolean();
             if (type == "binary") {
-                f.kind = std::string{"binary"};
+                f.kind = content::kind::binary;
                 auto found = blobs_.find(selected.text());
                 if (found == blobs_.end())
                     fail(nodes::code::missing_objects, "binary content is unavailable");
@@ -765,7 +769,7 @@ class kernel {
                         out.conflicts.push_back(std::move(id));
                     }
                 }
-        if (f.kind == "text") {
+        if (f.kind == content::kind::text) {
             using branches = std::map<std::uint64_t, std::vector<const effect*>>;
             std::map<std::string_view, branches> children;
             std::vector<const effect*> roots;
@@ -1373,8 +1377,10 @@ private:
                     serial = false;
             // A metadata-only change keeps the authenticated content of the file it names; anything that can change
             // visible characters or their activation replays just this file's effects.
-            bool metadata_only = serial && previous && !previous->fragments_ready && controls.empty() && resolutions.empty() &&
-                                 base.causal.without(bits).empty() && !base.file_conflicts.contains(id) &&
+            // The changes also follow everything the base already holds; a concurrent one renders the file to find its conflicts.
+            bool metadata_only = serial && previous && !previous->fragments_ready && controls.empty() && resolutions.empty() && !list.empty() &&
+                                 base.causal.without(bits).empty() && base.causal.without(event_at(list.front()->event).ancestors).empty() &&
+                                 !base.file_conflicts.contains(id) &&
                                  std::ranges::all_of(list, [](auto* e) { return e->type == "path" || e->type == "presence" || e->type == "mode"; });
             std::shared_ptr<const source_file> current;
             if (metadata_only) {
@@ -1596,6 +1602,63 @@ public:
         if (list.empty())
             return std::make_shared<const source_file>(file);
         return render(file.id, list, activation).file;
+    }
+    // The events that changed the content of `file` in `until` but not in `since`.
+    auto file_writers(const std::string& file, const std::vector<std::string>& since, const std::vector<std::string>& until) const -> std::vector<std::string> {
+        return reader_->file_writers(file, closure(until).without(closure(since)));
+    }
+    // For each character of `pieces`, the events after `since` and up to `heads` that `accepted` turns down and that changed whether it
+    // shows: a character shows when its insertion is active and no active erase covers it, so these wrote one of those effects or
+    // switched one on or off.
+    template <class Accept>
+    auto foreign_changes(const std::string& file, const std::vector<std::string>& since, const std::vector<std::string>& heads,
+                         std::span<const fragment> pieces, Accept&& accepted) const -> std::vector<std::vector<std::size_t>> {
+        std::vector<std::vector<std::size_t>> out(pieces.size());
+        if (pieces.empty())
+            return out;
+        const auto before = closure(since), after = closure(heads);
+        std::map<std::size_t, bool> foreign;
+        const auto note = [&](std::size_t event, std::vector<std::size_t>& found) {
+            if (!contains(after, event) || contains(before, event))
+                return;
+            auto [it, fresh] = foreign.try_emplace(event);
+            if (fresh)
+                it->second = !accepted(std::as_const(event_at(event).id));
+            if (it->second && std::ranges::find(found, event) == found.end())
+                found.push_back(event);
+        };
+        const auto touch = [&](const effect& e, std::vector<std::size_t>& found) {
+            note(e.event, found);
+            load_controls(e.id);
+            if (const auto writes = activation_writes_.find(e.id); writes != activation_writes_.end())
+                for (const auto* write : writes->second)
+                    note(write->event, found);
+        };
+        load_file(file);
+        std::map<std::string_view, std::vector<const effect*>> erases;
+        if (const auto it = file_effects_.find(file); it != file_effects_.end())
+            for (const auto* e : it->second)
+                if (e->type == "erase" && contains(after, e->event))
+                    for (const auto& target : e->targets)
+                        erases[*target.run].push_back(e);
+        for (std::size_t i = 0; i < pieces.size(); ++i) {
+            const auto& piece = pieces[i];
+            load_effect(piece.run);
+            if (const auto found = effects_.find(piece.run); found != effects_.end() && !found->second.empty())
+                touch(*found->second.front(), out[i]);
+            if (const auto covering = erases.find(piece.run); covering != erases.end())
+                for (const auto* e : covering->second)
+                    if (std::ranges::any_of(e->targets, [&](const auto& target) {
+                            return *target.run == piece.run && target.first < piece.first + piece.count && piece.first < target.first + target.count;
+                        }))
+                        touch(*e, out[i]);
+        }
+        return out;
+    }
+    // Whether every one of `events` precedes `heads`.
+    auto includes(const std::vector<std::string>& heads, std::span<const std::size_t> events) const -> bool {
+        const auto bits = closure(heads);
+        return std::ranges::all_of(events, [&](std::size_t event) { return contains(bits, event); });
     }
     auto active(const std::vector<std::string>& heads, const std::string& target) const -> bool {
         auto bits = closure(heads);

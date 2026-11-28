@@ -5,9 +5,56 @@ import nodes;
 import protocol;
 import semantic;
 import tools;
+import constants;
 namespace {
 using namespace boost::ut;
 static constexpr auto cases = [] {
+    "path names a directory, a glob, a file, a line range or a symbol"_test = [] {
+        using tools::locations::form;
+        const auto parsed = [](std::string_view text) { return tools::locations::parse(text); };
+        for (const auto root : {"", ".", "/", "./"})
+            expect(parsed(root).kind == form::directory && parsed(root).path.empty() && parsed(root).spelled() == "/") << root;
+        const auto directory = parsed("./src/gateway/");
+        expect(directory.kind == form::directory && directory.path == "src/gateway" && directory.spelled() == "src/gateway/");
+        expect(directory.covers("src/gateway/a.cppm") && directory.covers("src/gateway/deep/b.cppm") && !directory.covers("src/gatewayx/a.cppm") &&
+               !directory.covers("src/gateway"));
+        const auto glob = parsed("src/*.cppm");
+        expect(glob.kind == form::glob && glob.covers("src/a.cppm") && !glob.covers("src/a.cpp"));
+        const auto file = parsed("src/a.cpp");
+        expect(file.kind == form::file && file.path == "src/a.cpp" && file.covers("src/a.cpp") && !file.covers("src/a.cppm"));
+        const auto range = parsed("src/a.cpp:120-180");
+        expect(range.kind == form::lines && range.path == "src/a.cpp" && range.first == 120u && range.last == 180u && range.spelled() == "src/a.cpp:120-180");
+        const auto line = parsed("src/a.cpp:7");
+        expect(line.kind == form::lines && line.first == 7u && line.last == 7u && line.spelled() == "src/a.cpp:7");
+        const auto symbol = parsed("src/a.cpp#parse");
+        expect(symbol.kind == form::symbol && symbol.path == "src/a.cpp" && symbol.symbol == "parse" && symbol.scope_ref() == "src/a.cpp#parse");
+        // A colon not followed by a line range belongs to the file name.
+        expect(parsed("notes:draft").kind == form::file && parsed("notes:draft").path == "notes:draft");
+    };
+
+    "path refuses what does not name a place in the project"_test = [] {
+        const auto refused = [](std::string_view text) {
+            try {
+                tools::locations::parse(text);
+            } catch (const tools::tool_error& e) {
+                return e.code == "invalid_argument" && std::string_view{e.what()}.contains(text);
+            }
+            return false;
+        };
+        for (const auto text : {"/etc/passwd", "src/../a.cpp", "src//a.cpp", "src/./a.cpp", "a.cpp:0", "a.cpp:9-3", "#parse", "a.cpp#", "../"})
+            expect(refused(text)) << text;
+    };
+
+    "a missing path suggests the nearest known paths"_test = [] {
+        const std::vector<std::string> known{"src/gateway/surface.cppm", "src/gateway/source.cppm", "src/core/surface.cppm", "tests/a.cpp", "src/gateway/"};
+        const auto same_name = tools::locations::nearby(known, "src/surface.cppm");
+        expect(same_name.size() >= 2u && same_name[0].ends_with("surface.cppm") && same_name[1].ends_with("surface.cppm"));
+        const auto typo = tools::locations::nearby(known, "src/gateway/surfase.cppm");
+        expect(!typo.empty() && typo.front() == "src/gateway/surface.cppm");
+        expect(tools::locations::nearby(known, "completely/unrelated/name.txt").empty());
+        expect(tools::locations::nearby(known, "src/gateway/surface.cppm", 1).size() == 1u);
+    };
+
     "resolution uses the queried symbol among projected declarations"_test = [] {
         semantic::result selected;
         selected.items.resize(1);
@@ -33,7 +80,7 @@ static constexpr auto cases = [] {
     };
 
     "source range replies preserve Unicode positions and byte-limited output"_test = [] {
-        nodes::file_view file{.id = "text-file", .path = "text", .kind = "text", .digest = {}, .text = "a😀é\nZ", .encoding = "utf8"};
+        nodes::file_view file{.id = "text-file", .path = "text", .kind = content::kind::text, .digest = {}, .text = "a😀é\nZ", .encoding = "utf8"};
         std::string joined;
         std::uint64_t offset = 0;
         do {
@@ -54,8 +101,8 @@ static constexpr auto cases = [] {
         auto whole = tools::source_operations::render_read(file, {}, {}, 0);
         expect(whole.text == file.text && !whole.offset && !whole.truncated);
         const auto second_line = tools::source_operations::line_window{2, 100};
-        auto line = tools::source_operations::render_read(file, {}, {}, 5, second_line);
-        auto cached = tools::source_operations::render_read(file, {}, {}, 5, second_line, true);
+        auto line = tools::source_operations::render_read(file, {}, {}, constants::read_minimum_bytes, second_line);
+        auto cached = tools::source_operations::render_read(file, {}, {}, constants::read_minimum_bytes, second_line, true);
         expect(line.clamped == true && cached.clamped == true && line.truncated == false);
         expect(line.text == "Z" && line.start_line == 2u && line.end_line == 2u && line.total_lines == 2u && line.offset == 4u && line.count == 1u);
         expect(throws<tools::tool_error>([&] { tools::source_operations::render_read(file, {}, {}, 32, tools::source_operations::line_window{3, 3}); }));
@@ -70,7 +117,7 @@ static constexpr auto cases = [] {
         expect(tail.text == "Z" && tail.next_offset == 557u && tail.truncated == false);
         file.text.clear();
         expect(tools::source_operations::render_read(file, 0, {}, 10).text == std::string{});
-        file.kind = std::string{"binary"};
+        file.kind = content::kind::binary;
         file.text = "00ff";
         file.encoding = "hex";
         auto binary = tools::source_operations::render_read(file, {}, {}, 0);
@@ -79,7 +126,7 @@ static constexpr auto cases = [] {
     };
     "replace finds its old text once within the window and edits by Unicode scalar"_test = [] {
         nodes::node_reply observed;
-        observed.files.push_back({.id = "f-file", .path = "f", .kind = "text", .digest = {}, .text = "é{ret 1}\né{ret 1}\n"});
+        observed.files.push_back({.id = "f-file", .path = "f", .kind = content::kind::text, .digest = {}, .text = "é{ret 1}\né{ret 1}\n"});
         const std::map<std::string, semantic::place, std::less<>> located{{"second", {"f", 9, 18}}, {"elsewhere", {"g", 0, 1}}};
         auto edits = [&](std::string_view changes) { return tools::edits_of(json::read<std::vector<tools::change>>(changes).value(), observed, {}, located); };
         auto scoped = edits(R"([{"kind":"replace","path":"f","old_text":"ret 1","new_text":"ret 2","scope":"second"}])");
@@ -117,7 +164,7 @@ static constexpr auto cases = [] {
     };
     "whole-file changes require explicit content and respect the fields of their operation"_test = [] {
         nodes::node_reply observed;
-        observed.files.push_back({.id = "f", .path = "f", .kind = "text", .digest = {}, .text = "kept"});
+        observed.files.push_back({.id = "f", .path = "f", .kind = content::kind::text, .digest = {}, .text = "kept"});
         const auto edits = [&](std::string_view input) { return tools::edits_of(json::read<std::vector<tools::change>>(input).value(), observed, {}); };
         expect(throws<tools::tool_error>([&] { edits(R"([{"kind":"write","path":"f","new_text":"replacement"}])"); }));
         expect(throws<tools::tool_error>([&] { edits(R"([{"kind":"create","path":"new","text":"","data_base64":""}])"); }));

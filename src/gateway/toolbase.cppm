@@ -146,11 +146,7 @@ template <class... Tools> struct toolbox {
 
         template <class T> static auto present(const json::value& data, bool error) -> std::string {
             constexpr auto name = T::name;
-            if constexpr (name == "source_read")
-                return markdown::source_read(data);
-            else if constexpr (name == "source_search")
-                return markdown::source_search(data);
-            else if constexpr (name == "source_edit" || name == "source_diff" || name == "contributions")
+            if constexpr (name == "source_diff" || name == "contributions")
                 return markdown::source_change(name, data);
             else if constexpr (name == "symbol_inspect")
                 return markdown::symbol_inspect(data);
@@ -172,6 +168,25 @@ template <class... Tools> struct toolbox {
             if (reply.code != "ok")
                 throw tool_error(reply.code, std::move(reply.reason));
             co_return std::move(reply.coordination.get().session);
+        }
+
+        // Writes of other handles that changed what this handle read since it read it, told once at the end of its next call.
+        static auto append_notices(services& s, const std::string& project, const std::string& handle, const worlds::actor& who, mcp::tool_outcome& outcome)
+            -> coroutine::task<> {
+            auto reply = co_await s.files.node(s.core, project, {.action = "session_notices", .session = handle}, who, false);
+            const auto& changed = reply.coordination.get().locks;
+            if (reply.code != "ok" || changed.empty())
+                co_return;
+            json::array notices;
+            outcome.text += '\n';
+            for (const auto& lock : changed) {
+                outcome.text += std::format("notice: {} changed by {}{} at {} after you read it; read it again before writing it\n", lock.scope, lock.session,
+                                            lock.note.empty() ? std::string{} : " for " + lock.note, reply.labels.get().revision_name);
+                notices.push_back(
+                    json::object{{"scope", lock.scope}, {"handle", lock.session}, {"intent", lock.note}, {"revision", reply.labels.get().revision_name}});
+            }
+            if (outcome.data && std::holds_alternative<json::object>(outcome.data->get()))
+                std::get<json::object>(outcome.data->get())["notices"] = json::value{std::move(notices)};
         }
 
         template <class T>
@@ -203,11 +218,13 @@ template <class... Tools> struct toolbox {
             auto& actor = who;
 
             std::optional<typename T::output> value;
-            std::string error, code;
+            std::string error, code, handle, project;
             std::optional<nodes::source_feedback> conflict_source;
             try {
-                if constexpr (supplies<input, supplied::handle>)
-                    in->handle = co_await bind_handle(s, context, project_of(*in), who);
+                if constexpr (supplies<input, supplied::handle>) {
+                    project = project_of(*in);
+                    in->handle = handle = co_await bind_handle(s, context, project, who);
+                }
                 value.emplace(co_await T::run(s, context, std::move(*in), note, actor));
             } catch (const tool_error& e) {
                 error = e.what();
@@ -232,13 +249,22 @@ template <class... Tools> struct toolbox {
             if (value) {
                 if constexpr (requires { value->failed(); })
                     outcome.error = value->failed();
-                if constexpr (requires { T::mcp_data(*value); })
-                    outcome.data = T::mcp_data(std::move(*value));
-                else
+                if constexpr (requires {
+                                  { T::present(*value) } -> std::convertible_to<std::string>;
+                              }) {
+                    outcome.text = T::present(*value);
                     outcome.data = json::to_value(*value);
-                outcome.text = present<T>(*outcome.data, outcome.error);
+                } else {
+                    if constexpr (requires { T::mcp_data(*value); })
+                        outcome.data = T::mcp_data(std::move(*value));
+                    else
+                        outcome.data = json::to_value(*value);
+                    outcome.text = present<T>(*outcome.data, outcome.error);
+                }
             } else
                 outcome = refuse_tool({code.empty() ? "failed" : code, std::move(error), std::move(conflict_source)});
+            if (!handle.empty())
+                co_await append_notices(s, project, handle, who, outcome);
             if (where) {
                 usage::tool_event e{.project = *where,
                                     .tool = std::string{T::name},

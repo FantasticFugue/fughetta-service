@@ -567,29 +567,23 @@ auto local_node::impl::causal_storage::base(const std::vector<std::string>& head
     return {};
 }
 
-auto local_node::impl::causal_storage::file_changed(const std::string& file, const causal_set& missing) -> bool {
-    for (auto [first, last] : missing.ranges()) {
-        if (first >= last)
-            continue;
-        {
-            statement q{*self.db, "SELECT 1 FROM file_effects WHERE file_id=?1 AND event_seq>=?2 AND event_seq<?3 LIMIT 1"};
-            q.text(1, file);
-            q.number(2, first);
-            q.number(3, last);
-            if (q.next())
-                return true;
-        }
-        // A resolve only records that a conflict was decided; render() reads activation, never resolution,
-        // so a resolve cannot change a file's visible state and is not matched here.
-        statement q{*self.db, "SELECT 1 FROM control_effects c JOIN file_effects f ON f.effect_id=c.target_effect_id WHERE f.file_id=?1 AND "
-                              "c.type='activate' AND c.event_seq>=?2 AND c.event_seq<?3 LIMIT 1"};
+auto local_node::impl::causal_storage::file_writers(const std::string& file, const causal_set& missing) -> std::vector<std::string> {
+    std::vector<std::string> out;
+    // A resolve only records that a conflict was decided; render() reads activation, never resolution, so it never changes a file.
+    statement q{
+        *self.db,
+        "SELECT e.event_id FROM file_effects f JOIN events e ON e.seq=f.event_seq WHERE f.file_id=?1 AND f.type NOT IN ('path','mode') "
+        "AND f.event_seq>=?2 AND f.event_seq<?3 UNION SELECT e.event_id FROM control_effects c JOIN file_effects f ON f.effect_id=c.target_effect_id "
+        "JOIN events e ON e.seq=c.event_seq WHERE f.file_id=?1 AND f.type NOT IN ('path','mode') AND c.type='activate' AND c.event_seq>=?2 AND c.event_seq<?3"};
+    for (const auto [first, last] : missing.ranges()) {
+        q.reset();
         q.text(1, file);
         q.number(2, first);
         q.number(3, last);
-        if (q.next())
-            return true;
+        while (q.next())
+            out.push_back(q.data(0));
     }
-    return false;
+    return out;
 }
 
 void local_node::impl::ensure_kernel() {

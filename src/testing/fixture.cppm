@@ -144,7 +144,7 @@ auto edit_text(tools::services& s, edit_input in, mcp::notifier&, const worlds::
     auto apply_once = [&]() -> coroutine::task<edit_output> {
         auto r = co_await tools::node_call(s, in.project, {.action = "read", .worldline = "main", .target = in.path}, actor, true);
         auto file = std::ranges::find(r.files, in.path, &nodes::file_view::path);
-        if (file == r.files.end() || file->kind != "text")
+        if (file == r.files.end() || file->kind != content::kind::text)
             throw tools::tool_error(nodes::code::missing_objects, in.path + " is not a text file of the project");
         if (in.old_string.empty())
             throw tools::tool_error(nodes::code::invalid_record, "old_string is empty");
@@ -210,7 +210,7 @@ auto read_file(tools::services& s, read_input in, mcp::notifier&, const worlds::
     auto file = std::ranges::find(r.files, in.path, &nodes::file_view::path);
     if (file == r.files.end())
         throw tools::tool_error(nodes::code::missing_objects, in.path + " is not in the project");
-    if (file->kind != "text")
+    if (file->kind != content::kind::text)
         throw tools::tool_error(nodes::code::invalid_record, in.path + " is a binary file");
     co_return read_output{file->text, r.version};
 }
@@ -230,7 +230,7 @@ auto search_files(tools::services& s, search_input in, mcp::notifier&, const wor
     search_output out{.version = tree.version};
     std::ranges::sort(tree.files, {}, &nodes::file_view::path);
     for (auto& f : tree.files) {
-        if (f.kind != "text")
+        if (f.kind != content::kind::text)
             continue;
         std::istringstream text{f.text};
         std::uint64_t number = 0;

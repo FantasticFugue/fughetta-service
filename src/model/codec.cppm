@@ -4,6 +4,7 @@ export module codec;
 import utility;
 import std;
 import content;
+import meta;
 
 export namespace nodes {
 // The node engine's result and error codes, as one place to spell them. A `node_reply::code` or an
@@ -74,6 +75,10 @@ struct value {
     value(bytes v) : data(std::move(v)) {}
     value(std::string v) : data(std::move(v)) {}
     value(const char* v) : data(std::string(v)) {}
+    // An enumerator is stored as its name.
+    template <class E>
+        requires std::is_enum_v<E>
+    value(E v) : data(std::string{meta::name(v)}) {}
     value(array v) : data(std::move(v)) {}
     value(map v) : data(std::move(v)) {}
     value(const value& other) {

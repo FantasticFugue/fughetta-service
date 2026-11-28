@@ -344,61 +344,19 @@ struct artifact : tool<"artifact",
     }
 };
 
-auto source_read::run(services& s, mcp::call_context context, input in, mcp::notifier& note, const worlds::actor& actor) -> coroutine::task<output> {
-    co_return co_await source_operations::run(s, context,
-                                              {.project = std::move(in.project.value()),
-                                               .action = "source_read",
-                                               .session = std::move(in.handle.value()),
-                                               .version = std::move(in.version.value()),
-                                               .known_digest = std::move(in.known_digest.value()),
-                                               .path = std::move(in.path.value()),
-                                               .start_line = in.start_line.value(),
-                                               .end_line = in.end_line.value()},
-                                              note, actor);
-}
-
-auto source_edit::run(services& s, mcp::call_context context, input in, mcp::notifier& note, const worlds::actor& actor) -> coroutine::task<output> {
-    const auto single = in.path.value() || in.old_text.value() || in.new_text.value() || in.scope.value();
-    if (in.changes.value()) {
-        if (in.path.value())
-            throw tool_error("invalid_argument", "top-level `path` is not allowed with `changes`");
-        if (single || in.changes.value()->empty())
-            throw tool_error(nodes::code::invalid_record, "choose a single replacement or a nonempty changes batch");
-    } else {
-        if (!in.path.value() || !in.old_text.value() || !in.new_text.value())
-            throw tool_error(nodes::code::invalid_record, "a single replacement requires path, old_text and new_text");
-        in.changes = std::vector<change>{{.kind = change_kind::make<"replace">(),
-                                          .path = std::move(*in.path.value()),
-                                          .old_text = std::move(in.old_text.value()),
-                                          .new_text = std::move(in.new_text.value()),
-                                          .scope = std::move(in.scope.value())}};
-    }
-    co_return co_await source_operations::run(s, context,
-                                              {.project = std::move(in.project.value()),
-                                               .action = "apply",
-                                               .session = std::move(in.handle.value()),
-                                               .observed = std::move(in.observed),
-                                               .operation_id = std::move(in.operation_id.value()),
-                                               .intent = std::move(in.intent),
-                                               .changes = std::move(in.changes.value())},
-                                              note, actor);
-}
-
 // Sent to every client at initialization.
 inline constexpr std::string_view guidance =
-    "Use source_read to list or read files, source_search to find text or regex matches, "
-    "and symbol_inspect to locate symbols and read their types and bodies. "
-    "The Fughetta plugin names each calling agent, so source_edit checks the exact source ranges that agent read. "
-    "Reads, symbol queries, and execute select the current project state by default. Pass version to select a recorded revision. "
-    "Use contributions to inspect or undo contributions and to recover write receipts. "
-    "A handle holds the smallest edited scopes. A conflict tells you what to reread or who holds the scope. "
-    "Use symbol_relations for references and calls, and symbol_check for diagnostics and impact. "
-    "To narrow an overview, send its group's select arguments to the same tool. "
-    "Use project_info to find build and run operations, and execute to run them on one revision.";
+    "Use read, grep and symbol to find code, and edit, write, move and remove to change it. "
+    "A write holds the smallest syntax scope it lands in until your agent ends. "
+    "stale_scope means the scope changed after you read it: read it again and retry. "
+    "scope_conflict names the agent holding the scope: change something else or wait_for it. "
+    "usages and impact answer who depends on a symbol. "
+    "Use configurations to list build and test targets, and run to start one; wait_for and query follow a running job. "
+    "diff, undo and redo look at and reverse your own contributions.";
 
 // The twenty tools of the surface, then the interim tools that answer until each surface tool is connected.
 using standard = toolbox<surface::read, surface::grep, surface::edit, surface::write, surface::move, surface::remove, surface::run, surface::wait_for,
                          surface::query, surface::cancel, surface::configurations, surface::symbol, surface::usages, surface::impact, surface::diff,
-                         surface::undo, surface::redo, surface::history, surface::fork, surface::configure, source_read, source_search, source_diff,
-                         source_edit, symbol_inspect, symbol_relations, symbol_check, project_info, contributions, operation_call, artifact>;
+                         surface::undo, surface::redo, surface::history, surface::fork, surface::configure, source_diff, symbol_inspect, symbol_relations,
+                         symbol_check, project_info, contributions, operation_call, artifact>;
 } // namespace tools

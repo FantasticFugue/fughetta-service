@@ -210,8 +210,8 @@ void locks(std::string& out, const json::array& locked) {
     }
 }
 
-template <bool Read> auto source(std::string_view tool, const json::value& value) -> std::string {
-    auto out = header(value, text(value, "path"), tool != "source_edit");
+auto source(std::string_view tool, const json::value& value) -> std::string {
+    auto out = header(value, text(value, "path"));
     if (out.empty())
         out = tool;
     field(out, text(value, "from"), "from ");
@@ -242,10 +242,7 @@ template <bool Read> auto source(std::string_view tool, const json::value& value
             out += std::format("\n- {} contributions · {}", number(group, "matches"), json::write(next));
         }
     }
-    if constexpr (Read)
-        for (const auto& file : rows(value, "files"))
-            out += "\n- " + one_line(text(file, "path")) + (text(file, "kind") == "directory" ? "/" : "");
-    else if (text(value, "diff").empty())
+    if (text(value, "diff").empty())
         for (const auto& change : rows(value, "changes")) {
             auto path = text(get(change, "after"), "path");
             if (path.empty())
@@ -490,29 +487,7 @@ auto failure(const json::value& value) -> std::string {
     return out;
 }
 
-auto source_read(const json::value& value) -> std::string { return source<true>("source_read", value); }
-auto source_change(std::string_view tool, const json::value& value) -> std::string { return source<false>(tool, value); }
-auto source_search(const json::value& value) -> std::string {
-    auto out = header(value);
-    out += std::format("\n{} matching lines across {} searched files", number(value, "matches"), number(value, "files"));
-    if (const auto& artifact = get(value, "artifact"); std::holds_alternative<json::object>(artifact.get()))
-        out += std::format("\n\n{} · {}", text(artifact, "name"), text(artifact, "download"));
-    for (const auto& match : rows(value, "items"))
-        out += std::format("\n{}:{}: {}", text(match, "path"), number(match, "line"), text(match, "text"));
-    if (flag(value, "overview")) {
-        out += rows(value, "groups").empty() ? "\n\nUse export_all to retrieve the matching lines." : "\n\nNarrow the search to return individual matches.";
-        for (const auto& group : rows(value, "groups")) {
-            auto next = get(group, "select").to_object().value_or(json::object{});
-            next["query"] = text(get(value, "selection"), "query");
-            if (flag(get(value, "selection"), "regex"))
-                next["regex"] = true;
-            next["worldline"] = text(value, "worldline");
-            next["version"] = text(value, "version");
-            out += std::format("\n- {} lines · {}", number(group, "matches"), json::write(next));
-        }
-    }
-    return out;
-}
+auto source_change(std::string_view tool, const json::value& value) -> std::string { return source(tool, value); }
 auto symbol_inspect(const json::value& value) -> std::string { return semantic<true>("symbol_inspect", value); }
 auto symbol_query(std::string_view tool, const json::value& value) -> std::string { return semantic<false>(tool, value); }
 auto symbol_group(const json::value& group) -> std::string { return semantic_group_line(group); }

@@ -146,8 +146,22 @@ auto local_node::impl::can_claim(const lock_record& lock, const std::vector<sess
 void local_node::impl::forget_sessions(const std::set<std::string, std::less<>>& ended) {
     // An ended handle owns no scope, including those of its reverted writes that a redo would otherwise restore.
     auto locks = read_records<lock_record>(*db, "scope_locks");
+    // Its writes still owe a notice to the handles that read what they changed; with no handle left open, nobody is owed one.
+    auto closed = read_records<lock_record>(*db, "closed_writes");
+    auto remaining = sessions();
+    std::erase_if(remaining, [&](const auto& member) { return ended.contains(member.id); });
+    if (remaining.empty())
+        closed.clear();
+    else
+        for (const auto& lock : locks)
+            if (ended.contains(lock.session) && !lock.pending.empty())
+                closed.push_back(lock);
+    metadata("closed_writes", json::write(closed));
     if (std::erase_if(locks, [&](const auto& lock) { return ended.contains(lock.session); }) != 0)
         metadata("scope_locks", json::write(locks));
+    auto notices = read_records<notice_record>(*db, "session_notices");
+    if (std::erase_if(notices, [&](const auto& notice) { return ended.contains(notice.session); }) != 0)
+        metadata("session_notices", json::write(notices));
     statement forget{*db, "DELETE FROM session_observations WHERE session=?1"};
     for (const auto& id : ended) {
         forget.text(1, id);
@@ -263,7 +277,7 @@ auto local_node::impl::writing_session(const node_request& in) -> std::string {
     auto found = find_session(live, in.session);
     if (found == live.end())
         fail("session_not_found", "no open handle " + in.session + "; it was closed or went idle");
-    found->touched = clock_now();
+    found->touched = found->written = clock_now();
     save_sessions(live);
     return in.session;
 }
@@ -353,7 +367,7 @@ static auto outline_key(const source_file& file) -> std::string { return file.pa
 
 // The outline of a text file in a language the syntax module parses, parsed once per call for each content.
 static auto parsed_outline(const source_file& file, syntax_outlines& outlines) -> optional_ref<syntax::outline> {
-    if (file.kind != "text" || !syntax::supports(file.path))
+    if (file.kind != content::kind::text || !syntax::supports(file.path))
         return {};
     // The same bytes parse differently per language, and the path selects the grammar.
     auto [entry, inserted] = outlines.try_emplace(outline_key(file));
@@ -411,7 +425,7 @@ auto local_node::impl::lock_range(const lock_record& lock, const source_state& s
     auto held = materialize(state, *found->second);
     const auto& file = held ? *held : *found->second;
     if (lock.kind == lock_kind::file)
-        return lock_extent{.scope = {file.path, 0, file.kind == "text" ? file.size() : 0}};
+        return lock_extent{.scope = {file.path, 0, file.kind == content::kind::text ? file.size() : 0}};
     if (lock.kind == lock_kind::text)
         return text_lock_extent(lock, file);
     auto range = anchored(lock, file);
@@ -443,8 +457,10 @@ auto local_node::impl::lock_range(const lock_record& lock, const source_state& s
 
 // How a refused write names a lock: by its scope, the session holding it and what that session said it is for.
 static auto locked_for(const lock_record& lock) -> std::string {
-    const auto owner = lock.pending.empty() ? ", which is reserved by session " : ", which is occupied by active writes from session ";
-    return lock.scope + owner + lock.session + (lock.note.empty() ? std::string{} : " (" + lock.note + ")");
+    auto text = lock.scope + ", held by handle " + lock.session + (lock.note.empty() ? std::string{} : " for " + lock.note);
+    if (lock.kind != lock_kind::entry)
+        text += "; change something else, or wait_for " + lock.scope + " to return when it is released";
+    return text;
 }
 
 auto local_node::impl::lock_reply(const lock_record& lock, const source_state& state, const std::string& current, syntax_outlines& outlines) -> scope_lock {
@@ -458,11 +474,12 @@ auto local_node::impl::lock_reply(const lock_record& lock, const source_state& s
             .begin = range ? range->scope.begin : 0,
             .end = range ? range->scope.end : 0,
             .valid = range.has_value(),
-            .kind = lock.kind == lock_kind::file    ? "file"
-                    : lock.kind != lock_kind::entry ? "scope"
-                    : lock.prefix.value_or(false)   ? "prefix"
-                                                    : "pending_path",
-            .ranges = range && pieces ? std::optional{std::move(range->ranges)} : std::nullopt};
+            .kind = lock.kind == lock_kind::file    ? semantic::lock_extent::file
+                    : lock.kind != lock_kind::entry ? semantic::lock_extent::scope
+                    : lock.prefix.value_or(false)   ? semantic::lock_extent::prefix
+                                                    : semantic::lock_extent::pending_path,
+            .ranges = range && pieces ? std::optional{std::move(range->ranges)} : std::nullopt,
+            .since = lock.version.empty() ? std::nullopt : std::optional{revision_label(lock.version)}};
 }
 
 auto local_node::impl::scope_references() -> std::vector<scope_reference> {
@@ -505,17 +522,21 @@ auto local_node::impl::scope_references() -> std::vector<scope_reference> {
     return records;
 }
 
-// Where each scalar of UTF-8 text starts, and the scalar offset of each newline.
+// Where each scalar of UTF-8 text starts, and where each line ends and the next begins. Lines end at \n, \r\n or a lone \r, as
+// syntax::next_line has them.
 struct scalar_index {
     std::vector<std::size_t> bytes;
-    std::vector<std::uint64_t> newlines;
+    // The scalar offset of each line break, and of the line after it.
+    std::vector<std::uint64_t> ends, starts;
 
     explicit scalar_index(std::string_view text) {
         for (std::size_t byte = 0; byte < text.size(); ++byte) {
             if ((static_cast<unsigned char>(text[byte]) & 0xc0) == 0x80)
                 continue;
-            if (text[byte] == '\n')
-                newlines.push_back(bytes.size());
+            if (text[byte] == '\r' || (text[byte] == '\n' && (byte == 0 || text[byte - 1] != '\r')))
+                ends.push_back(bytes.size());
+            if (text[byte] == '\n' || (text[byte] == '\r' && (byte + 1 == text.size() || text[byte + 1] != '\n')))
+                starts.push_back(bytes.size() + 1);
             bytes.push_back(byte);
         }
         bytes.push_back(text.size());
@@ -523,15 +544,15 @@ struct scalar_index {
     auto size() const -> std::uint64_t { return bytes.size() - 1; }
     // The byte where a scalar starts, or the text's size past its end.
     auto byte(std::uint64_t offset) const -> std::size_t { return bytes[std::min(offset, size())]; }
-    // The 1-based line holding a scalar offset.
+    // The 1-based line holding a scalar offset; a line break belongs to the line it ends.
     auto line_of(std::uint64_t offset) const -> std::uint64_t {
-        return static_cast<std::uint64_t>(std::ranges::lower_bound(newlines, offset) - newlines.begin()) + 1;
+        return static_cast<std::uint64_t>(std::ranges::upper_bound(starts, offset) - starts.begin()) + 1;
     }
-    // The scalar range of a 1-based line without its newline.
+    // The scalar range of a 1-based line without its line break.
     auto line(std::uint64_t number) const -> std::optional<std::pair<std::uint64_t, std::uint64_t>> {
-        if (number == 0 || number > newlines.size() + 1)
+        if (number == 0 || number > starts.size() + 1)
             return {};
-        return std::pair{number == 1 ? std::uint64_t{0} : newlines[number - 2] + 1, number <= newlines.size() ? newlines[number - 1] : size()};
+        return std::pair{number == 1 ? std::uint64_t{0} : starts[number - 2], number <= ends.size() ? ends[number - 1] : size()};
     }
 };
 
@@ -576,7 +597,7 @@ auto local_node::impl::register_scopes(const node_request& in) -> node_reply {
         const auto& stub = state->path(range.path);
         auto held = materialize(*state, stub);
         const auto& file = held ? *held : stub;
-        if (file.kind != "text" || range.begin >= range.end || range.end > file.size())
+        if (file.kind != content::kind::text || range.begin >= range.end || range.end > file.size())
             fail(nodes::code::invalid_record, "analysis returned an invalid declaration range");
         auto element = file.at(range.begin);
         out.declaration_anchors.emplace(id, semantic::source_anchor{.file = file.id, .declaration = element.run + ":" + std::to_string(element.offset)});
@@ -590,7 +611,7 @@ auto local_node::impl::register_scopes(const node_request& in) -> node_reply {
         const auto& stub = state->path(range.path);
         auto held = materialize(*state, stub);
         const auto& file = held ? *held : stub;
-        if (file.kind != "text" || range.begin >= range.end || range.end > file.size())
+        if (file.kind != content::kind::text || range.begin >= range.end || range.end > file.size())
             fail(nodes::code::invalid_record, "analysis returned an invalid " + std::string{json::enum_spelling(kind)} + " range");
         auto anchors = kind == reference_kind::body ? inner_anchors(file, range.begin, range.end) : range_anchors(file, range.begin, range.end);
         auto same = std::ranges::find_if(records, [&](const scope_reference& r) {
@@ -790,7 +811,7 @@ auto local_node::impl::classify_scopes(const node_request& in) -> node_reply {
         if (before_stub.digest == after_stub->digest)
             continue;
         touched_files.insert(after_stub->path);
-        if (after_stub->kind != "text") {
+        if (after_stub->kind != content::kind::text) {
             mark_declaration();
             mark_non_comment();
             continue;
@@ -928,7 +949,7 @@ auto local_node::impl::classify_scopes(const node_request& in) -> node_reply {
         auto before_it = from_state->files.find(file_id);
         auto after_it = to_state->files.find(file_id);
         if (before_it == from_state->files.end() || !before_it->second->present || after_it == to_state->files.end() || !after_it->second->present ||
-            before_it->second->kind != "text" || after_it->second->kind != "text") {
+            before_it->second->kind != content::kind::text || after_it->second->kind != content::kind::text) {
             out.reprojected.push_back(std::nullopt);
             continue;
         }
@@ -1020,6 +1041,20 @@ static auto locate_edit_scope(const source_file& file, std::span<const scope_ref
     return best;
 }
 
+// The interval of `to` from the first to the last character of `range` that `to` still has; an empty range keeps its place after
+// the character before it.
+static auto inner_interval(const source_file& from, const source_file& to, const semantic::place& range) -> std::optional<semantic::place> {
+    for (auto begin = range.begin; begin < range.end; ++begin)
+        if (const auto first = to.position(from.at(begin)))
+            for (auto end = range.end; end-- > begin;)
+                if (const auto last = to.position(from.at(end)))
+                    return semantic::place{to.path, *first, *last + 1};
+    for (auto at = range.begin; at-- > 0;)
+        if (const auto found = to.position(from.at(at)))
+            return semantic::place{to.path, *found + 1, *found + 1};
+    return semantic::place{to.path, 0, 0};
+}
+
 // Surround the changed interval with the nearest characters still present in the other revision.
 static auto project_interval(const source_file& from, const source_file& to, std::uint64_t begin, std::uint64_t end) -> std::optional<semantic::place> {
     auto project = [&] { return anchored(range_anchors(from, begin, end), to, false); };
@@ -1079,12 +1114,12 @@ auto local_node::impl::match_observations(const node_request& in) -> node_reply 
                 if (unloaded)
                     now->second = materialize(*state, file);
                 const auto& from = now->second ? *now->second : file;
-                if (from.kind != "text" || place.end > from.size())
+                if (from.kind != content::kind::text || place.end > from.size())
                     continue;
                 auto [older, load] = historical.try_emplace({file.id, observation.revision});
                 if (load)
                     older->second = source.materialize(file.id, selected_heads(observation.revision));
-                if (!older->second || older->second->kind != "text")
+                if (!older->second || older->second->kind != content::kind::text)
                     continue;
                 range = project_interval(from, *older->second, place.begin, place.end);
             }
@@ -1099,7 +1134,7 @@ auto local_node::impl::match_observations(const node_request& in) -> node_reply 
 
 static auto excerpt(const source_file& file, semantic::place range, std::optional<std::string> scope = {}, bool include_text = true) -> source_excerpt {
     source_excerpt out{.range = std::move(range), .scope = std::move(scope)};
-    if (file.kind != "text")
+    if (file.kind != content::kind::text)
         return out;
     const auto& text = file.content();
     const scalar_index index{text};
@@ -1154,7 +1189,7 @@ void local_node::impl::check_concurrent_edits(const node_request& in, const std:
         source_excerpt item{.range = {}, .version = label, .type = conflict.type, .contribution = other};
         if (file) {
             item.range.path = file->path;
-            if (file->kind == "text") {
+            if (file->kind == content::kind::text) {
                 semantic::place place{file->path, 0, file->size()};
                 if (!conflict.erased.empty()) {
                     std::uint64_t first = file->size(), last = 0;
@@ -1192,7 +1227,7 @@ void local_node::impl::record_observation(const std::string& session, const std:
     const auto& range = entry.range;
     const auto& file = state.path(range.path);
     std::uint64_t size = 0;
-    if (file.kind == "text") {
+    if (file.kind == content::kind::text) {
         if (file.fragments_ready)
             size = file.size();
         else {
@@ -1204,63 +1239,22 @@ void local_node::impl::record_observation(const std::string& session, const std:
     const auto last = entry.whole ? size : range.end;
     if (range.begin > last || last > size || (entry.whole && range.begin != 0))
         fail(nodes::code::invalid_record, "observation exceeds " + range.path);
-    statement add{*db, "INSERT OR REPLACE INTO session_observations(session,file,path,revision,first,last,whole) VALUES(?1,?2,?3,?4,?5,?6,?7)"};
-    auto store = [&](std::string_view path, std::string_view at, std::uint64_t first, std::uint64_t end, bool whole) {
-        add.text(1, session);
-        add.text(2, file.id);
-        add.text(3, path);
-        add.text(4, at);
-        add.number(5, first);
-        add.number(6, end);
-        add.number(7, whole);
-        add.next();
-        add.reset();
-    };
-
+    // A read of the whole file supersedes every other read of it.
     if (entry.whole) {
         statement forget{*db, "DELETE FROM session_observations WHERE session=?1 AND file=?2"};
         forget.text(1, session);
         forget.text(2, file.id);
         forget.next();
-    } else {
-        struct prior_observation {
-            std::uint64_t row, begin, end;
-            std::string path, version;
-        };
-        std::vector<prior_observation> previous;
-        statement find{*db, "SELECT rowid,first,last,path,revision FROM session_observations WHERE session=?1 AND file=?2 AND revision<>?3"};
-        find.text(1, session);
-        find.text(2, file.id);
-        find.text(3, revision);
-        while (find.next())
-            previous.push_back({find.number(0), find.number(1), find.number(2), find.data(3), find.data(4)});
-        statement forget{*db, "DELETE FROM session_observations WHERE rowid=?1"};
-        const auto materialized = previous.empty() || file.kind != "text" ? nullptr : materialize(state, file);
-        std::map<std::string, std::optional<semantic::place>, std::less<>> projected;
-        for (const auto& old : previous) {
-            auto [found, inserted] = projected.try_emplace(old.version);
-            if (inserted && file.kind == "text") {
-                const auto heads = selected_heads(old.version);
-                auto older = source.materialize(file.id, heads);
-                if (older && older->kind == "text")
-                    found->second = project_interval(materialized ? *materialized : file, *older, range.begin, last);
-            }
-            if (!found->second)
-                continue;
-            const auto& cut = *found->second;
-            const bool covered_point = old.begin == old.end && cut.begin <= old.begin && old.end <= cut.end;
-            if (!covered_point && (old.end <= cut.begin || cut.end <= old.begin))
-                continue;
-            forget.number(1, old.row);
-            forget.next();
-            forget.reset();
-            if (old.begin < cut.begin)
-                store(old.path, old.version, old.begin, cut.begin, false);
-            if (cut.end < old.end)
-                store(old.path, old.version, cut.end, old.end, false);
-        }
     }
-    store(file.path, revision, range.begin, last, entry.whole);
+    statement add{*db, "INSERT OR REPLACE INTO session_observations(session,file,path,revision,first,last,whole) VALUES(?1,?2,?3,?4,?5,?6,?7)"};
+    add.text(1, session);
+    add.text(2, file.id);
+    add.text(3, file.path);
+    add.text(4, revision);
+    add.number(5, range.begin);
+    add.number(6, last);
+    add.number(7, entry.whole);
+    add.next();
 }
 
 // A lock on one syntax scope, named path#name, or path:line when the scope has no name. A scope lock keeps the
@@ -1449,7 +1443,7 @@ auto local_node::impl::symbol_lock(const source_state& state, const std::string&
     const auto& stub = state.path(path);
     auto held = materialize(state, stub);
     const auto& file = held ? *held : stub;
-    if (file.kind != "text" || !syntax::supports(path))
+    if (file.kind != content::kind::text || !syntax::supports(path))
         fail("no_syntax_scopes", path + " has no syntax scopes; lock the whole file by its path");
     const auto outline = syntax::parsed_file{file.path, file.content()}.analyze(true);
     optional_ref<syntax::scope> chosen;
@@ -1463,15 +1457,31 @@ auto local_node::impl::symbol_lock(const source_state& state, const std::string&
     } else {
         auto name = symbol.substr(hash + 1);
         std::vector<std::string> known;
+        std::vector<std::reference_wrapper<const syntax::scope>> named;
         for (const auto& scope : outline.scopes) {
             if ((broad_scope(scope.kind) && scope.kind != "namespace") || scope.name.empty() || scope.name == "anonymous")
                 continue;
             known.push_back(scope.name);
             if (scope.name != name)
                 continue;
-            if (chosen && (chosen->get().begin != scope.begin || chosen->get().end != scope.end))
-                fail("scope_ambiguous", path + " has several scopes named " + name + "; name one by path:line");
+            if (std::ranges::none_of(named, [&](const syntax::scope& seen) { return seen.begin == scope.begin && seen.end == scope.end; }))
+                named.push_back(std::cref(scope));
             chosen = std::cref(scope);
+        }
+        if (named.size() > 1) {
+            const scalar_index index{file.content()};
+            std::string candidates;
+            const std::string_view text = file.content();
+            // Each candidate shows its first line, the start of its signature, beside its location.
+            for (const syntax::scope& scope : named) {
+                const auto line = index.line_of(scope.begin);
+                const auto [first, last] = index.line(line).value();
+                const auto signature = text.substr(index.byte(first), index.byte(last) - index.byte(first));
+                const auto start = signature.find_first_not_of(" \t");
+                candidates += std::format("{}{}:{} {}", candidates.empty() ? "" : "; ", path, line,
+                                          start == std::string_view::npos ? std::string_view{} : signature.substr(start));
+            }
+            fail("scope_ambiguous", path + " has several scopes named " + name + ": " + candidates + "; name one by path:line");
         }
         if (!chosen) {
             if (known.empty())
@@ -1485,7 +1495,96 @@ auto local_node::impl::symbol_lock(const source_state& state, const std::string&
 
 // Ending a handle clears its observations and releases its scopes; its contributions stay in history.
 // The effects of each contribution determine its write scopes.
+auto local_node::impl::session_notices(const node_request& in) -> node_reply {
+    auto out = identity();
+    out.coordination.get().session = in.session;
+    const auto live = sessions();
+    if (in.session.empty() || !head || find_session(live, in.session) == live.end())
+        return out;
+    auto locks = scope_locks();
+    std::ranges::copy(read_records<lock_record>(*db, "closed_writes"), std::back_inserter(locks));
+    std::erase_if(locks, [&](const auto& lock) { return lock.session == in.session || lock.pending.empty(); });
+    if (locks.empty())
+        return out;
+    ensure_kernel();
+    auto delivered = read_records<notice_record>(*db, "session_notices");
+    const auto heads = head.value();
+    const auto state = source.projection(heads);
+    out.version = version(heads);
+    out.labels.get().revision_name = revision_label(out.version);
+    struct observed {
+        std::uint64_t begin, end;
+        bool whole;
+        std::vector<std::string> heads;
+        std::string revision;
+    };
+    statement query{*db, "SELECT first,last,whole,revision FROM session_observations WHERE session=?1 AND file=?2"};
+    syntax_outlines outlines;
+    std::vector<notice_record> fresh;
+    for (const auto& lock : locks) {
+        // A handle that created or moved a file holds its path, and its later writes to the file join that path entry.
+        // A removed file is still owed its notice, so its identity is looked up among the removed ones too.
+        std::vector<std::string> covered;
+        if (lock.kind == lock_kind::entry) {
+            for (const auto& files : {std::cref(state->files), std::cref(state->hidden)})
+                for (const auto& [id, file] : files.get())
+                    if (file->path == lock.path || file->path.starts_with(lock.path + "/"))
+                        covered.push_back(id);
+        } else if (state->files.contains(lock.file) || state->hidden.contains(lock.file))
+            covered.push_back(lock.file);
+        std::vector<observed> observations;
+        std::string seen_file;
+        for (const auto& id : covered) {
+            query.text(1, in.session);
+            query.text(2, id);
+            while (query.next())
+                observations.push_back({query.number(0), query.number(1), query.number(2) != 0, selected_heads(query.data(3)), query.data(3)});
+            query.reset();
+            if (seen_file.empty() && !observations.empty())
+                seen_file = id;
+        }
+        if (observations.empty())
+            continue;
+        auto reply = lock_reply(lock, *state, out.version, outlines);
+        const auto file = state->files.find(seen_file);
+        const auto current = file != state->files.end() ? materialize(*state, *file->second) : nullptr;
+        // A write this handle has not seen yet that lands in a range it read.
+        const auto changed = [&](const observed& observation) {
+            if (observation.whole || lock.kind == lock_kind::file || lock.kind == lock_kind::entry)
+                return true;
+            if (!reply.valid || !current || current->kind != content::kind::text)
+                return false;
+            const auto older = source.materialize(lock.file, observation.heads);
+            if (!older || older->kind != content::kind::text)
+                return false;
+            const auto range = project_interval(*current, *older, reply.begin, reply.end);
+            return range && observation.begin <= range->end && range->begin < observation.end;
+        };
+        const auto unseen = [&](const std::string& event) {
+            return !std::ranges::contains(delivered, notice_record{in.session, event}) && applied(event, heads) &&
+                   std::ranges::any_of(observations, [&](const auto& observation) { return !applied(event, observation.heads) && changed(observation); });
+        };
+        if (!std::ranges::any_of(lock.pending, unseen))
+            continue;
+        for (const auto& event : lock.pending)
+            fresh.push_back({in.session, event});
+        if (auto member = find_session(live, lock.session); member != live.end() && member->written)
+            reply.idle_seconds = clock_now() >= member->written ? clock_now() - member->written : 0;
+        out.coordination.get().locks.push_back(std::move(reply));
+    }
+    if (fresh.empty())
+        return out;
+    transaction tx{*db};
+    std::erase_if(delivered, [&](const auto& notice) { return find_session(live, notice.session) == live.end(); });
+    delivered.insert(delivered.end(), fresh.begin(), fresh.end());
+    metadata("session_notices", json::write(delivered));
+    tx.commit();
+    return out;
+}
+
 auto local_node::impl::scope_call(const node_request& in) -> node_reply {
+    if (in.action == "session_notices")
+        return session_notices(in);
     auto out = identity();
     if (in.action == "session_bind") {
         if (in.agent.empty())
@@ -1567,8 +1666,12 @@ void local_node::impl::list_observations(const node_request& in, scope_table& ta
         out.files.push_back({file.id, file.path, file.kind, file.digest, {}, file.bytes(), file.executable});
         q.text(1, in.session);
         q.text(2, file.id);
-        while (q.next())
-            out.coordination.get().observations.push_back({{q.data(0), q.number(1), q.number(2)}, q.data(3), q.data(4), q.number(5) != 0});
+        while (q.next()) {
+            const bool whole = q.number(5) != 0;
+            const bool current = whole && std::ranges::all_of(source.file_writers(file.id, selected_heads(q.data(4)), head.value()),
+                                                              [&](const auto& event) { return written_by(event, in.session); });
+            out.coordination.get().observations.push_back({{q.data(0), q.number(1), q.number(2)}, q.data(3), q.data(4), whole, current});
+        }
         q.reset();
     }
 }
@@ -1676,8 +1779,8 @@ void local_node::impl::collect_locks(const node_request& in, const scope_table& 
                 return lock.valid && (lock.ranges ? std::ranges::any_of(*lock.ranges, overlaps) : overlaps(lock));
             }))
             continue;
-        if (auto member = find_session(table.live, record.session); member != table.live.end() && member->touched)
-            lock.idle_seconds = table.now >= member->touched ? table.now - member->touched : 0;
+        if (auto member = find_session(table.live, record.session); member != table.live.end() && member->written)
+            lock.idle_seconds = table.now >= member->written ? table.now - member->written : 0;
         coordination.locks.push_back(std::move(lock));
     }
 }
@@ -1732,7 +1835,7 @@ void local_node::impl::remember_contracts(const node_request& in, const std::vec
         if (path == before->paths.end() || path->second->size() != 1)
             return std::nullopt;
         const auto& stub = *before->files.at(*path->second->begin());
-        if (stub.kind != "text")
+        if (stub.kind != content::kind::text)
             return std::nullopt;
         const auto loaded = materialize(*before, stub);
         const auto& file = loaded ? *loaded : stub;
@@ -1750,7 +1853,7 @@ void local_node::impl::remember_contracts(const node_request& in, const std::vec
         if (current != after->files.end() && current->second->present) {
             const auto loaded = materialize(*after, *current->second);
             const auto& file = loaded ? *loaded : *current->second;
-            if (file.kind != "text")
+            if (file.kind != content::kind::text)
                 continue;
             const auto range = anchored(location, file);
             if (!range)
@@ -1782,11 +1885,6 @@ void local_node::impl::remember_contracts(const node_request& in, const std::vec
 void local_node::impl::check_contracts(const node_request& in, const std::vector<std::string>& prior) {
     if (in.action != "apply" || in.session.empty())
         return;
-    if (prior == in.expected) {
-        const auto current = version(prior);
-        if (std::ranges::none_of(in.edits, [&](const auto& edit) { return !edit.observed_revision.empty() && edit.observed_revision != current; }))
-            return;
-    }
     const auto records = read_records<contract_change>(*db, "contracts");
     if (records.empty())
         return;
@@ -1796,7 +1894,7 @@ void local_node::impl::check_contracts(const node_request& in, const std::vector
             continue;
         for (const auto& caller : record.callers) {
             const auto file = observed->files.find(caller.file);
-            if (file == observed->files.end() || !file->second->present || file->second->kind != "text")
+            if (file == observed->files.end() || !file->second->present || file->second->kind != content::kind::text)
                 continue;
             const auto same_file = [&](const auto& edit) { return edit.path == file->second->path; };
             if (std::ranges::none_of(in.edits, same_file))
@@ -1808,8 +1906,16 @@ void local_node::impl::check_contracts(const node_request& in, const std::vector
             const auto depends = [&](const auto& edit) {
                 if (!same_file(edit) || !meets_edit({*range, {*range}}, lock_kind::scope, edit))
                     return false;
-                const auto base = edit.observed_revision.empty() ? in.expected : selected_heads(edit.observed_revision);
-                return !source.includes(base, record.event);
+                // Only a read that showed the caller since the change answers for it; reading elsewhere in its file does not.
+                return std::ranges::none_of(readings(in, caller.file), [&](const session_reading& read) {
+                    if (!source.includes(read.heads, record.event))
+                        return false;
+                    if (read.whole)
+                        return true;
+                    const auto then = source.materialize(caller.file, read.heads);
+                    const auto shown = then ? anchored(caller, *then) : std::nullopt;
+                    return shown && read.first < shown->end && shown->begin < read.last;
+                });
             };
             if (!std::ranges::any_of(in.edits, depends))
                 continue;
@@ -1930,156 +2036,237 @@ void local_node::impl::check_scope_locks(const node_request& in, const std::vect
     }
 }
 
-// An apply observed an older version than the head when another write landed in between. Such an edit still lands
-// unless the smallest scope enclosing it changed in between; then the caller reads again instead of writing over
-// text it never saw.
-void local_node::impl::check_observed(const node_request& in, const std::vector<std::string>& prior) {
-    if (in.action == "apply")
-        check_observed_edits(in, in.edits, in.expected, prior);
+auto local_node::impl::written_by(const std::string& event, const std::string& session) -> bool {
+    if (session.empty())
+        return false;
+    const auto member = coordination("receipt-session:" + event);
+    return member && member->at("id").text() == session;
 }
 
-void local_node::impl::check_observed_edits(const node_request& in, std::span<const edit> edits, const std::vector<std::string>& observed_heads,
-                                            const std::vector<std::string>& prior) {
-    // Whole-file changes join as recorded conflicts instead; only text edits have a scope to go stale.
-    if (prior == observed_heads || std::ranges::none_of(edits, [](const auto& edit) { return edit.kind == nodes::edit_kind::edit; }))
+auto local_node::impl::readings(const node_request& in, const std::string& file) -> std::vector<session_reading> {
+    if (in.session.empty())
+        return {{.heads = in.expected, .whole = true}};
+    std::vector<session_reading> out;
+    statement stored{*db, "SELECT revision,first,last,whole FROM session_observations WHERE session=?1 AND file=?2"};
+    stored.text(1, in.session);
+    stored.text(2, file);
+    while (stored.next())
+        out.push_back({.heads = selected_heads(stored.data(0)), .first = stored.number(1), .last = stored.number(2), .whole = stored.number(3) != 0});
+    if (out.empty())
+        out.push_back({.heads = in.expected, .whole = true});
+    return out;
+}
+
+// An apply edits text its handle read. Inside the smallest scope enclosing each edit, every difference between what the handle read
+// and the head must come from the handle's own writes; a whole-file write needs the same of the whole file. Otherwise the handle reads
+// again instead of writing over text it never saw. Text a handle never read, and every edit of a sessionless apply, counts as read at
+// the frontier the edit was made against; a sessionless whole-file write is checked as the edits it becomes. Whole files are checked before writes become
+// edits, text after scope locks, so a held scope reports its holder first.
+void local_node::impl::check_read_set(const node_request& in, const std::vector<std::string>& prior, read_check part) {
+    if (in.action != "apply")
         return;
-    auto current = source.projection(prior);
-    auto observed = source.projection(observed_heads);
+    const auto base = source.projection(in.expected);
+    const auto current = source.projection(prior);
+    std::map<std::string, bool, std::less<>> own;
+    const auto accepted = [&](const std::string& event) {
+        auto [found, fresh] = own.try_emplace(event);
+        if (fresh)
+            found->second = written_by(event, in.session);
+        return found->second;
+    };
+    // The file as a reading saw it, or nothing when it did not exist then.
+    const auto seen = [&](const session_reading& read, const std::string& file) -> std::shared_ptr<const source_file> {
+        const auto state = source.projection(read.heads);
+        if (!state->files.contains(file) && !state->hidden.contains(file))
+            return nullptr;
+        return source.materialize(file, read.heads);
+    };
+    const auto head_file = [&](const source_file& chosen) -> std::shared_ptr<const source_file> {
+        const auto now = current->files.find(chosen.id);
+        if (now == current->files.end() || !now->second->present)
+            return nullptr;
+        auto held = materialize(*current, *now->second);
+        return held ? held : now->second;
+    };
+    // The characters of `file` in `ranges` that `other` lacks.
+    const auto absent = [](const source_file& file, const source_file& other, std::span<const semantic::place> ranges) {
+        std::vector<fragment> out;
+        for (const auto [first, last] : missing_intervals(file, other))
+            for (const auto& range : ranges)
+                if (const auto begin = std::max(first, range.begin), end = std::min(last, range.end); begin < end)
+                    std::ranges::move(file.span(begin, end - begin), std::back_inserter(out));
+        return out;
+    };
     const auto references = scope_references();
     syntax_outlines outlines;
-    const auto head = revision_label(version(prior)), seen = revision_label(version(observed_heads));
-    for (const auto& edit : edits) {
-        if (edit.kind != nodes::edit_kind::edit)
-            continue;
-        const auto& chosen = selected_file(*observed, edit);
-        auto held = materialize(*observed, chosen);
-        const auto& file = held ? *held : chosen;
-        const auto begin = edit.offset, end = edit.offset + edit.count;
-        const auto outline = parsed_outline(file, outlines);
-        const auto scope = syntax::is_manifest(file.path) || (outline && text_in_import_prefix(file, outline->get(), edit))
-                               ? std::nullopt
-                               : scope_for_edit(file, edit, references, outlines);
-        const auto name = scope ? std::optional{scope->scope} : std::nullopt;
-        const auto what = name.value_or(file.path);
-        auto stale = [&](std::vector<source_excerpt> ranges) {
-            const auto observed_name = seen.empty() ? "the observed revision" : seen;
-            refuse_edit("stale_scope", what + " changed after " + observed_name + "; read it at " + head + " and retry", in, prior, std::move(ranges));
-        };
-        auto now = current->files.find(file.id);
-        if (now == current->files.end() || !now->second->present)
-            stale({{.range = {file.path}, .scope = name}});
-        auto updated = materialize(*current, *now->second);
-        const auto& target = updated ? *updated : *now->second;
-        auto fallback = [&](std::uint64_t first, std::uint64_t last) {
-            auto projected = project_interval(file, target, first, last);
-            return projected ? excerpt(target, std::move(*projected), name) : source_excerpt{.range = {target.path}, .scope = name};
-        };
-        // Without an enclosing scope only the replaced characters matter: the edit is stale when one of them is gone.
-        if (!scope) {
-            for (auto [from, to] : missing_intervals(file, target))
-                if (from < end && to > begin)
-                    stale({fallback(begin, end)});
-            continue;
-        }
-        auto was = lock_range(*scope, *observed, outlines), now_range = lock_range(*scope, *current, outlines);
-        if (!was || !now_range || !same_extent(file, *was, target, *now_range)) {
-            std::vector<source_excerpt> ranges;
-            if (now_range)
-                for (const auto& range : now_range->ranges)
-                    ranges.push_back(excerpt(target, range, name));
-            if (ranges.empty())
-                ranges.push_back(was ? fallback(was->scope.begin, was->scope.end) : fallback(begin, end));
-            stale(std::move(ranges));
-        }
-    }
-}
-
-void local_node::impl::resolve_observed_edits(node_request& in, const std::vector<std::string>& prior) {
-    std::map<std::string, std::vector<std::string>, std::less<>> frontiers;
-    std::vector<std::string> parents;
+    const auto head = revision_label(version(prior));
     for (const auto& edit : in.edits) {
-        if (edit.observed_revision.empty()) {
-            if (edit.kind != edit_kind::create && edit.kind != edit_kind::binary_create)
-                fail("observation_required", "read " + edit.path + " before editing it");
-            parents.insert(parents.end(), in.expected.begin(), in.expected.end());
+        const bool whole_write = edit.kind == edit_kind::write || edit.kind == edit_kind::binary;
+        if (whole_write ? part != read_check::files || in.session.empty() : (part != read_check::text || edit.kind != edit_kind::edit))
+            continue;
+        const auto& chosen = selected_file(*base, edit);
+        const auto now = head_file(chosen);
+        if (!now)
+            refuse_edit("stale_scope", edit.path + " is gone; read the current revision " + head, in, prior, {{.range = {edit.path}}});
+        const auto& target = *now;
+        const auto candidates = readings(in, chosen.id);
+        if (whole_write) {
+            // A whole read supersedes the reads before it, so every remaining read must still hold.
+            if (!std::ranges::all_of(candidates,
+                                     [&](const auto& read) { return std::ranges::all_of(source.file_writers(chosen.id, read.heads, prior), accepted); }))
+                refuse_edit("stale_scope", edit.path + " changed after this handle read it; read it at " + head + " and retry", in, prior,
+                            {target.kind == content::kind::text ? excerpt(target, {target.path, 0, target.size()}) : source_excerpt{.range = {target.path}}});
             continue;
         }
-        auto [found, inserted] = frontiers.try_emplace(edit.observed_revision);
-        if (inserted) {
-            found->second = selected_heads(edit.observed_revision);
-            parents.insert(parents.end(), found->second.begin(), found->second.end());
+        auto held = materialize(*base, chosen);
+        const auto& file = held ? *held : chosen;
+        if (edit.offset > file.size() || edit.count > file.size() - edit.offset)
+            fail(nodes::code::invalid_record, "edit exceeds its source");
+        // Where the edit lands at the head: the characters it replaces, all still in place, or the point after the character before it.
+        const auto projected = [&]() -> std::optional<semantic::place> {
+            if (edit.count) {
+                const auto first = target.position(file.at(edit.offset));
+                if (!first || edit.count > target.size() - *first || target.span(*first, edit.count) != file.span(edit.offset, edit.count))
+                    return std::nullopt;
+                return semantic::place{target.path, *first, *first + edit.count};
+            }
+            if (!edit.offset)
+                return semantic::place{target.path, 0, 0};
+            if (const auto before = target.position(file.at(edit.offset - 1)))
+                return semantic::place{target.path, *before + 1, *before + 1};
+            return project_interval(file, target, edit.offset, edit.offset);
+        }();
+        if (!projected) {
+            // A replaced character is gone: name the scope around where it was.
+            const auto near = project_interval(file, target, edit.offset, edit.offset + edit.count);
+            const auto around =
+                near ? scope_for_edit(target, {.kind = edit_kind::edit, .path = target.path, .offset = near->begin, .count = near->end - near->begin},
+                                      references, outlines)
+                     : std::nullopt;
+            const auto extent = around ? lock_range(*around, *current, outlines) : std::nullopt;
+            std::vector<source_excerpt> shown;
+            for (const auto& range : extent ? extent->ranges : std::vector<semantic::place>{})
+                shown.push_back(excerpt(target, range, around->scope));
+            if (shown.empty())
+                shown.push_back({.range = {target.path}});
+            refuse_edit("stale_scope", (around ? around->scope : edit.path) + " changed where this edit applies; read it at " + head + " and retry", in, prior,
+                        std::move(shown));
         }
-    }
-    in.expected = source.frontier(std::move(parents));
-    const auto joined = source.projection(in.expected);
-    const auto current = source.projection(prior);
-    statement observed{*db, "SELECT 1 FROM session_observations WHERE session=?1 AND file=?2 AND revision=?3 AND path=?4 "
-                            "AND ((?5=1 AND first<=?6 AND last>=?7) OR whole=1) LIMIT 1"};
-    for (auto [index, edit] : in.edits | std::views::enumerate) {
-        if (edit.observed_revision.empty())
+        const nodes::edit moved{.kind = edit_kind::edit, .path = target.path, .offset = projected->begin, .count = projected->end - projected->begin};
+        const auto outline = parsed_outline(target, outlines);
+        const auto scope = syntax::is_manifest(target.path) || (outline && text_in_import_prefix(target, outline->get(), moved))
+                               ? std::nullopt
+                               : scope_for_edit(target, moved, references, outlines);
+        // Without an enclosing scope only the replaced characters matter, and an insertion converges with any other.
+        std::vector<semantic::place> ranges;
+        if (edit.count)
+            ranges.push_back(*projected);
+        if (scope)
+            if (auto extent = lock_range(*scope, *current, outlines))
+                ranges = std::move(extent->ranges);
+        if (ranges.empty())
             continue;
-        const bool range_edit = edit.kind == edit_kind::edit;
-        const auto& observed_path = edit.observed_path.empty() ? edit.path : edit.observed_path;
-        observed.reset();
-        observed.text(1, in.session);
-        observed.text(2, edit.document);
-        observed.text(3, edit.observed_revision);
-        observed.text(4, observed_path);
-        observed.number(5, range_edit);
-        observed.number(6, edit.offset);
-        observed.number(7, edit.offset + edit.count);
-        if (!observed.next())
-            fail("observation_required", "read the target range of " + edit.path);
-        const auto& base = frontiers.at(edit.observed_revision);
-        const auto before = source.projection(base);
-        const auto& was = before->path(observed_path);
-        const auto latest = current->files.find(edit.document);
-        const auto mapped = joined->files.find(edit.document);
-        const auto visible = current->paths.find(edit.path);
-        auto stale = [&] {
-            source_excerpt current_source{.range = {edit.path}};
-            if (latest != current->files.end() && latest->second->present) {
-                auto updated = materialize(*current, *latest->second);
-                const auto& target = updated ? *updated : *latest->second;
-                current_source.range.path = target.path;
-                if (target.kind == "text") {
-                    if (!range_edit)
-                        current_source = excerpt(target, {target.path, 0, target.size()});
-                    else if (auto observed_file = source.materialize(was.id, base)) {
-                        const auto start = std::min(edit.offset, observed_file->size());
-                        const auto end = start + std::min(edit.count, observed_file->size() - start);
-                        if (auto range = project_interval(*observed_file, target, start, end))
-                            current_source = excerpt(target, std::move(*range));
+        // A read that showed any of the checked text holds the handle to all of it, as the smallest enclosing scope is the unit the handle
+        // answers for. Which text it showed is told by character, not by mapping offsets: a character it had, or the gap a character
+        // inserted since fills. Every change another handle made to the checked text after such a read must be shown, character by
+        // character, by a later read of the handle. The frontier the edit was matched at holds all of it, so text no read showed must not
+        // have changed since the match; it never stands as a later read, since the handle never saw what the gateway matched.
+        struct shown_read {
+            const session_reading& read;
+            std::shared_ptr<const source_file> file;
+            bool witness = true;
+            auto shows(std::uint64_t at) const -> bool { return read.whole || (read.first <= at && at < read.last); }
+            // The gap before the character at `at` shows with that character, or at the end of the file with a read reaching it.
+            auto shows_gap(std::uint64_t at) const -> bool { return shows(at) || (at == file->size() && read.last == at && read.first <= at); }
+        };
+        std::vector<shown_read> reads;
+        for (const auto& read : candidates)
+            if (auto before = seen(read, chosen.id); before && before->kind == content::kind::text)
+                reads.push_back({read, std::move(before)});
+        const session_reading matched{.heads = in.expected, .whole = true};
+        reads.push_back({matched, held ? held : std::make_shared<const source_file>(chosen), false});
+        const auto single = [](std::vector<fragment> pieces) {
+            std::vector<fragment> out;
+            for (const auto& piece : pieces)
+                for (std::uint64_t i = 0; i < piece.count; ++i)
+                    out.push_back({piece.run, piece.first + i, 1});
+            return out;
+        };
+        const auto explained = std::ranges::all_of(reads, [&](const shown_read& reading) {
+            const auto& before = *reading.file;
+            // Where a character of the head that `file` lacks would stand in `file`: after the nearest character before it that `file`
+            // has. Characters come in head order, so the gap of the one before is reused.
+            std::map<std::uint64_t, std::uint64_t> gaps;
+            const auto gap = [&](std::uint64_t at) {
+                std::uint64_t place = 0;
+                for (auto q = at; q-- > 0;) {
+                    if (const auto known = gaps.find(q); known != gaps.end()) {
+                        place = known->second;
+                        break;
+                    }
+                    if (const auto found = before.position(target.at(q))) {
+                        place = *found + 1;
+                        break;
                     }
                 }
+                return place;
+            };
+            // Characters the head has that the read lacked, and characters the read had inside the checked text that the head lost.
+            std::vector<semantic::place> earlier;
+            for (const auto& range : ranges)
+                if (auto mapped = inner_interval(target, before, range))
+                    earlier.push_back(std::move(*mapped));
+            const auto added = single(absent(target, before, ranges)), removed = single(absent(before, target, earlier));
+            bool held_text = std::ranges::any_of(ranges, [&](const semantic::place& range) {
+                for (auto at = range.begin; at < range.end; ++at)
+                    if (const auto was = before.position(target.at(at)); was && reading.shows(*was))
+                        return true;
+                return false;
+            });
+            for (const auto& piece : added)
+                if (const auto now = target.position({piece.run, piece.first})) {
+                    gaps[*now] = gap(*now);
+                    held_text = held_text || reading.shows_gap(gaps[*now]);
+                }
+            for (const auto& piece : removed)
+                if (const auto was = before.position({piece.run, piece.first}))
+                    held_text = held_text || reading.shows(*was);
+            if (!held_text)
+                return true;
+            const auto added_changes = source.foreign_changes(chosen.id, reading.read.heads, prior, added, accepted);
+            for (std::size_t i = 0; i < added.size(); ++i) {
+                const element at{added[i].run, added[i].first};
+                if (added_changes[i].empty())
+                    continue;
+                if (!std::ranges::any_of(reads, [&](const shown_read& later) {
+                        const auto there = later.file->position(at);
+                        return later.witness && source.includes(later.read.heads, added_changes[i]) && there && later.shows(*there);
+                    }))
+                    return false;
             }
-            refuse_edit("stale_scope", "the observed source changed in " + edit.path + "; review the returned revision", in, prior,
-                        {std::move(current_source)});
-        };
-        if (was.id != edit.document || latest == current->files.end() || !latest->second->present || mapped == joined->files.end() ||
-            !mapped->second->present || visible == current->paths.end() || visible->second->size() != 1 || !visible->second->contains(edit.document))
-            stale();
-        if (!range_edit) {
-            if (was.digest != latest->second->digest || was.path != latest->second->path || was.executable != latest->second->executable)
-                stale();
-            edit.document.clear();
-            continue;
-        }
-        check_observed_edits(in, std::span{in.edits}.subspan(static_cast<std::size_t>(index), 1), base, prior);
-        if (base != in.expected) {
-            auto file = source.materialize(was.id, base);
-            auto target = source.materialize(was.id, in.expected);
-            if (edit.offset > file->size() || edit.count > file->size() - edit.offset)
-                fail(nodes::code::invalid_record, "edit exceeds its observed source");
-            const auto first = edit.count     ? target->position(file->at(edit.offset))
-                               : !edit.offset ? std::optional<std::uint64_t>{0}
-                                              : target->position(file->at(edit.offset - 1));
-            if (!first)
-                stale();
-            const auto offset = *first + (!edit.count && edit.offset ? 1 : 0);
-            if (offset > target->size() || edit.count > target->size() - offset || file->span(edit.offset, edit.count) != target->span(offset, edit.count))
-                stale();
-            edit.offset = offset;
+            const auto removed_changes = source.foreign_changes(chosen.id, reading.read.heads, prior, removed, accepted);
+            for (std::size_t i = 0; i < removed.size(); ++i) {
+                const element at{removed[i].run, removed[i].first};
+                const auto was = before.position(at);
+                if (removed_changes[i].empty() || !was)
+                    continue;
+                if (!std::ranges::any_of(reads, [&](const shown_read& later) {
+                        if (!later.witness || !source.includes(later.read.heads, removed_changes[i]))
+                            return false;
+                        const auto place = inner_interval(before, *later.file, {before.path, *was, *was + 1});
+                        return place && place->begin == place->end && later.shows_gap(place->begin);
+                    }))
+                    return false;
+            }
+            return true;
+        });
+        if (!explained) {
+            const auto name = scope ? std::optional{scope->scope} : std::nullopt;
+            std::vector<source_excerpt> shown;
+            for (const auto& range : ranges)
+                shown.push_back(excerpt(target, range, name));
+            refuse_edit("stale_scope", name.value_or(target.path) + " changed after this handle read it; read it at " + head + " and retry", in, prior,
+                        std::move(shown));
         }
     }
 }

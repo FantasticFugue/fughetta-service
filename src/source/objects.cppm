@@ -57,8 +57,6 @@ auto request_body(const node_request& in, const std::string& project) -> value {
                                       {"document", e.document},
                                       {"executable", e.executable},
                                       {"kind", std::string{json::enum_spelling(e.kind)}},
-                                      {"observed_path", e.observed_path},
-                                      {"observed_revision", e.observed_revision},
                                       {"offset", e.offset},
                                       {"path", e.path},
                                       {"target", e.target},
@@ -559,7 +557,7 @@ auto local_node::impl::object_ids(std::string_view kind) const -> std::vector<st
     return ids;
 }
 
-void local_node::impl::write_blob(const std::string& digest, std::string_view kind, std::uint64_t raw_bytes, std::uint64_t scalars, std::string_view data) {
+void local_node::impl::write_blob(const std::string& digest, content::kind kind, std::uint64_t raw_bytes, std::uint64_t scalars, std::string_view data) {
     if (digest_of(data) != digest)
         fail(nodes::code::storage_failure, "content payload digest differs");
     const auto chunked = chunked_payload(data);

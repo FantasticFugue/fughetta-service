@@ -1411,7 +1411,7 @@ declared members and lookup edges. Reopened namespaces, nested blocks and
 unbraced branches retain separate regions. Lookup edges target published
 declaration IDs for using declarations/directives, enum imports, base classes
 and implicit namespace/enum lookup; the language provider performs exact name
-resolution. Source locations in the result can be opened with `source_read`.
+resolution. Source locations in the result can be opened with `read`.
 
 Use `action: "relations"` with `relations: ["calls", "overrides", "aliases"]`,
 `direction: "outgoing" | "incoming" | "both"` and `depth` to traverse a selected
@@ -1920,7 +1920,7 @@ left by an interrupted deletion.
 
 Execution never writes source. To commit a formatter or generator's output,
 read the generated files from the operation's `exports` and write them with
-`source_edit`.
+`write`.
 
 The Console exposes component-specific editors. Local executable versions,
 behavioral acceptance, and remaining deployment limits are recorded once in the
@@ -1946,7 +1946,7 @@ with the original operation ID recovers the selection even after a channel moves
 `references` lists the current names; `reference_history` lists their append-only
 change records and accepts a `name` to select one reference. Both page by numeric `after` sequence and `limit`, with
 `truncated` indicating more results. Names are scoped to the project.
-Version inputs for `source_read`, `source_diff`, and `execute`
+Version inputs for `source_diff` and `execute`
 accept `@name` or a bare checkpoint name. Execution resolves a channel once before
 scheduling its fixed source input. Internal source snapshots are local derived
 state: `identity` reports their digest as `state_snapshot` and their coverage as
@@ -1954,17 +1954,13 @@ state: `identity` reports their digest as `state_snapshot` and their coverage as
 instead of trusting them.
 
 MCP replies carry one text block for the model and a `structuredContent`
-object for clients. Source reads number the displayed lines, and revision
+object for clients. `read` numbers each line as `N<tab>text`, and revision
 comparisons show a unified text diff when the changed text fits the read limit.
-The structured source text preserves the original bytes. Use it for local
-delivery and use the original text when submitting replacements.
+Submit replacements to `edit` without the line numbers.
 
-`source_search` searches literal text in the selected revision. Set `regex: true`
-to match an RE2 expression within each source line. Both modes work with path,
-glob, and line filters. Set `export_all: true` to get the matching lines in a
-JSON artifact. The response gives the revision, selection, number of searched
-files, and match count. The artifact uses that same revision even when the
-project advances during the search.
+`grep` matches an RE2 expression against each line of the current project
+state. `path` narrows it to a directory, glob, file, line range or symbol. Over
+the response budget it returns match counts per file instead of the lines.
 
 An MCP `execute` call can return `running` with progress and fixed retry
 arguments. The scheduler keeps the job after the response. Pass those

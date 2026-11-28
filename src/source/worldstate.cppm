@@ -30,7 +30,7 @@ void local_node::impl::expand_writes(node_request& in) {
     std::map<std::string_view, std::size_t> counts;
     for (const auto& change : in.edits)
         ++counts[change.path];
-    std::map<std::string, std::shared_ptr<const source_state>, std::less<>> observed;
+    const auto observed = source.projection(in.expected);
     std::vector<edit> expanded;
     for (const auto& change : in.edits) {
         if (change.kind != edit_kind::write) {
@@ -39,14 +39,9 @@ void local_node::impl::expand_writes(node_request& in) {
         }
         if (counts.at(change.path) != 1)
             fail("invalid_argument", "write must be the only change to " + change.path + " in the batch");
-        auto [snapshot, inserted] = observed.try_emplace(change.observed_revision);
-        if (inserted) {
-            auto heads = change.observed_revision.empty() ? in.expected : selected_heads(change.observed_revision);
-            snapshot->second = source.projection(heads);
-        }
-        const auto& path = change.observed_path.empty() ? change.path : change.observed_path;
-        const auto& file = snapshot->second->path(path);
-        if (file.kind != "text")
+        const auto& path = change.path;
+        const auto& file = observed->path(path);
+        if (file.kind != content::kind::text)
             fail("invalid_argument", path + " is not a text file in the observed revision");
         for (const auto& range : difference::text_edits(file.content(), change.text)) {
             edit part = change;
@@ -247,11 +242,11 @@ auto local_node::impl::effects(const node_request& in, const std::vector<std::st
         else if (e.kind == nodes::edit_kind::mode)
             property(file.id, "mode", e.executable);
         else if (e.kind == nodes::edit_kind::binary) {
-            if (file.kind != "binary")
+            if (file.kind != content::kind::binary)
                 fail(nodes::code::invalid_record, "binary replacement requires a binary document");
             property(file.id, "binary", digest_of(unhex(e.text)));
         } else if (e.kind == nodes::edit_kind::edit) {
-            if (file.kind != "text")
+            if (file.kind != content::kind::text)
                 fail(nodes::code::invalid_record, "text edit requires a text document");
             const auto offset = e.offset, count = e.count;
             if (offset > file.size() || count > file.size() - offset)
@@ -318,16 +313,15 @@ auto local_node::impl::publish(const node_request& given) -> node_reply {
     else
         in.hold = false;
     const auto prior = head.value();
-    expand_writes(in);
-    if (std::ranges::any_of(in.edits, [](const auto& edit) { return !edit.observed_revision.empty(); }))
-        resolve_observed_edits(in, prior);
     if ((in.expected.empty() && !prior.empty()) || in.expected != source.frontier(in.expected) ||
         std::ranges::any_of(in.expected, [&](const auto& event) { return !source.includes(prior, event); }))
         fail("stale_frontier", "expected source frontier is not part of this project history");
+    check_read_set(in, prior, read_check::files);
+    expand_writes(in);
     if (in.action == "reverse" || in.action == "redo")
         in.target = resolve_contribution(in.target);
     check_scope_locks(in, prior);
-    check_observed(in, prior);
+    check_read_set(in, prior, read_check::text);
     check_contracts(in, prior);
     const auto result_id = blob(in.result);
     std::vector<std::string> required;
@@ -393,6 +387,11 @@ auto local_node::impl::publish(const node_request& given) -> node_reply {
     interrupt_at("before_commit");
     check_history_locks(in, prior, heads);
     hold_scopes(in, prior, heads, event);
+    // A handle has seen every file it creates.
+    if (in.action == "apply" && in.hold)
+        for (const auto& e : in.edits)
+            if (e.kind == nodes::edit_kind::create || e.kind == nodes::edit_kind::binary_create)
+                record_observation(in.session, version(heads), *projected, {.range = {e.path}, .whole = true});
     if (in.action == "apply") {
         out.reach = edit_reach(in, heads, event);
         if (out.reach == "declaration_touched" || out.reach == "ffi_boundary_touched")

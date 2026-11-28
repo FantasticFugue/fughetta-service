@@ -1865,7 +1865,7 @@ auto execute_all(services& s, mcp::call_context context, std::string project, st
     std::map<std::string, std::vector<std::reference_wrapper<diagnostic>>, std::less<>> diagnostics;
     std::set<std::string, std::less<>> paths;
     for (const auto& file : tree.files)
-        if (file.kind == "text")
+        if (file.kind == content::kind::text)
             paths.insert(file.path);
     for (auto& result : out.results)
         for (auto& finding : result.diagnostics) {

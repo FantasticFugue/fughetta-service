@@ -1435,7 +1435,7 @@ auto source_symbol_at_line(services& s, language_query::input& query, const std:
     auto source =
         co_await node_call(s, project_of(query), {.action = "read", .worldline = pinned.worldline, .revision = pinned.revision, .target = path}, actor, true);
     const auto file = std::ranges::find(source.files, path, &nodes::file_view::path);
-    if (file == source.files.end() || file->kind != "text")
+    if (file == source.files.end() || file->kind != content::kind::text)
         throw tool_error("invalid_argument", path + " is not a text file in the selected revision");
     const auto bytes = file->encoding == "hex" ? lines::unhex(file->text) : file->text;
     const source_positions positions{bytes};
@@ -1938,8 +1938,8 @@ auto query_symbol(services& s, mcp::call_context context, language_query::input 
     json::object follow;
     if (!export_all) {
         static constexpr std::array<std::string_view, 14> fields{
-            "version", "configuration", "action", "scope", "selector", "outputs", "include", "execution_receipts", "relations", "changes", "direction", "depth",
-            "from",    "to",
+            "version",   "configuration", "action",    "scope", "selector", "outputs", "include", "execution_receipts",
+            "relations", "changes",       "direction", "depth", "from",     "to",
         };
         auto data = json::to_value(query);
         follow = std::get<json::object>(std::move(data.get()));
@@ -2083,7 +2083,8 @@ struct symbol_relations
     static auto mcp_data(output out) -> json::value { return language_query::mcp_data(std::move(out)); }
     static auto run(services& s, mcp::call_context context, input in, mcp::notifier&, const worlds::actor& actor) -> coroutine::task<output> {
         auto& selection = in.selection.value();
-        auto query = std::move(selection).query(std::move(in.project.value()), std::move(in.handle.value()), in.action.value_or(decltype(in.action)::value_type{}).str());
+        auto query = std::move(selection).query(std::move(in.project.value()), std::move(in.handle.value()),
+                                                in.action.value_or(decltype(in.action)::value_type{}).str());
         query.relations = std::move(in.relations);
         query.direction = in.direction;
         query.depth = in.depth;
@@ -2110,7 +2111,8 @@ struct symbol_check
     static auto mcp_data(output out) -> json::value { return language_query::mcp_data(std::move(out)); }
     static auto run(services& s, mcp::call_context context, input in, mcp::notifier&, const worlds::actor& actor) -> coroutine::task<output> {
         auto& selection = in.selection.value();
-        auto query = std::move(selection).query(std::move(in.project.value()), std::move(in.handle.value()), in.action.value_or(decltype(in.action)::value_type{}).str());
+        auto query = std::move(selection).query(std::move(in.project.value()), std::move(in.handle.value()),
+                                                in.action.value_or(decltype(in.action)::value_type{}).str());
         query.from = std::move(in.from.value());
         query.to = std::move(in.to.value());
         if (in.changes) {

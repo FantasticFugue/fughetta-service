@@ -28,6 +28,569 @@ namespace {
 using namespace boost::ut;
 using namespace std::chrono_literals;
 using ctx = native::scheduler;
+template <class Run> auto refusal(Run run) -> coroutine::task<std::pair<std::string, std::string>> {
+    try {
+        co_await run();
+    } catch (const tools::tool_error& e) {
+        co_return std::pair{e.code, std::string{e.what()}};
+    }
+    co_return std::pair{std::string{}, std::string{}};
+}
+// read, grep, edit, write, move and remove on one handle.
+auto surface_test(tools::services& services, mcp::notifier& note, const worlds::actor& actor) -> coroutine::task<> {
+    namespace surface = tools::surface;
+    const std::string project = "surface";
+    const auto handle =
+        (co_await tools::node_call(services, project, {.action = "session_bind", .agent = std::string{"surface-agent"}}, actor)).coordination.get().session;
+    auto write = [&](std::string path, std::string text, std::string id) {
+        return surface::write::run(services, {},
+                                   {.project = project, .handle = handle, .operation_id = std::move(id), .path = std::move(path), .content = std::move(text)},
+                                   note, actor);
+    };
+    auto read = [&](std::string path) {
+        return surface::read::run(services, {}, {.project = project, .handle = handle, .path = std::move(path)}, note, actor);
+    };
+    auto edit = [&](std::string path, std::string from, std::string to, std::string id, std::optional<bool> every = std::nullopt) {
+        return surface::edit::run(services, {},
+                                  {.project = project,
+                                   .handle = handle,
+                                   .operation_id = std::move(id),
+                                   .path = std::move(path),
+                                   .old_string = std::move(from),
+                                   .new_string = std::move(to),
+                                   .replace_all = every},
+                                  note, actor);
+    };
+    auto grep = [&](std::string pattern, std::optional<std::string> path) {
+        return surface::grep::run(services, {}, {.project = project, .handle = handle, .pattern = std::move(pattern), .path = std::move(path)}, note, actor);
+    };
+
+    const auto created = co_await write("src/a.cpp", "int add(int a, int b) {\n    return a + b;\n}\nint twice(int a) {\n    return add(a, a);\n}\n", "w1");
+    expect(created.revision.starts_with('@')) << created.revision;
+    expect(created.changed == std::vector<std::string>{"src/a.cpp:1-6"}) << surface::write::present(created);
+    expect(created.syntax_errors.empty());
+
+    // The writer has seen the whole file it wrote.
+    const auto known = co_await read("src/a.cpp");
+    expect(known.unchanged_since == std::optional<std::string>{created.revision}) << surface::read::present(known);
+    const auto whole = co_await read("src/a.cpp:1-6");
+    expect(whole.text ==
+           std::optional<std::string>{"1\tint add(int a, int b) {\n2\t    return a + b;\n3\t}\n4\tint twice(int a) {\n5\t    return add(a, a);\n6\t}\n"})
+        << surface::read::present(whole);
+    const auto part = co_await read("src/a.cpp:4-5");
+    expect(part.text == std::optional<std::string>{"4\tint twice(int a) {\n5\t    return add(a, a);\n"}) << surface::read::present(part);
+    const auto symbol = co_await read("src/a.cpp#twice");
+    expect(symbol.text.value_or("").starts_with("4\tint twice")) << surface::read::present(symbol);
+    const auto listing = co_await read("src/");
+    expect(listing.entries == std::optional<std::vector<std::string>>{{"a.cpp"}}) << surface::read::present(listing);
+    const auto root = co_await read("");
+    expect(root.entries == std::optional<std::vector<std::string>>{{"src/"}}) << surface::read::present(root);
+    const auto globbed = co_await read("src/*.cpp");
+    expect(globbed.entries == std::optional<std::vector<std::string>>{{"src/a.cpp"}}) << surface::read::present(globbed);
+    const auto [missing_code, missing_text] = co_await refusal([&] { return read("src/b.cpp"); });
+    expect(missing_code == "not_found" && missing_text.contains("src/a.cpp")) << missing_code << missing_text;
+    const auto [symbol_code, symbol_text] = co_await refusal([&] { return read("src/a.cpp#thrice"); });
+    expect(symbol_code == "not_found") << symbol_code << symbol_text;
+    co_await write("over.cpp", "int f(int a) {\n    return a;\n}\ndouble f(double a) {\n    return a;\n}\n", "w0");
+    const auto [ambiguous, ambiguous_text] = co_await refusal([&] { return read("over.cpp#f"); });
+    expect(ambiguous == "ambiguous_symbol" && ambiguous_text.contains("over.cpp:1") && ambiguous_text.contains("over.cpp:4") &&
+           ambiguous_text.contains("int f(int a) {") && ambiguous_text.contains("double f(double a) {"))
+        << ambiguous << ambiguous_text;
+
+    const auto found = co_await grep("add\\(", std::nullopt);
+    expect(found.lines == std::optional<std::vector<std::string>>{{"src/a.cpp:1:int add(int a, int b) {", "src/a.cpp:5:    return add(a, a);"}})
+        << surface::grep::present(found);
+    const auto ranged = co_await grep("add", "src/a.cpp:4-6");
+    expect(ranged.matches == 1u) << surface::grep::present(ranged);
+    const auto nothing = co_await grep("add", "lib/");
+    expect(nothing.matches == 0u) << surface::grep::present(nothing);
+    // Over the match limit, one file's lines are counted once for the file.
+    std::string many;
+    for (int line = 0; line < 201; ++line)
+        many += "hit\n";
+    co_await write("many.txt", many, "w-many");
+    const auto counted = co_await grep("hit", "many.txt");
+    expect(!counted.lines && counted.files == 1u && counted.counts && counted.counts->size() == 1u && counted.counts->front().path == "many.txt" &&
+           counted.counts->front().matches == 201u && !counted.unlisted_files)
+        << surface::grep::present(counted);
+    // One matching line longer than the response budget is still counted for its file.
+    co_await write("long.txt", "needle " + std::string(300u << 10, 'a'), "w-long");
+    const auto long_line = co_await grep("needle", "long.txt");
+    expect(!long_line.lines && long_line.files == 1u && long_line.counts && long_line.counts->size() == 1u && long_line.counts->front().path == "long.txt" &&
+           long_line.counts->front().matches == 1u)
+        << surface::grep::present(long_line);
+    // A read whose budget ends inside a line leaves that line to the next read, unless the line alone fills the budget.
+    const auto whole_cut = co_await read("long.txt");
+    expect(whole_cut.cut_line == std::optional<std::uint64_t>{1} && !whole_cut.next)
+        << whole_cut.text.value_or("").size() << " next " << whole_cut.next.value_or("-") << " total " << whole_cut.total_lines.value_or(0);
+    co_await write("cut.txt", "short\n" + std::string(300u << 10, 'b') + "\ntail", "w-cut");
+    const auto first_part = co_await read("cut.txt");
+    expect(first_part.text == std::optional<std::string>{"1\tshort\n"} && first_part.next == std::optional<std::string>{"cut.txt:2-3"} && !first_part.cut_line)
+        << first_part.text.value_or("").size() << " next " << first_part.next.value_or("-") << " total " << first_part.total_lines.value_or(0);
+
+    const auto changed = co_await edit("src/a.cpp", "return a + b;", "return b + a;", "e1");
+    expect(changed.changed == std::vector<std::string>{"src/a.cpp:2"}) << surface::edit::present(changed);
+    expect(changed.reach.has_value());
+    const auto [no_match, no_match_text] = co_await refusal([&] { return edit("src/a.cpp", "return a - b;", "x", "e2"); });
+    expect(no_match == "no_match" && no_match_text.contains("return b + a;")) << no_match << no_match_text;
+    const auto [several, several_text] = co_await refusal([&] { return edit("src/a.cpp", "int a", "long a", "e3"); });
+    expect(several == "multiple_matches" && several_text.contains("src/a.cpp:1") && several_text.contains("src/a.cpp:4")) << several << several_text;
+    const auto scoped = co_await edit("src/a.cpp#twice", "int a", "long a", "e4");
+    expect(scoped.changed == std::vector<std::string>{"src/a.cpp:4"}) << surface::edit::present(scoped);
+    const auto every = co_await edit("src/a.cpp", "a", "x", "e5", true);
+    expect(every.replacements.value_or(0) > 2u) << surface::edit::present(every);
+    const auto [same, same_text] = co_await refusal([&] { return edit("src/a.cpp", "x", "x", "e6"); });
+    expect(same == "invalid_argument") << same << same_text;
+    const auto broken = co_await write("src/a.cpp", "int f( {\n", "w2");
+    expect(broken.syntax_errors == std::vector<std::uint64_t>{1}) << surface::write::present(broken);
+    // Syntax errors count lines as read does, a lone \r ending one.
+    const auto cr_broken = co_await write("src/a.cpp", "int ok;\rint x = ;\r", "w3");
+    expect(cr_broken.syntax_errors == std::vector<std::uint64_t>{2}) << surface::write::present(cr_broken);
+    co_await write("src/a.cpp", "int f(int x) { return x; }\rdouble f(double x) { return x; }\r", "w4");
+    const auto [cr_ambiguous, cr_candidates] = co_await refusal([&] { return edit("src/a.cpp#f", "x", "y", "e7"); });
+    expect(cr_ambiguous == "ambiguous_symbol" && cr_candidates.contains("src/a.cpp:2 double f")) << cr_candidates;
+    const auto [cr_twice, cr_lines] = co_await refusal([&] { return edit("src/a.cpp", "return x;", "return 0;", "e8"); });
+    expect(cr_twice == "multiple_matches" && cr_lines.contains("2")) << cr_lines;
+
+    // A second agent: its write locks the scope, and once it ends the first agent's older read is stale.
+    const auto seeder =
+        (co_await tools::node_call(services, project, {.action = "session_bind", .agent = std::string{"seed-agent"}}, actor)).coordination.get().session;
+    for (const auto& [path, text] : {std::pair{"src/b.cpp", "int one() {\n    return 1;\n}\nint two() {\n    return 2;\n}\n"}, std::pair{"notes.txt", "ab\n"}})
+        co_await surface::write::run(
+            services, {},
+            {.project = project, .handle = seeder, .operation_id = std::string{"seed "} + path, .path = std::string{path}, .content = std::string{text}}, note,
+            actor);
+    co_await tools::node_call(services, project, {.action = "session_close", .session = seeder}, actor);
+    co_await read("src/b.cpp");
+    const auto read_at = (co_await read("notes.txt")).revision;
+    const auto other =
+        (co_await tools::node_call(services, project, {.action = "session_bind", .agent = std::string{"other-agent"}}, actor)).coordination.get().session;
+    auto other_edit = [&](std::string path, std::string from, std::string to, std::string id) {
+        return surface::edit::run(services, {},
+                                  {.project = project,
+                                   .handle = other,
+                                   .operation_id = std::move(id),
+                                   .path = std::move(path),
+                                   .old_string = std::move(from),
+                                   .new_string = std::move(to)},
+                                  note, actor);
+    };
+    co_await other_edit("src/b.cpp", "return 1;", "return 10;", "o1");
+    auto insert = [&](std::string at, std::string text, std::string id, std::string by) -> coroutine::task<surface::files::change_output> {
+        surface::edit_input call{.path = std::string{"notes.txt"}};
+        call.project = project;
+        call.handle = std::move(by);
+        call.operation_id = std::move(id);
+        co_return co_await surface::files::apply(
+            services, {}, "edit/1", call, at,
+            {{.kind = tools::change_kind::make<"edit">(), .path = "notes.txt", .offset = std::uint64_t{1}, .count = std::uint64_t{0}, .text = std::move(text)}},
+            note, actor, "notes.txt");
+    };
+    co_await insert(read_at, "X", "o2", other);
+    const auto [held, held_text] = co_await refusal([&] { return edit("src/b.cpp", "return 10;", "return 11;", "e7"); });
+    expect(held == "scope_conflict" && held_text.contains("src/b.cpp#one")) << held << held_text;
+    // A refusal shows the conflicting region and the current revision, not the whole file.
+    try {
+        co_await edit("src/b.cpp", "return 10;", "return 12;", "e7b");
+    } catch (const tools::tool_error& e) {
+        expect(e.conflict_source && !e.conflict_source->version.empty());
+        for (const auto& range : e.conflict_source ? e.conflict_source->ranges : std::vector<nodes::source_excerpt>{})
+            expect(!range.text.value_or("").contains("int two()")) << range.text.value_or("");
+    }
+    const auto untouched = co_await edit("src/b.cpp", "return 2;", "return 20;", "e8");
+    expect(untouched.changed == std::vector<std::string>{"src/b.cpp:5"}) << surface::edit::present(untouched);
+    co_await tools::node_call(services, project, {.action = "session_close", .session = other}, actor);
+    const auto [stale, stale_text] = co_await refusal([&] { return edit("src/b.cpp", "return 10;", "return 11;", "e9"); });
+    expect(stale == "stale_scope") << stale << stale_text;
+    expect(stale_text.contains("src/b.cpp")) << stale_text;
+    // A handle's read of the whole file is stale now. Without a handle, a write goes stale outside a syntax scope only when a character it
+    // replaces is gone, and two insertions at one place overlap.
+    const auto [overlap, overlap_text] = co_await refusal([&] { return insert(read_at, "Y", "e10", ""); });
+    expect(overlap == "text_overlap") << overlap << overlap_text;
+
+    const auto moved = co_await surface::move::run(
+        services, {}, {.project = project, .handle = handle, .operation_id = std::string{"m1"}, .path = std::string{"src/"}, .to = std::string{"lib"}}, note,
+        actor);
+    expect(moved.files == std::optional<std::uint64_t>{2}) << surface::move::present(moved);
+    // The handle read src/b.cpp before the move; its read follows the file to lib/b.cpp, so an edit there starts from it.
+    const auto followed = co_await edit("lib/b.cpp#two", "return 20;", "return 22;", "e11");
+    expect(followed.changed == std::vector<std::string>{"lib/b.cpp:5"}) << surface::edit::present(followed);
+    const auto removed = co_await surface::remove::run(
+        services, {}, {.project = project, .handle = handle, .operation_id = std::string{"r1"}, .path = std::string{"lib/"}}, note, actor);
+    expect(removed.files == std::optional<std::uint64_t>{2}) << surface::remove::present(removed);
+    // The project root is a destination directory too.
+    co_await write("deep/root.txt", "top\n", "w-root");
+    const auto rooted = co_await surface::move::run(
+        services, {}, {.project = project, .handle = handle, .operation_id = std::string{"m2"}, .path = std::string{"deep/root.txt"}, .to = std::string{"./"}},
+        note, actor);
+    expect(rooted.files == std::optional<std::uint64_t>{1}) << surface::move::present(rooted);
+    // The handle wrote the file, and a move keeps its content, so a read finds nothing new.
+    const auto root_read = co_await read("root.txt");
+    expect(root_read.unchanged_since.has_value()) << surface::read::present(root_read);
+    const auto [gone, gone_text] = co_await refusal([&] { return read("lib/a.cpp"); });
+    expect(gone == "not_found") << gone << gone_text;
+    const auto [absent, absent_text] = co_await refusal([&] {
+        return surface::remove::run(services, {}, {.project = project, .handle = handle, .operation_id = std::string{"r2"}, .path = std::string{"lib/a.cpp"}},
+                                    note, actor);
+    });
+    expect(absent == "not_found") << absent << absent_text;
+    // Undoing the removal brings the files back with their content.
+    auto history = [&](std::string action, std::optional<std::string> target, std::optional<std::string> id) {
+        return tools::source_operations::run(
+            services, {}, {.project = project, .action = std::move(action), .session = handle, .operation_id = std::move(id), .target = std::move(target)},
+            note, actor);
+    };
+    const auto receipt = (co_await history("receipt", std::nullopt, std::string{"r1"})).receipt.value();
+    const auto head = (co_await tools::node_call(services, project, {.action = "head"}, actor, true)).version;
+    co_await tools::source_operations::run(
+        services, {}, {.project = project, .action = "reverse", .session = handle, .observed = head, .operation_id = std::string{"u1"}, .target = receipt},
+        note, actor);
+    const auto restored = co_await read("lib/b.cpp:5");
+    expect(restored.text == std::optional<std::string>{"5\t    return 22;\n"}) << surface::read::present(restored);
+
+    // A partial edit of plain text with a handle writes.
+    co_await read("notes.txt");
+    const auto plain = co_await edit("notes.txt", "b", "bc", "e12");
+    expect(plain.changed == std::vector<std::string>{"notes.txt:1"}) << surface::edit::present(plain);
+    // Undoing a write releases the scope it held: no lock is left behind for others. The handle holds both paths of the files it moved,
+    // so this runs on a file a closed handle wrote.
+    const auto author =
+        (co_await tools::node_call(services, project, {.action = "session_bind", .agent = std::string{"author-agent"}}, actor)).coordination.get().session;
+    co_await surface::write::run(services, {},
+                                 {.project = project,
+                                  .handle = author,
+                                  .operation_id = std::string{"s1"},
+                                  .path = std::string{"lib/d.cpp"},
+                                  .content = std::string{"int one() {\n    return 10;\n}\nint two() {\n    return 20;\n}\n"}},
+                                 note, actor);
+    co_await tools::node_call(services, project, {.action = "session_close", .session = author}, actor);
+    const auto undoer =
+        (co_await tools::node_call(services, project, {.action = "session_bind", .agent = std::string{"undo-agent"}}, actor)).coordination.get().session;
+    co_await surface::read::run(services, {}, {.project = project, .handle = undoer, .path = std::string{"lib/d.cpp"}}, note, actor);
+    co_await surface::edit::run(services, {},
+                                {.project = project,
+                                 .handle = undoer,
+                                 .operation_id = std::string{"x1"},
+                                 .path = std::string{"lib/d.cpp"},
+                                 .old_string = std::string{"return 10;"},
+                                 .new_string = std::string{"return 30;"}},
+                                note, actor);
+    const auto [locked, locked_text] = co_await refusal([&] { return edit("lib/d.cpp", "return 30;", "return 31;", "e13"); });
+    expect(locked == "scope_conflict") << locked << locked_text;
+    const auto written = (co_await tools::source_operations::run(
+                              services, {}, {.project = project, .action = "receipt", .session = undoer, .operation_id = std::string{"x1"}}, note, actor))
+                             .receipt.value();
+    const auto now = (co_await tools::node_call(services, project, {.action = "head"}, actor, true)).version;
+    co_await tools::source_operations::run(
+        services, {}, {.project = project, .action = "reverse", .session = undoer, .observed = now, .operation_id = std::string{"x2"}, .target = written}, note,
+        actor);
+    co_await read("lib/d.cpp");
+    const auto freed = co_await edit("lib/d.cpp", "return 10;", "return 11;", "e14");
+    expect(freed.changed == std::vector<std::string>{"lib/d.cpp:2"}) << surface::edit::present(freed);
+    // Undoing its own edit is the handle's own change: the text it brings back does not make its next edit stale.
+    const auto creator =
+        (co_await tools::node_call(services, project, {.action = "session_bind", .agent = std::string{"creator-agent"}}, actor)).coordination.get().session;
+    co_await surface::write::run(services, {},
+                                 {.project = project,
+                                  .handle = creator,
+                                  .operation_id = std::string{"c1"},
+                                  .path = std::string{"lib/e.cpp"},
+                                  .content = std::string{"int e() {\n    int x = 1;\n    return 1;\n}\n"}},
+                                 note, actor);
+    co_await tools::node_call(services, project, {.action = "session_close", .session = creator}, actor);
+    const auto reverter =
+        (co_await tools::node_call(services, project, {.action = "session_bind", .agent = std::string{"revert-agent"}}, actor)).coordination.get().session;
+    auto revert_edit = [&](std::string from, std::string to, std::string id) {
+        return surface::edit::run(services, {},
+                                  {.project = project,
+                                   .handle = reverter,
+                                   .operation_id = std::move(id),
+                                   .path = std::string{"lib/e.cpp"},
+                                   .old_string = std::move(from),
+                                   .new_string = std::move(to)},
+                                  note, actor);
+    };
+    co_await surface::read::run(services, {}, {.project = project, .handle = reverter, .path = std::string{"lib/e.cpp"}}, note, actor);
+    co_await revert_edit("return 1;", "return 2;", "v1");
+    co_await surface::read::run(services, {}, {.project = project, .handle = reverter, .path = std::string{"lib/e.cpp"}}, note, actor);
+    const auto reverted = (co_await tools::source_operations::run(
+                               services, {}, {.project = project, .action = "receipt", .session = reverter, .operation_id = std::string{"v1"}}, note, actor))
+                              .receipt.value();
+    const auto before_undo = (co_await tools::node_call(services, project, {.action = "head"}, actor, true)).version;
+    co_await tools::source_operations::run(
+        services, {},
+        {.project = project, .action = "reverse", .session = reverter, .observed = before_undo, .operation_id = std::string{"v2"}, .target = reverted}, note,
+        actor);
+    const auto after_undo = co_await revert_edit("int x = 1;", "int x = 3;", "v3");
+    expect(after_undo.changed == std::vector<std::string>{"lib/e.cpp:2"}) << surface::edit::present(after_undo);
+
+    // A refusal names the scope, its holder and the intent, and how to wait for it.
+    co_await surface::read::run(services, {}, {.project = project, .handle = undoer, .path = std::string{"lib/d.cpp"}}, note, actor);
+    const auto [busy, busy_text] = co_await refusal([&] {
+        return surface::edit::run(services, {},
+                                  {.project = project,
+                                   .handle = undoer,
+                                   .operation_id = std::string{"x3"},
+                                   .path = std::string{"lib/d.cpp"},
+                                   .old_string = std::string{"return 11;"},
+                                   .new_string = std::string{"return 12;"}},
+                                  note, actor);
+    });
+    expect(busy == "scope_conflict" && busy_text.contains("lib/d.cpp#one") && busy_text.contains(handle) && busy_text.contains("wait_for lib/d.cpp#one"))
+        << busy << busy_text;
+    // query reads locks without waiting: this handle's own, and those on a scope.
+    auto query = [&](std::string by, std::optional<std::string> path) {
+        return surface::query::run(services, {}, {.project = project, .handle = std::move(by), .path = std::move(path)}, note, actor);
+    };
+    const auto own = co_await query(handle, std::nullopt);
+    expect(std::ranges::contains(own.locks, std::string{"lib/d.cpp#one"}, &surface::locks::holder::scope)) << surface::query::present(own);
+    // A query on a path lists every holder, the asking handle too.
+    const auto held_here = co_await query(handle, std::string{"lib/d.cpp#one"});
+    expect(held_here.locks.size() == 1u && held_here.locks.front().handle == handle) << surface::query::present(held_here);
+    const auto seen = co_await query(undoer, std::string{"lib/d.cpp#one"});
+    expect(seen.locks.size() == 1u && seen.locks.front().handle == handle && seen.locks.front().since.has_value()) << surface::query::present(seen);
+    const auto lines_seen = co_await query(undoer, std::string{"lib/d.cpp:2"});
+    expect(lines_seen.locks.size() == 1u) << surface::query::present(lines_seen);
+    const auto [no_jobs, no_jobs_text] =
+        co_await refusal([&] { return surface::query::run(services, {}, {.project = project, .handle = undoer, .job = std::string{"7"}}, note, actor); });
+    expect(no_jobs == "not_implemented") << no_jobs << no_jobs_text;
+    auto wait = [&](std::string by, std::string path) {
+        return surface::wait_for::run(services, {}, {.project = project, .handle = std::move(by), .path = std::move(path)}, note, actor);
+    };
+    // Waiting on a scope nobody else holds answers at once with its content.
+    const auto mine = co_await wait(handle, "lib/d.cpp#one");
+    expect(mine.state == surface::wait_for::output::state_kind::not_locked && mine.content && mine.content->text.value_or("").contains("return 11;"))
+        << surface::wait_for::present(mine);
+    expect(surface::wait_for::present(mine).starts_with("@")) << surface::wait_for::present(mine);
+    // Two handles waiting on each other's scope both answer waiting at the service timeout, naming the holder.
+    co_await surface::write::run(services, {},
+                                 {.project = project,
+                                  .handle = undoer,
+                                  .operation_id = std::string{"x4"},
+                                  .path = std::string{"lib/c.cpp"},
+                                  .content = std::string{"int three() {\n    return 3;\n}\n"}},
+                                 note, actor);
+    coroutine::scope mutual;
+    std::optional<surface::wait_for::output> first_wait;
+    auto waiter = [&]() -> coroutine::task<> { first_wait = co_await wait(undoer, "lib/d.cpp#one"); };
+    mutual.spawn(waiter());
+    const auto second_wait = co_await wait(handle, "lib/c.cpp");
+    co_await mutual.join();
+    expect(first_wait && first_wait->state == surface::wait_for::output::state_kind::waiting && first_wait->locks.size() == 1u &&
+           first_wait->locks.front().handle == handle)
+        << (first_wait ? surface::wait_for::present(*first_wait) : std::string{});
+    expect(second_wait.state == surface::wait_for::output::state_kind::waiting && second_wait.locks.front().handle == undoer)
+        << surface::wait_for::present(second_wait);
+    // When the holder ends while another handle waits, the wait returns the released scope's current content.
+    coroutine::scope waiting;
+    std::optional<surface::wait_for::output> released;
+    auto wait_release = [&]() -> coroutine::task<> { released = co_await wait(handle, "lib/c.cpp"); };
+    waiting.spawn(wait_release());
+    // Let the wait see the lock before its holder ends.
+    co_await execution::schedule_after(services.workers.io_context().get_scheduler(services.core), std::chrono::milliseconds{500});
+    co_await tools::node_call(services, project, {.action = "session_close", .session = undoer}, actor);
+    co_await waiting.join();
+    expect(released && released->state == surface::wait_for::output::state_kind::released && released->content &&
+           released->content->text.value_or("").contains("return 3;"))
+        << (released ? surface::wait_for::present(*released) : std::string{});
+
+    // Another handle changes a file this one read: the next call, on any file, ends with a notice, given once.
+    tools::standard::bound box{services};
+    auto as = [&](std::string agent, std::string tool, json::object args) {
+        return box.call(tool, json::value{std::move(args)}, note, actor, {.project = project, .agent = std::move(agent)});
+    };
+    co_await as("notice-writer", "write", {{"path", "shared.txt"}, {"content", "one\n"}});
+    const auto first_read = co_await as("notice-reader", "read", {{"path", "shared.txt"}});
+    expect(!first_read.error && !first_read.text.contains("notice:")) << first_read.text;
+    const auto changed_by_other = co_await as("notice-writer", "edit", {{"path", "shared.txt"}, {"old_string", "one"}, {"new_string", "two"}});
+    expect(!changed_by_other.error) << changed_by_other.text;
+    const auto told = co_await as("notice-reader", "read", {{"path", "over.cpp"}});
+    expect(!told.error && told.text.contains("notice: shared.txt changed by")) << told.text;
+    const auto told_once = co_await as("notice-reader", "read", {{"path", "over.cpp:1"}});
+    expect(!told_once.text.contains("notice:")) << told_once.text;
+    // A writer that closes its handle still owes the notice for what it changed.
+    const auto reread = co_await as("notice-reader", "read", {{"path", "shared.txt"}});
+    expect(!reread.error) << reread.text;
+    const auto changed_again = co_await as("notice-writer", "edit", {{"path", "shared.txt"}, {"old_string", "two"}, {"new_string", "three"}});
+    expect(!changed_again.error) << changed_again.text;
+    const auto writer = (co_await tools::node_call(services, project, {.action = "session_bind", .agent = tools::agent_key(actor, "notice-writer")}, actor))
+                            .coordination.get()
+                            .session;
+    co_await tools::node_call(services, project, {.action = "session_close", .session = writer}, actor);
+    const auto told_after_close = co_await as("notice-reader", "read", {{"path", "over.cpp"}});
+    expect(told_after_close.text.contains("notice: shared.txt changed by " + writer)) << told_after_close.text;
+    // Removing a file another handle read tells that handle, and the removed path stays held, open to query.
+    co_await as("notice-remover", "write", {{"path", "gone.txt"}, {"content", "bye\n"}});
+    co_await as("notice-reader", "read", {{"path", "gone.txt"}});
+    const auto removal = co_await as("notice-remover", "remove", {{"path", "gone.txt"}});
+    expect(!removal.error) << removal.text;
+    const auto told_removed = co_await as("notice-reader", "read", {{"path", "over.cpp"}});
+    expect(told_removed.text.contains("notice: gone.txt")) << told_removed.text;
+    const auto held_gone = co_await as("notice-reader", "query", {{"path", "gone.txt"}});
+    expect(!held_gone.error && held_gone.text.contains("held by")) << held_gone.text;
+    // A read of one scope does not stand in for another: after another handle changes f, a read of g alone leaves an edit
+    // inside f checked against the revision f was read at.
+    co_await as("range-writer", "write",
+                {{"path", "ranges.cpp"}, {"content", "int f() {\n    int a = 1;\n    int b = 2;\n    return a + b;\n}\nint g() {\n    return 0;\n}\n"}});
+    co_await as("range-reader", "read", {{"path", "ranges.cpp#f"}});
+    const auto changed_f = co_await as("range-writer", "edit", {{"path", "ranges.cpp"}, {"old_string", "int b = 2;"}, {"new_string", "int b = 3;"}});
+    expect(!changed_f.error) << changed_f.text;
+    const auto range_writer =
+        (co_await tools::node_call(services, project, {.action = "session_bind", .agent = tools::agent_key(actor, "range-writer")}, actor))
+            .coordination.get()
+            .session;
+    co_await tools::node_call(services, project, {.action = "session_close", .session = range_writer}, actor);
+    co_await as("range-reader", "read", {{"path", "ranges.cpp#g"}});
+    // The edit inside g, the part read at the current revision, starts from it, and shows the handle g again, not f.
+    const auto current = co_await as("range-reader", "edit", {{"path", "ranges.cpp"}, {"old_string", "return 0;"}, {"new_string", "return 5;"}});
+    expect(!current.error) << current.text;
+    const auto behind = co_await as("range-reader", "edit", {{"path", "ranges.cpp"}, {"old_string", "int a = 1;"}, {"new_string", "int a = 4;"}});
+    expect(behind.error && behind.text.contains("stale_scope")) << behind.text;
+    // replace_all over parts read at different revisions does not start from the newer one.
+    co_await as("spread-writer", "write", {{"path", "spread.cpp"}, {"content", "int f() {\n    int b = 2;\n    return 0;\n}\nint g() {\n    return 0;\n}\n"}});
+    co_await as("spread-reader", "read", {{"path", "spread.cpp#f"}});
+    const auto changed_spread = co_await as("spread-writer", "edit", {{"path", "spread.cpp"}, {"old_string", "int b = 2;"}, {"new_string", "int b = 3;"}});
+    expect(!changed_spread.error) << changed_spread.text;
+    const auto spread_writer =
+        (co_await tools::node_call(services, project, {.action = "session_bind", .agent = tools::agent_key(actor, "spread-writer")}, actor))
+            .coordination.get()
+            .session;
+    co_await tools::node_call(services, project, {.action = "session_close", .session = spread_writer}, actor);
+    co_await as("spread-reader", "read", {{"path", "spread.cpp#g"}});
+    const auto spread =
+        co_await as("spread-reader", "edit", {{"path", "spread.cpp"}, {"old_string", "return 0;"}, {"new_string", "return 7;"}, {"replace_all", true}});
+    expect(spread.error && spread.text.contains("stale_scope")) << spread.text;
+    // Reading parts of a file does not stand for reading all of it: a whole write over a part another handle changed after the
+    // first read is stale, however recent the last read.
+    co_await as("part-writer", "write", {{"path", "parts.txt"}, {"content", "abc\ndef\n"}});
+    co_await as("part-reader", "read", {{"path", "parts.txt:1"}});
+    const auto changed_part = co_await as("part-writer", "edit", {{"path", "parts.txt"}, {"old_string", "abc"}, {"new_string", "XYZ"}});
+    expect(!changed_part.error) << changed_part.text;
+    const auto part_writer = (co_await tools::node_call(services, project, {.action = "session_bind", .agent = tools::agent_key(actor, "part-writer")}, actor))
+                                 .coordination.get()
+                                 .session;
+    co_await tools::node_call(services, project, {.action = "session_close", .session = part_writer}, actor);
+    co_await as("part-reader", "read", {{"path", "parts.txt:2"}});
+    const auto overwrite = co_await as("part-reader", "write", {{"path", "parts.txt"}, {"content", ""}});
+    expect(overwrite.error && overwrite.text.contains("stale_scope")) << overwrite.text;
+    // Lines grep shows a handle count as read.
+    co_await as("grep-writer", "write", {{"path", "grepped.cpp"}, {"content", "int f() {\n    int a = 1;\n    int b = 2;\n    return a + b;\n}\n"}});
+    const auto grep_shown = co_await as("grep-reader", "grep", {{"pattern", "int a"}, {"path", "grepped.cpp"}});
+    expect(!grep_shown.error && grep_shown.text.contains("grepped.cpp:2:")) << grep_shown.text;
+    const auto changed_grepped = co_await as("grep-writer", "edit", {{"path", "grepped.cpp"}, {"old_string", "int b = 2;"}, {"new_string", "int b = 3;"}});
+    expect(!changed_grepped.error) << changed_grepped.text;
+    const auto grep_writer = (co_await tools::node_call(services, project, {.action = "session_bind", .agent = tools::agent_key(actor, "grep-writer")}, actor))
+                                 .coordination.get()
+                                 .session;
+    co_await tools::node_call(services, project, {.action = "session_close", .session = grep_writer}, actor);
+    const auto grepped = co_await as("grep-reader", "edit", {{"path", "grepped.cpp"}, {"old_string", "int a = 1;"}, {"new_string", "int a = 4;"}});
+    expect(grepped.error && grepped.text.contains("stale_scope")) << grepped.text;
+    // An edit reaching past the part read is still checked against that read.
+    co_await as("wide-writer", "write", {{"path", "wide.cpp"}, {"content", "int f() {\n    int x = 1;\n    return x;\n}\n"}});
+    co_await as("wide-reader", "read", {{"path", "wide.cpp:3"}});
+    const auto changed_wide = co_await as("wide-writer", "edit", {{"path", "wide.cpp"}, {"old_string", "int x = 1;"}, {"new_string", "int x = 2;"}});
+    expect(!changed_wide.error) << changed_wide.text;
+    const auto wide_writer = (co_await tools::node_call(services, project, {.action = "session_bind", .agent = tools::agent_key(actor, "wide-writer")}, actor))
+                                 .coordination.get()
+                                 .session;
+    co_await tools::node_call(services, project, {.action = "session_close", .session = wide_writer}, actor);
+    const auto widened = co_await as("wide-reader", "edit", {{"path", "wide.cpp"}, {"old_string", "return x;\n}"}, {"new_string", "return x + 1;\n}"}});
+    expect(widened.error && widened.text.contains("stale_scope")) << widened.text;
+    // replace_all with shifted indentation replaces every place, however many.
+    std::string indented;
+    for (int i = 0; i < 9; ++i)
+        indented += "    foo();\n";
+    co_await as("indent-writer", "write", {{"path", "indented.txt"}, {"content", indented}});
+    const auto shifted = co_await as("indent-writer", "edit",
+                                     {{"path", "indented.txt"}, {"old_string", "        foo();"}, {"new_string", "        bar();"}, {"replace_all", true}});
+    expect(!shifted.error) << shifted.text;
+    const auto many_read = co_await as("indent-writer", "read", {{"path", "indented.txt"}});
+    expect(!many_read.text.contains("foo")) << many_read.text;
+    co_await as("indent-writer", "write", {{"path", "pairs.txt"}, {"content", "  foo();\n  foo();\n  foo();\n"}});
+    const auto paired = co_await as("indent-writer", "edit",
+                                    {{"path", "pairs.txt"}, {"old_string", "    foo();\n    foo();\n"}, {"new_string", "    bar();\n"}, {"replace_all", true}});
+    expect(!paired.error) << paired.text;
+    const auto pairs_read = co_await as("pairs-reader", "read", {{"path", "pairs.txt"}});
+    const auto first_foo = pairs_read.text.find("foo();");
+    expect(pairs_read.text.contains("bar();") && first_foo != std::string::npos && pairs_read.text.find("foo();", first_foo + 1) == std::string::npos)
+        << pairs_read.text;
+    // A later read of part of a scope does not stand for the rest of it: what another handle changed elsewhere stays unseen.
+    co_await as("reread-writer", "write", {{"path", "reread.cpp"}, {"content", "int f() {\n    int a = 1;\n    int b = 2;\n    return a + b;\n}\n"}});
+    co_await as("reread-reader", "read", {{"path", "reread.cpp"}});
+    const auto changed_reread = co_await as("reread-writer", "edit", {{"path", "reread.cpp"}, {"old_string", "int b = 2;"}, {"new_string", "int b = 3;"}});
+    expect(!changed_reread.error) << changed_reread.text;
+    const auto reread_writer =
+        (co_await tools::node_call(services, project, {.action = "session_bind", .agent = tools::agent_key(actor, "reread-writer")}, actor))
+            .coordination.get()
+            .session;
+    co_await tools::node_call(services, project, {.action = "session_close", .session = reread_writer}, actor);
+    co_await as("reread-reader", "read", {{"path", "reread.cpp:2"}});
+    const auto partly = co_await as("reread-reader", "edit", {{"path", "reread.cpp"}, {"old_string", "int a = 1;"}, {"new_string", "int a = 4;"}});
+    expect(partly.error && partly.text.contains("stale_scope")) << partly.text;
+    // Reading the changed line too shows the handle everything it lacked.
+    co_await as("reread-reader", "read", {{"path", "reread.cpp:3"}});
+    const auto caught_up = co_await as("reread-reader", "edit", {{"path", "reread.cpp"}, {"old_string", "int a = 1;"}, {"new_string", "int a = 4;"}});
+    expect(!caught_up.error) << caught_up.text;
+    // A read still holds text another handle replaced entirely.
+    co_await as("swap-writer", "write", {{"path", "swap.txt"}, {"content", "abc\ndef\n"}});
+    co_await as("swap-reader", "read", {{"path", "swap.txt:2"}});
+    const auto swapped = co_await as("swap-writer", "edit", {{"path", "swap.txt"}, {"old_string", "def"}, {"new_string", "XYZ"}});
+    expect(!swapped.error) << swapped.text;
+    const auto swap_writer = (co_await tools::node_call(services, project, {.action = "session_bind", .agent = tools::agent_key(actor, "swap-writer")}, actor))
+                                 .coordination.get()
+                                 .session;
+    co_await tools::node_call(services, project, {.action = "session_close", .session = swap_writer}, actor);
+    const auto swap = co_await as("swap-reader", "edit", {{"path", "swap.txt"}, {"old_string", "XYZ"}, {"new_string", "123"}});
+    expect(swap.error && swap.text.contains("stale_scope")) << swap.text;
+    // Search and line reads end lines at a lone carriage return alike.
+    co_await as("cr-writer", "write", {{"path", "cr.txt"}, {"content", "abc\rdef\r"}});
+    const auto cr_found = co_await as("cr-reader", "grep", {{"pattern", "def"}, {"path", "cr.txt"}});
+    expect(!cr_found.error && cr_found.text.contains("2")) << cr_found.text;
+    const auto cr_line = co_await as("cr-reader", "read", {{"path", "cr.txt:2"}});
+    expect(cr_line.text.contains("2\tdef") && !cr_line.text.contains("abc")) << cr_line.text;
+    // A read that ends where removed text stood did not show the removal.
+    co_await as("gap-writer", "write", {{"path", "gap.cpp"}, {"content", "int f(int x) {\n++x;\nreturn x;\n}\n"}});
+    co_await as("gap-reader", "read", {{"path", "gap.cpp"}});
+    const auto gap_removed = co_await as("gap-writer", "edit", {{"path", "gap.cpp"}, {"old_string", "++x;"}, {"new_string", "x;"}});
+    expect(!gap_removed.error) << gap_removed.text;
+    const auto gap_writer = (co_await tools::node_call(services, project, {.action = "session_bind", .agent = tools::agent_key(actor, "gap-writer")}, actor))
+                                .coordination.get()
+                                .session;
+    co_await tools::node_call(services, project, {.action = "session_close", .session = gap_writer}, actor);
+    co_await as("gap-reader", "read", {{"path", "gap.cpp:1"}});
+    const auto gap = co_await as("gap-reader", "edit", {{"path", "gap.cpp"}, {"old_string", "return x;"}, {"new_string", "return x + 1;"}});
+    expect(gap.error && gap.text.contains("stale_scope")) << gap.text;
+    // A read that ends where the replaced text begins did not show it.
+    co_await as("edge-writer", "write", {{"path", "edge.txt"}, {"content", "abc\ndef\n"}});
+    co_await as("edge-reader", "read", {{"path", "edge.txt:1"}});
+    const auto changed_edge = co_await as("edge-writer", "edit", {{"path", "edge.txt"}, {"old_string", "def"}, {"new_string", "deF"}});
+    expect(!changed_edge.error) << changed_edge.text;
+    const auto edge_writer = (co_await tools::node_call(services, project, {.action = "session_bind", .agent = tools::agent_key(actor, "edge-writer")}, actor))
+                                 .coordination.get()
+                                 .session;
+    co_await tools::node_call(services, project, {.action = "session_close", .session = edge_writer}, actor);
+    const auto edge = co_await as("edge-reader", "edit", {{"path", "edge.txt"}, {"old_string", "deF"}, {"new_string", "dEF"}});
+    expect(!edge.error) << edge.text;
+    // A wait on a scope its holder then removes keeps watching where the scope was, and ends when the holder does.
+    // It removes the file's only scope, so the file has no named scope left.
+    co_await as("scope-holder", "write", {{"path", "scoped.cpp"}, {"content", "int drop() {\n    return 1;\n}\n"}});
+    coroutine::scope watching;
+    std::optional<mcp::tool_outcome> watched;
+    auto watch = [&]() -> coroutine::task<> { watched = co_await as("scope-waiter", "wait_for", {{"path", "scoped.cpp#drop"}}); };
+    watching.spawn(watch());
+    // The test's wait gives up after a second; the first look happens well inside it.
+    co_await execution::schedule_after(services.workers.io_context().get_scheduler(services.core), std::chrono::milliseconds{250});
+    const auto dropped = co_await as("scope-holder", "edit", {{"path", "scoped.cpp"}, {"old_string", "int drop() {\n    return 1;\n}\n"}, {"new_string", ""}});
+    expect(!dropped.error) << dropped.text;
+    // Let the wait look at least once while the scope is gone.
+    co_await execution::schedule_after(services.workers.io_context().get_scheduler(services.core), std::chrono::milliseconds{250});
+    const auto holder = (co_await tools::node_call(services, project, {.action = "session_bind", .agent = tools::agent_key(actor, "scope-holder")}, actor))
+                            .coordination.get()
+                            .session;
+    co_await tools::node_call(services, project, {.action = "session_close", .session = holder}, actor);
+    co_await watching.join();
+    expect(watched && !watched->error && watched->text.contains("released")) << (watched ? watched->text : std::string{});
+}
 auto observed_test(tools::services& services, mcp::notifier& note, const worlds::actor& actor) -> coroutine::task<> {
     const std::string project = "observe";
     const auto initial = co_await tools::selected(services, project, "main", "", actor);
@@ -158,12 +721,11 @@ auto published_calls(tools::services& services, mcp::notifier& note, const world
     const auto from = co_await publish("int callee() { return 1; }\n\nint caller() { return callee(); }\n", "first-call-site", "public", false);
     const auto to = co_await publish("\n\nint callee() { return 2; }\n\nint caller() { return callee(); }\n", "shift-call-site", "private", true);
     tools::standard::bound query{services};
-    const auto edges = co_await query.call("symbol_relations",
-                                           json::object{{"configuration", configuration},
-                                                        {"action", "relations"},
-                                                        {"version", to},
-                                                        {"scope", json::object{{"files", json::array{path, "analysis.c"}}}}},
-                                           note, actor, {.project = project});
+    const auto edges = co_await query.call(
+        "symbol_relations",
+        json::object{
+            {"configuration", configuration}, {"action", "relations"}, {"version", to}, {"scope", json::object{{"files", json::array{path, "analysis.c"}}}}},
+        note, actor, {.project = project});
     test::require(!edges.error && edges.data.has_value(), edges.text);
     const auto publication = edges.data->to_object().value();
     const auto coverage = json::from_value<semantic::coverage>(publication.get("coverage").value()).value();
@@ -171,9 +733,8 @@ auto published_calls(tools::services& services, mcp::notifier& note, const world
            coverage.available.front().files == std::vector<std::string>{path, "analysis.c"})
         << edges.text << json::write(coverage);
     const auto impact = co_await query.call(
-        "symbol_check",
-        json::object{{"configuration", configuration}, {"action", "impact"}, {"from", from}, {"to", to}, {"direction", "incoming"}}, note, actor,
-        {.project = project});
+        "symbol_check", json::object{{"configuration", configuration}, {"action", "impact"}, {"from", from}, {"to", to}, {"direction", "incoming"}}, note,
+        actor, {.project = project});
     expect(!impact.error && impact.text.contains("caller → callee (call-site.c:3)") && impact.text.contains("caller → callee (call-site.c:5)")) << impact.text;
     co_await fixture::remove_file(services, {.project = project, .path = path, .operation_id = "cleanup-call-site"}, note, actor);
 }
@@ -250,6 +811,8 @@ static constexpr auto cases = [] {
         test::scratch tmp{"source"};
         config::document configuration;
         configuration.limits.max_file_bytes = 16777216;
+        // wait_for answers waiting after one second.
+        configuration.limits.wait_seconds = 1;
         auto& project = configuration.projects["app"];
         project.ignore = {".git"};
         project.build_configurations["Dev"] = fixture::cmake("build/dev", "cc");
@@ -257,6 +820,7 @@ static constexpr auto cases = [] {
             fixture::commands({"python", "-c", "import sys; from pathlib import Path; sys.stdout.buffer.write(Path('src/message.txt').read_bytes())"});
         project.default_configurations = {"print"};
         configuration.projects["tiny"] = {};
+        configuration.projects["surface"] = {};
         configuration.projects["full"] = {};
         auto observed = fixture::commands(
             {"python", "-c", "pass"}, {},
@@ -307,6 +871,7 @@ static constexpr auto cases = [] {
                 while (!router.workers(0).holds({}))
                     co_await execution::schedule_after(io, 1ms);
                 co_await observed_test(services, note, tester);
+                co_await surface_test(services, note, tester);
                 auto line = [&](tools::source_operations::input in) -> coroutine::task<tools::source_operations::output> {
                     if (in.action.value() == "restore" && !in.project.value()) {
                         auto document = *config.current(0);
@@ -1029,15 +1594,21 @@ while True:
                     diagnostic_query.action = semantic::tool_action::make<"diagnostics">();
                     const auto before_lock = co_await tools::language_query::query(services, diagnostic_query, tester);
                     // A write by a bound handle holds the declaration it lands in; diagnostics at the pinned revision name that holder.
-                    const auto handle = (co_await services.files.node(services.core, "app", {.action = "session_bind", .agent = "diagnostic-writer"}, tester, false))
-                                            .coordination.get()
-                                            .session;
-                    co_await tools::source_read::run(services, {}, {.project = "app", .handle = handle, .path = std::string{"analysis.c"}}, note, tester);
-                    const auto held = co_await tools::source_edit::run(
-                        services, {}, {.project = "app", .handle = handle, .operation_id = "diagnostic-scope", .path = "analysis.c", .old_text = "int probe()", .new_text = "int probe(void)"},
-                        note, tester);
+                    const auto handle =
+                        (co_await services.files.node(services.core, "app", {.action = "session_bind", .agent = "diagnostic-writer"}, tester, false))
+                            .coordination.get()
+                            .session;
+                    co_await tools::surface::read::run(services, {}, {.project = "app", .handle = handle, .path = "analysis.c"}, note, tester);
+                    const auto held = co_await tools::surface::edit::run(services, {},
+                                                                         {.project = "app",
+                                                                          .handle = handle,
+                                                                          .operation_id = "diagnostic-scope",
+                                                                          .path = "analysis.c",
+                                                                          .old_string = "int probe()",
+                                                                          .new_string = "int probe(void)"},
+                                                                         note, tester);
                     const auto locked = co_await tools::language_query::query(services, diagnostic_query, tester);
-                    expect(held.handle == handle && locked.version == prepared.revision && !before_lock.diagnostics.empty() &&
+                    expect(locked.version == prepared.revision && !before_lock.diagnostics.empty() &&
                            locked.diagnostics.size() == before_lock.diagnostics.size() &&
                            std::ranges::equal(before_lock.diagnostics, locked.diagnostics, {}, &semantic::records::diagnostic::message,
                                               &semantic::records::diagnostic::message) &&
@@ -1047,7 +1618,8 @@ while True:
                                                           diagnostic.location.lock->path == "analysis.c";
                                                }))
                         << json::write(std::tie(held, before_lock.diagnostics, locked.diagnostics, locked.version, prepared.revision));
-                    co_await services.files.node(services.core, "app", {.action = "session_close", .session = handle, .end_reason = "completed"}, tester, false);
+                    co_await services.files.node(services.core, "app", {.action = "session_close", .session = handle, .end_reason = "completed"}, tester,
+                                                 false);
                     auto allowed = config.current(0);
                     auto denied = *allowed;
                     denied.limits.builds_per_hour = 0;
@@ -1125,12 +1697,12 @@ while True:
                     const auto grouped = co_await query_tools.call("symbol_check",
                                                                    json::object{
 
-                                                                                {"version", *batch.version.value()},
-                                                                                {"configuratio"
-                                                                                 "n",
-                                                                                 "Batched"},
-                                                                                {"action", "diagnostic"
-                                                                                           "s"}},
+                                                                       {"version", *batch.version.value()},
+                                                                       {"configuratio"
+                                                                        "n",
+                                                                        "Batched"},
+                                                                       {"action", "diagnostic"
+                                                                                  "s"}},
                                                                    note, tester, {.project = "app"});
                     test::require(!grouped.error && grouped.data.has_value(), grouped.text);
                     const auto response_size = [](const mcp::tool_outcome& result) {
@@ -1150,12 +1722,12 @@ while True:
                     auto delivered = co_await query_tools.call("symbol_inspect",
                                                                json::object{
 
-                                                                            {"version", *batch.version.value()},
-                                                                            {"configuratio"
-                                                                             "n",
-                                                                             "Batched"},
-                                                                            {"action", "symbols"},
-                                                                            {"export_all", true}},
+                                                                   {"version", *batch.version.value()},
+                                                                   {"configuratio"
+                                                                    "n",
+                                                                    "Batched"},
+                                                                   {"action", "symbols"},
+                                                                   {"export_all", true}},
                                                                note, tester, {.project = "app"});
                     test::require(!delivered.error && delivered.data.has_value(), delivered.text);
                     const auto summary = delivered.data->to_object().value();
@@ -1177,32 +1749,11 @@ while True:
                                                                    "extra-"
                                                                    "cleanup"},
                                                   note, tester);
-                    auto source_export = co_await query_tools.call("source_search",
-                                                                   json::object{
-
-                                                                                {"version", *batch.version.value()},
-                                                                                {"query", "int[[:space:"
-                                                                                          "]]+"},
-                                                                                {"regex", true},
-                                                                                {"glob", "analysis*."
-                                                                                         "c"},
-                                                                                {"export_all", true}},
-                                                                   note, tester, {.project = "app"});
-                    test::require(!source_export.error && source_export.data.has_value(), source_export.text);
-                    const auto source_summary = source_export.data->to_object().value();
-                    const auto source_artifact = json::from_value<tools::query_artifact>(source_summary.get("artifact").value()).value();
-                    const auto source_digest = source_artifact.download.substr(source_artifact.download.find_last_of('/') + 1);
-                    const auto source_stored = co_await registry.read_export(0, "app", {.digest = source_digest});
-                    const auto& source_bytes = source_stored.parts.at(0).bytes;
-                    const auto source_details =
-                        json::read<json::object>(std::string_view{reinterpret_cast<const char*>(source_bytes.data()), source_bytes.size()}).value();
-                    const auto source_items = json::from_value<std::vector<nodes::search_match>>(source_details.get("items").value()).value();
-                    expect(source_artifact.rows == 2u && source_details.get("version").value().to_string().value() == *batch.version.value() &&
-                           source_details.get("files").value().to_int64().value() == 2 && source_items.size() == 2u &&
-                           source_items.front().path == "analysis-extra."
-                                                        "c" &&
-                           source_items.back().path == "analysis.c")
-                        << source_export.text;
+                    // grep reads the current state: a regular expression over the files a glob selects.
+                    const auto source_matches = co_await query_tools.call("grep", json::object{{"pattern", "int[[:space:]]+"}, {"path", "analysis*.c"}}, note,
+                                                                          tester, {.project = "app"});
+                    expect(!source_matches.error && source_matches.text.contains("analysis.c:") && !source_matches.text.contains("analysis-extra.c"))
+                        << source_matches.text;
                     const auto long_line = co_await fixture::write_file(services,
                                                                         {.project = "app",
                                                                          .path = "long."
@@ -1215,10 +1766,35 @@ while True:
                     auto search_limits = *before_budget;
                     search_limits.limits.read_max_bytes = response_budget;
                     config.set(0, std::make_shared<const config::document>(std::move(search_limits)));
-                    const auto long_match = co_await query_tools.call(
-                        "source_search", json::object{{"version", long_line.version}, {"glob", "long.txt"}, {"query", "xx"}}, note, tester, {.project = "app"});
+                    const auto long_match =
+                        co_await query_tools.call("grep", json::object{{"path", "long.txt"}, {"pattern", "xx"}}, note, tester, {.project = "app"});
                     test::require(!long_match.error && long_match.data.has_value(), long_match.text);
-                    expect(long_match.data->to_object()->get("overview")->to_bool() == true && response_size(long_match) <= response_budget);
+                    // A matching line longer than the budget answers with counts per file.
+                    expect(long_match.data->to_object()->get("counts").has_value() && response_size(long_match) <= response_budget) << long_match.text;
+                    // A read the budget ends inside a line ending in a lone \r leaves that line to the next read.
+                    co_await fixture::write_file(services,
+                                                 {.project = "app",
+                                                  .path = "cr-long.txt",
+                                                  .content = std::string(5000, 'a') + "\r" + std::string(5000, 'b') + "\rcc",
+                                                  .operation_id = "cr-long"},
+                                                 note, tester);
+                    const auto cr_first = co_await query_tools.call("read", json::object{{"path", "cr-long.txt"}}, note, tester, {.project = "app"});
+                    expect(!cr_first.error && cr_first.text.contains("aaaa") && !cr_first.text.contains("bbbb") && cr_first.text.contains("cr-long.txt:2"))
+                        << cr_first.text.substr(0, 200);
+                    expect(response_size(cr_first) <= response_budget) << response_size(cr_first);
+                    // A whole line ending in a lone \r that fits is shown whole.
+                    co_await fixture::write_file(services,
+                                                 {.project = "app",
+                                                  .path = "cr-lines.txt",
+                                                  .content = std::string(3000, 'a') + "\r" + std::string(3000, 'b') + "\rcc",
+                                                  .operation_id = "cr-lines"},
+                                                 note, tester);
+                    const auto cr_whole = co_await query_tools.call("read", json::object{{"path", "cr-lines.txt"}}, note, tester, {.project = "app"});
+                    expect(!cr_whole.error && !cr_whole.text.contains("bbbb") && !cr_whole.text.contains("longer than the read budget") &&
+                           cr_whole.text.contains("cr-lines.txt:2-3") && response_size(cr_whole) <= response_budget)
+                        << cr_whole.text.substr(cr_whole.text.size() - std::min<std::size_t>(cr_whole.text.size(), 200));
+                    co_await fixture::remove_file(services, {.project = "app", .path = "cr-lines.txt", .operation_id = "cr-lines-cleanup"}, note, tester);
+                    co_await fixture::remove_file(services, {.project = "app", .path = "cr-long.txt", .operation_id = "cr-long-cleanup"}, note, tester);
                     config.set(0, before_budget);
                     co_await fixture::remove_file(services,
                                                   {.project = "app",
@@ -1243,8 +1819,8 @@ while True:
                     config.set(0, roomy);
                 }
                 tools::standard::bound box{services};
-                auto malformed = co_await box.call(
-                    "execute", json::read<json::value>(R"({"operation":"build","fresh":"not-a-boolean"})").value(), note, tester, {.project = "app"});
+                auto malformed = co_await box.call("execute", json::read<json::value>(R"({"operation":"build","fresh":"not-a-boolean"})").value(), note, tester,
+                                                   {.project = "app"});
                 expect(malformed.error && malformed.text.starts_with("error "
                                                                      "invalid_argument:"))
                     << malformed.text;
@@ -1415,8 +1991,9 @@ while True:
                               "the binary edit must "
                               "describe the resulting "
                               "file");
-                expect(described_binary.changes->front().after->kind == "binary" && !described_binary.changes->front().after->text) << "a contribution never "
-                                                                                                                                       "holds binary content";
+                expect(described_binary.changes->front().after->kind == content::kind::binary && !described_binary.changes->front().after->text)
+                    << "a contribution never "
+                       "holds binary content";
                 co_await fixture::remove_file(services, {.project = "app", .path = "blob.dat", .operation_id = "binary-gone"}, note, tester);
                 // Restore a packaged revision
                 // as the first contribution in

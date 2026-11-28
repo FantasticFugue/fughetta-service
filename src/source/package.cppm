@@ -13,7 +13,8 @@ export namespace package {
 inline constexpr int format = 1;
 
 struct file {
-    std::string path, digest, kind;
+    std::string path, digest;
+    content::kind kind = content::kind::text;
     std::uint64_t size = 0;
     bool executable = false;
 };
@@ -115,7 +116,7 @@ inline auto examine(const std::filesystem::path& root) -> manifest {
     std::set<std::string, std::less<>> paths, directories;
     for (auto& f : parsed->files) {
         content::checked_path(f.path);
-        if (!content::is_hash(f.digest) || (f.kind != "text" && f.kind != "binary"))
+        if (!content::is_hash(f.digest))
             nodes::fail(nodes::code::invalid_record, "the package manifest names a file it cannot hold");
         if (auto [at, fresh] = sizes.emplace(f.digest, f.size); !fresh && at->second != f.size)
             nodes::fail(nodes::code::invalid_record, "the package manifest gives one digest two sizes");
@@ -382,9 +383,9 @@ inline auto restore(nodes::local_node& node, const std::filesystem::path& root, 
                               .project_limit = in.project_limit};
     for (auto& f : kept.files) {
         auto& bytes = blobs.at(f.digest);
-        files.edits.push_back({.kind = f.kind == "text" ? nodes::edit_kind::create : nodes::edit_kind::binary_create,
+        files.edits.push_back({.kind = f.kind == content::kind::text ? nodes::edit_kind::create : nodes::edit_kind::binary_create,
                                .path = f.path,
-                               .text = f.kind == "text" ? bytes : nodes::hex(bytes),
+                               .text = f.kind == content::kind::text ? bytes : nodes::hex(bytes),
                                .executable = f.executable});
     }
     auto out = node.call(files);

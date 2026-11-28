@@ -221,15 +221,19 @@ struct coordinates {
     std::uint64_t line = 0, column = 0, end_line = 0, end_column = 0;
     auto operator<=>(const coordinates&) const = default;
 };
+// What a lock covers: a scope, a whole file, a path prefix, or a path that has no file yet or no longer has one.
+enum class lock_extent : std::uint8_t { scope, file, prefix, pending_path };
 struct scope_lock {
     std::string scope, session, note, path, version;
     std::uint64_t begin = 0, end = 0;
     bool valid = true;
-    std::string kind = "scope";
+    lock_extent kind = lock_extent::scope;
     std::optional<std::vector<place>> ranges{};
     std::uint64_t idle_seconds = 0;
     std::optional<std::string> status{};
     std::optional<std::uint64_t> observed_at{};
+    // The revision the holder took the lock at.
+    std::optional<std::string> since{};
     auto operator<=>(const scope_lock&) const = default;
 };
 struct locator {

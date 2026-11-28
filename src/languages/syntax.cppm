@@ -292,7 +292,7 @@ auto fsharp_reusable_comment(std::string_view text) -> bool {
     return text.starts_with("(*") ? !text.contains('@') && !text.contains('#') && !text.contains(':') : c_style_reusable_comment(text);
 }
 
-auto grammar_for(std::string_view path) -> const grammar* {
+auto grammar_for(std::string_view path) -> std::optional<std::reference_wrapper<const grammar>> {
     static constexpr std::string_view cpp_extensions[]{".c",   ".cc",  ".cpp", ".cxx", ".c++",  ".h",   ".hh",  ".hpp", ".hxx",
                                                        ".h++", ".ipp", ".tpp", ".inl", ".cppm", ".ixx", ".mpp", ".cu"};
     static constexpr scope_rule cpp_scopes[]{{"function_definition", "function", true},
@@ -457,10 +457,12 @@ auto grammar_for(std::string_view path) -> const grammar* {
     const auto name = path.substr(path.find_last_of('/') + 1);
     const auto dot = name.find_last_of('.');
     if (dot == std::string_view::npos)
-        return nullptr;
+        return std::nullopt;
     const auto extension = name.substr(dot);
     const auto found = std::ranges::find_if(grammars, [&](const auto& entry) { return std::ranges::contains(entry.extensions, extension); });
-    return found == std::end(grammars) ? nullptr : found;
+    if (found == std::end(grammars))
+        return std::nullopt;
+    return std::cref(*found);
 }
 
 auto next_reusable_comment(const grammar& config, cursor& walk, std::string_view text) -> TSNode {
@@ -563,7 +565,7 @@ export struct outline {
     }
 };
 
-export auto supports(std::string_view path) -> bool { return grammar_for(path) != nullptr; }
+export auto supports(std::string_view path) -> bool { return grammar_for(path).has_value(); }
 
 export auto is_manifest(std::string_view path) -> bool {
     static constexpr std::string_view manifests[]{"CMakeLists.txt", "Cargo.toml", "package.json", "pyproject.toml", "build.gradle", "build.gradle.kts"};
@@ -571,19 +573,19 @@ export auto is_manifest(std::string_view path) -> bool {
 }
 
 export auto tracks_directives(std::string_view path) -> bool {
-    const auto* config = grammar_for(path);
-    return config && config->directive_end;
+    const auto config = grammar_for(path);
+    return config && config->get().directive_end;
 }
 
 export class parsed_file {
     std::string_view text_;
-    const grammar* config_;
+    std::optional<std::reference_wrapper<const grammar>> config_;
     tree_ptr tree_;
 
 public:
     // The source text must outlive this snapshot.
     parsed_file(std::string_view path, std::string_view text)
-        : text_(text), config_(grammar_for(path)), tree_(config_ ? parse(*config_, text_) : tree_ptr{nullptr, ts_tree_delete}) {}
+        : text_(text), config_(grammar_for(path)), tree_(config_ ? parse(config_->get(), text_) : tree_ptr{nullptr, ts_tree_delete}) {}
 
     auto imports_only() const -> bool {
         if (!tree_)
@@ -596,7 +598,7 @@ public:
             const std::string_view type = ts_node_type(ts_node_named_child(root, i));
             if (import_node(type))
                 found = true;
-            else if (!std::ranges::contains(config_->comments, type))
+            else if (!std::ranges::contains(config_->get().comments, type))
                 return false;
         }
         return found;
@@ -605,10 +607,10 @@ public:
     auto analyze(bool include_scopes) const -> outline {
         outline result;
         if (!tree_) {
-            result.has_errors = config_ != nullptr;
+            result.has_errors = config_.has_value();
             return result;
         }
-        if (!include_scopes && !config_->directive_end)
+        if (!include_scopes && !config_->get().directive_end)
             return result;
         const auto root = ts_tree_root_node(tree_.get());
         result.has_errors = ts_node_has_error(root);
@@ -627,7 +629,7 @@ public:
             for (auto i = 0u; i < ts_node_named_child_count(root); ++i) {
                 const auto child = ts_node_named_child(root, i);
                 const std::string_view type = ts_node_type(child);
-                if (!import_prefix_node(*config_, type)) {
+                if (!import_prefix_node(config_->get(), type)) {
                     limit = ts_node_start_byte(child);
                     break;
                 }
@@ -642,27 +644,27 @@ public:
         for (cursor walk{root}; walk; walk.next()) {
             const auto node = walk.node();
             const std::string_view type = ts_node_type(node);
-            if (config_->directive_end) {
+            if (config_->get().directive_end) {
                 const auto begin = ts_node_start_byte(node);
-                const auto end = config_->directive_end(node, type);
+                const auto end = config_->get().directive_end(node, type);
                 if (begin < end)
                     result.directives.emplace_back(scalar_offset(begin), scalar_offset(end));
             }
             if (!include_scopes)
                 continue;
-            const auto rule = std::ranges::find(config_->scopes, type, &scope_rule::node_type);
-            if (rule == config_->scopes.end())
+            const auto rule = std::ranges::find(config_->get().scopes, type, &scope_rule::node_type);
+            if (rule == config_->get().scopes.end())
                 continue;
             TSNode body{};
             if (rule->function)
-                body = config_->function_body ? config_->function_body(node) : field(node, "body");
+                body = config_->get().function_body ? config_->get().function_body(node) : field(node, "body");
             const bool complete_body = !ts_node_is_null(body) && !ts_node_is_missing(body) && !ts_node_has_error(body) &&
-                                       (config_->body_type.empty() || std::string_view{ts_node_type(body)} == config_->body_type);
+                                       (config_->get().body_type.empty() || std::string_view{ts_node_type(body)} == config_->get().body_type);
             // A recovered declaration, such as one with a macro in its header, can still have a complete body.
             if (ts_node_has_error(node) && !complete_body)
                 continue;
             const bool cpp_declaration =
-                config_->scope_name == cpp_scope_name && (rule->kind == "declaration" || rule->kind == "alias" || rule->kind == "using");
+                config_->get().scope_name == cpp_scope_name && (rule->kind == "declaration" || rule->kind == "alias" || rule->kind == "using");
             if (cpp_declaration && !cpp_top_level(node))
                 continue;
             auto extent = node;
@@ -702,30 +704,30 @@ public:
                         emit(named_scope(name, text_));
                 }
             } else
-                emit(config_->scope_name ? config_->scope_name(node, *rule, text_) : named_scope(field(node, "name"), text_));
+                emit(config_->get().scope_name ? config_->get().scope_name(node, *rule, text_) : named_scope(field(node, "name"), text_));
         }
         return result;
     }
 
     auto comment_or_whitespace_only(const parsed_file& after) const -> bool {
-        if (!tree_ || !after.tree_ || config_ != after.config_)
+        if (!tree_ || !after.tree_ || std::addressof(config_->get()) != std::addressof(after.config_->get()))
             return false;
         const auto before_root = ts_tree_root_node(tree_.get());
         const auto after_root = ts_tree_root_node(after.tree_.get());
         if (ts_node_has_error(before_root) || ts_node_has_error(after_root))
             return false;
 
-        if (config_->reusable_comment) {
-            const auto sensitive = config_->comment_sensitive_sequence;
+        if (config_->get().reusable_comment) {
+            const auto sensitive = config_->get().comment_sensitive_sequence;
             if (!sensitive.empty() && (text_.contains(sensitive) || after.text_.contains(sensitive)))
                 return false;
-            return same_outside_comments(*config_, before_root, text_, after_root, after.text_);
+            return same_outside_comments(config_->get(), before_root, text_, after_root, after.text_);
         }
 
         cursor left{before_root}, right{after_root};
         for (;;) {
-            const auto a = next_token(*config_, left, text_);
-            const auto b = next_token(*config_, right, after.text_);
+            const auto a = next_token(config_->get(), left, text_);
+            const auto b = next_token(config_->get(), right, after.text_);
             if (a != b)
                 return false;
             if (!a)
@@ -733,4 +735,48 @@ public:
         }
     }
 };
+
+// Lines end at \n, \r\n or a lone \r. The byte after the first line break at or after `from`; none on the last line.
+export auto next_line(std::string_view text, std::size_t from) -> std::optional<std::size_t> {
+    const auto newline = text.find_first_of("\r\n", from);
+    if (newline == std::string_view::npos)
+        return std::nullopt;
+    return newline + 1 + (text[newline] == '\r' && newline + 1 < text.size() && text[newline + 1] == '\n');
+}
+
+// The line, from 1, holding the byte at `at`.
+export auto line_of(std::string_view text, std::size_t at) -> std::uint64_t {
+    std::uint64_t line = 1;
+    for (auto next = next_line(text, 0); next && *next <= at; next = next_line(text, *next))
+        ++line;
+    return line;
+}
+
+// The lines, from 1, where the parser met an error or a missing token, at most `most` of them. Empty for a file without a grammar.
+export auto error_lines(std::string_view path, std::string_view text, std::size_t most = 5) -> std::vector<std::uint64_t> {
+    std::vector<std::uint64_t> out;
+    const auto config = grammar_for(path);
+    if (!config)
+        return out;
+    const auto tree = parse(config->get(), text);
+    if (!tree)
+        return out;
+    std::vector<TSNode> pending{ts_tree_root_node(tree.get())};
+    while (!pending.empty() && out.size() < most) {
+        const auto node = pending.back();
+        pending.pop_back();
+        if (!ts_node_has_error(node))
+            continue;
+        if (ts_node_is_error(node) || ts_node_is_missing(node)) {
+            // Tree-sitter counts rows at \n alone; lines here end as everywhere else.
+            if (const auto line = line_of(text, ts_node_start_byte(node)); !std::ranges::contains(out, line))
+                out.push_back(line);
+            continue;
+        }
+        for (auto child = ts_node_child_count(node); child-- > 0;)
+            pending.push_back(ts_node_child(node, child));
+    }
+    std::ranges::sort(out);
+    return out;
+}
 } // namespace syntax

@@ -52,6 +52,7 @@ struct limits {
     std::optional<std::uint32_t> list_max_entries{};
     std::optional<std::uint32_t> search_max_matches{};
     std::optional<std::uint32_t> session_idle_seconds{};
+    std::optional<std::uint32_t> wait_seconds{};
 
     friend auto operator==(const limits&, const limits&) -> bool = default;
 };
@@ -208,6 +209,8 @@ struct effective_limits {
     std::uint32_t search_max_matches = 200;
     // An agent session and the scopes it holds end after this many seconds without a call.
     std::uint32_t session_idle_seconds = 1800;
+    // The longest one wait_for call blocks before it answers waiting, below every host's per-call timeout.
+    std::uint32_t wait_seconds = constants::wait_seconds;
 };
 
 struct effective_limits_run {
@@ -316,6 +319,8 @@ inline void apply(effective_limits& e, const limits& l) {
     over(e.list_max_entries, l.list_max_entries);
     over(e.search_max_matches, l.search_max_matches);
     over(e.session_idle_seconds, l.session_idle_seconds);
+    over(e.wait_seconds, l.wait_seconds);
+    e.wait_seconds = std::min(e.wait_seconds, constants::wait_seconds);
 }
 
 // Holds each limit of `e` within the one `ceiling` names, if it names it.
@@ -337,6 +342,7 @@ inline void cap(effective_limits& e, const limits& ceiling) {
     low(e.list_max_entries, ceiling.list_max_entries);
     low(e.search_max_matches, ceiling.search_max_matches);
     low(e.session_idle_seconds, ceiling.session_idle_seconds);
+    low(e.wait_seconds, ceiling.wait_seconds);
 }
 
 inline void apply(effective_limits_run& e, const run_limits& l) {
@@ -516,6 +522,12 @@ inline void validate_sdk_keys(const std::map<std::string, toolchain::sdk, std::l
 
 inline auto private_listener(net::ip::address address) -> bool;
 
+// A read budget below the minimum leaves no room for any line after the response's fixed fields.
+inline void validate(const limits& l, std::string_view where) {
+    if (l.read_max_bytes && *l.read_max_bytes < constants::read_minimum_bytes)
+        throw std::invalid_argument(std::format("{}.read_max_bytes must be at least {}", where, constants::read_minimum_bytes));
+}
+
 inline void validate(const document& d) {
     if (d.enrollment) {
 #if !defined(FUGHETTA_ENABLE_DEVICE_ENROLLMENT)
@@ -529,6 +541,9 @@ inline void validate(const document& d) {
             throw std::invalid_argument("device enrollment requires a locally administered instance");
 #endif
     }
+    validate(d.limits, "limits");
+    if (d.granted)
+        validate(*d.granted, "granted");
     allocation::distribute(d.runtime);
     validate_sdk_keys(d.sdk_manifests);
     if (d.server.storage.empty())
@@ -1037,6 +1052,7 @@ inline auto field_descriptions() -> const std::map<std::string, std::string, std
         {"list_max_entries", "Maximum directory entries returned; unsigned integer. Example: 2000."},
         {"search_max_matches", "Maximum search matches returned; unsigned integer. Example: 200."},
         {"session_idle_seconds", "Seconds without a call after which an agent session ends and releases its scopes; unsigned integer. Example: 1800."},
+        {"wait_seconds", "Seconds one wait_for call blocks before it answers waiting, at most 45; unsigned integer. Example: 45."},
         {"http_bind", "HTTP listen address. Example: 127.0.0.1."},
         {"http_port", "HTTP listen port, integer 0-65535. Example: 8080."},
         {"worker_bind", "Worker listen address. Example: 127.0.0.1."},

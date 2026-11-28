@@ -10,7 +10,12 @@ inline constexpr std::uint64_t scope_reference_limit = 16384;
 inline constexpr std::size_t scope_lock_limit = 1024;
 inline constexpr std::size_t session_limit = 1024;
 inline constexpr std::uint64_t session_idle_seconds = 1800;
+// Every agent host ends a tool call after 60 seconds; wait_for answers well before that.
+inline constexpr std::uint32_t wait_seconds = 45;
 inline constexpr std::uint64_t mcp_artifact_bytes = 64u << 10;
+// Room in a read response for everything but the shown lines, and the smallest read budget that still shows text after it.
+inline constexpr std::uint64_t read_reserve_bytes = 1024;
+inline constexpr std::uint64_t read_minimum_bytes = 4 * read_reserve_bytes;
 inline constexpr std::size_t dependency_manifest_bytes = 1u << 20;
 inline constexpr std::size_t dependency_manifest_entries = 4096;
 inline constexpr std::size_t dependency_request_bytes = 2u << 20;

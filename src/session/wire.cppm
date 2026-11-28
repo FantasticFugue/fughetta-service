@@ -9,14 +9,15 @@ template <class T> auto schema_code() -> std::uint32_t {
     auto schema = json::schema<T>();
     auto& root = std::get<json::object>(schema.get());
     root.erase(root.find("$schema"));
-    auto& definitions = std::get<json::object>(root.find("$defs")->second.get());
-    std::map<std::string, std::string, std::less<>> references;
-    // Number definitions in traversal order so C++ type spellings stay
-    // out of the wire fingerprint.
-    for (std::size_t i = 0; i < definitions.size(); ++i) {
-        auto id = std::to_string(i);
-        references.emplace("#/$defs/" + definitions[i].first, "#/$defs/" + id);
-        definitions[i].first = std::move(id);
+    std::map<std::string, std::string, std::less<>> references{{"#", "#"}};
+    // Number the definitions of recursive records in traversal order.
+    if (auto found = root.find("$defs"); found != root.end()) {
+        auto& definitions = std::get<json::object>(found->second.get());
+        for (std::size_t i = 0; i < definitions.size(); ++i) {
+            auto id = std::to_string(i);
+            references.emplace("#/$defs/" + definitions[i].first, "#/$defs/" + id);
+            definitions[i].first = std::move(id);
+        }
     }
     auto rewrite = [&](this auto&& self, json::value& value) -> void {
         if (auto* object = std::get_if<json::object>(&value.get())) {

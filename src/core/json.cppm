@@ -488,24 +488,8 @@ template <class T, class Policy, class Input> auto record(Input input) -> result
     }
 }
 
-template <auto Value> consteval auto enum_name() -> std::string_view {
-    constexpr std::string_view signature = __PRETTY_FUNCTION__;
-    constexpr auto begin = signature.find("Value = ") + 8;
-    constexpr auto value = signature.substr(begin, signature.rfind(']') - begin);
-    if constexpr (value.contains('('))
-        return {};
-    else
-        return value.substr(value.rfind("::") + 2);
-}
-template <class E, std::size_t... I> consteval auto enum_names(std::index_sequence<I...>) { return std::array{enum_name<static_cast<E>(I)>()...}; }
-template <class E> inline constexpr auto names = enum_names<E>(std::make_index_sequence<32>{});
-
-template <class E> auto enum_text(E item) -> std::string_view {
-    const auto index = static_cast<std::size_t>(item);
-    if (index >= names<E>.size() || names<E>[index].empty())
-        throw std::invalid_argument("unrecognized wire enum");
-    return names<E>[index];
-}
+template <class E> inline constexpr auto& names = meta::enum_names<E>;
+template <class E> auto enum_text(E item) -> std::string_view { return meta::name(item); }
 
 template <class T, class Policy, std::size_t I = 0, class Input> auto union_value(Input input) -> result<T> {
     if constexpr (I == std::variant_size_v<T>) {
@@ -864,11 +848,15 @@ template <class... Options, class T> auto to_value(const T& item) -> value {
 } // namespace json
 
 namespace json::detail {
-template <class T> inline constexpr char schema_type{};
+// A name unique to each record type, fixed at compile time.
+template <class T> consteval auto schema_key() -> std::string_view { return std::source_location::current().function_name(); }
 
+// Records are written in place; only a record that contains itself gets a named definition.
 struct definitions {
     json::object entries;
-    std::map<const char*, std::string> names;
+    std::map<std::string_view, std::string> names;
+    std::set<std::string_view> active;
+    std::optional<std::string_view> root{};
 };
 
 inline auto typed(std::string_view type) -> json::object { return {{"type", type}}; }
@@ -952,16 +940,27 @@ template <class T, class Policy> auto describe(definitions& out, bool root) -> j
     } else if constexpr (sequence<T>) {
         return {{"type", "array"}, {"items", describe<typename T::value_type, Policy>(out)}};
     } else {
+        constexpr auto key = schema_key<T>();
         if (root)
-            return describe_object<T, Policy>(out);
-        auto found = out.names.find(&schema_type<T>);
-        if (found == out.names.end()) {
-            // Allocate before descending so recursive records refer to the same definition.
-            auto name = "def." + std::to_string(out.names.size() + 1);
-            found = out.names.emplace(&schema_type<T>, std::move(name)).first;
-            out.entries.insert(found->second, describe_object<T, Policy>(out));
+            out.root = key;
+        if (out.active.contains(key)) {
+            if (key == out.root)
+                return {{"$ref", "#"}};
+            auto found = out.names.try_emplace(key, "def." + std::to_string(out.names.size() + 1)).first;
+            return {{"$ref", "#/$defs/" + found->second}};
         }
-        return {{"$ref", "#/$defs/" + found->second}};
+        if (auto found = out.names.find(key); found != out.names.end())
+            return {{"$ref", "#/$defs/" + found->second}};
+        out.active.insert(key);
+        auto described = describe_object<T, Policy>(out);
+        out.active.erase(key);
+        if (root)
+            return described;
+        if (auto found = out.names.find(key); found != out.names.end()) {
+            out.entries.insert(found->second, std::move(described));
+            return {{"$ref", "#/$defs/" + found->second}};
+        }
+        return described;
     }
 }
 } // namespace json::detail
@@ -973,7 +972,8 @@ template <class T, class... Options> auto schema() -> value {
     auto root = detail::describe<T, detail::policy<Options...>>(defs, true);
     for (auto& [name, entry] : root)
         document.insert(std::move(name), std::move(entry));
-    document.insert("$defs", std::move(defs.entries));
+    if (!defs.entries.empty())
+        document.insert("$defs", std::move(defs.entries));
     return document;
 }
 } // namespace json

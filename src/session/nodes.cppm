@@ -2,6 +2,7 @@ export module nodes;
 import std;
 import constants;
 import json;
+import content;
 export import semantic;
 
 export namespace nodes {
@@ -19,9 +20,6 @@ struct edit {
     std::uint64_t count = 0;
     bool executable = false;
     std::string document{};
-    std::string observed_revision{};
-    // The historical path when a text edit names the same file at its current path.
-    std::string observed_path{};
 };
 // A byte range of a file, named by the digest of the whole file: reads ask for one, replies carry it.
 struct object_part {
@@ -71,6 +69,8 @@ struct observation {
     semantic::place range;
     std::string file{}, version{};
     bool whole = false;
+    // Only the handle's own writes changed the file since this whole read.
+    bool current = false;
 };
 struct source_excerpt {
     semantic::place range;
@@ -107,7 +107,7 @@ struct search_group {
     search_scope select;
 };
 struct search_report {
-    std::uint64_t files = 0, matches = 0;
+    std::uint64_t files = 0, matches = 0, matching_files = 0;
     std::vector<search_match> items{};
     std::vector<search_group> groups{};
     bool overview = false;
@@ -210,7 +210,9 @@ struct scope_classification {
     std::vector<std::string> touched_ffi_symbols{};
 };
 struct file_view {
-    std::string id, path, kind, digest, text;
+    std::string id, path;
+    content::kind kind = content::kind::text;
+    std::string digest, text;
     std::uint64_t size = 0;
     bool executable = false;
     std::string encoding = "utf8";

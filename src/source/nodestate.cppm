@@ -49,6 +49,15 @@ auto frontier_version(const std::string& project, const std::vector<std::string>
 auto encode_causal(const causal_set& ancestors) -> std::string;
 auto merges_at_anchor(const source_file& file, const edit& change) -> bool;
 
+// Which edits a read-set check covers: whole-file writes, or text edits.
+enum class read_check { files, text };
+
+struct session_reading {
+    std::vector<std::string> heads;
+    std::uint64_t first = 0, last = 0;
+    bool whole = false;
+};
+
 struct lock_extent {
     semantic::place scope;
     std::vector<semantic::place> ranges{};
@@ -80,6 +89,11 @@ struct lock_record {
     std::vector<std::string> pending{};
     std::optional<bool> prefix{};
 };
+// A lock write batch a handle has already been told changed a scope it read.
+struct notice_record {
+    std::string session, event;
+    auto operator<=>(const notice_record&) const = default;
+};
 enum class reference_kind : std::uint8_t { scope, body, ffi_boundary };
 // A range analysis registered on one version, found again in later versions through its anchors.
 struct scope_reference {
@@ -92,7 +106,8 @@ struct scope_reference {
 };
 struct session_record {
     std::string id, note, parent;
-    std::uint64_t touched = 0, idle = 0;
+    // The last use that keeps the handle open, and its last write.
+    std::uint64_t touched = 0, idle = 0, written = 0;
 };
 // A range of one file identity, by the characters around it.
 struct file_anchor {
@@ -159,7 +174,7 @@ struct local_node::impl {
     auto object_bytes(const std::string& id) const -> std::string;
     auto object_ids(std::string_view kind = {}) const -> std::vector<std::string>;
     void check_schema(const value& b, bool writing) const;
-    void write_blob(const std::string& digest, std::string_view kind, std::uint64_t raw_bytes, std::uint64_t scalars, std::string_view data);
+    void write_blob(const std::string& digest, content::kind kind, std::uint64_t raw_bytes, std::uint64_t scalars, std::string_view data);
     auto read_blob(const std::string& digest) -> std::string;
     auto read_chunked_blob(const std::string& digest) -> std::string;
     auto retain_chunked_blob(const std::string& digest, std::string_view data) -> std::uint64_t;
@@ -179,7 +194,7 @@ struct local_node::impl {
         auto file_text(const source_file& file) -> std::string override;
         auto projection(const std::vector<std::string>& heads) -> std::shared_ptr<const source_state> override;
         auto base(const std::vector<std::string>& heads) -> std::pair<std::vector<std::string>, std::shared_ptr<const source_state>> override;
-        auto file_changed(const std::string& file, const causal_set& missing) -> bool override;
+        auto file_writers(const std::string& file, const causal_set& missing) -> std::vector<std::string> override;
     } causal{*this};
     void ensure_kernel();
     void persist_event(std::size_t index);
@@ -279,6 +294,8 @@ struct local_node::impl {
     // Net CRDT change classification between two project revisions, with optional range reprojection.
     auto classify_scopes(const node_request& in) -> node_reply;
     auto match_observations(const node_request& in) -> node_reply;
+    // The locks of other handles whose writes since this handle read changed what it read, each reported once.
+    auto session_notices(const node_request& in) -> node_reply;
     // The sessions and locks one scope call reads and saves.
     struct scope_table {
         std::vector<session_record> live;
@@ -303,12 +320,12 @@ struct local_node::impl {
                                 const std::string& event);
     void check_contracts(const node_request& in, const std::vector<std::string>& prior);
     void remember_contracts(const node_request& in, const std::vector<std::string>& heads, const std::string& event);
-    // An apply fails with stale_scope when the smallest scope enclosing an edit changed after the version it observed.
-    void check_observed(const node_request& in, const std::vector<std::string>& prior);
-    // Refuses text edits observed at `observed` whose enclosing scope changed by `prior`.
-    void check_observed_edits(const node_request& in, std::span<const edit> edits, const std::vector<std::string>& observed,
-                              const std::vector<std::string>& prior);
-    void resolve_observed_edits(node_request& in, const std::vector<std::string>& prior);
+    // An apply fails with stale_scope when another handle changed the scope enclosing an edit after its handle read it.
+    void check_read_set(const node_request& in, const std::vector<std::string>& prior, read_check part);
+    // Whether a handle wrote an event.
+    auto written_by(const std::string& event, const std::string& session) -> bool;
+    // What a handle read of a file: the frontier of each read and its range there. A sessionless request read its expected frontier.
+    auto readings(const node_request& in, const std::string& file) -> std::vector<session_reading>;
     // A history action must leave every scope other sessions hold covering the same characters.
     void check_history_locks(const node_request& in, const std::vector<std::string>& prior, const std::vector<std::string>& heads);
     // Active contributions retain their write scopes.

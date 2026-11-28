@@ -304,6 +304,7 @@ static constexpr auto config_suite = [] {
         s.put_project("app", {}, 0);
         auto app = config::revision_of(*s.current(), "app");
         expect(app == 1u);
+        expect(throws<std::invalid_argument>([&] { s.put_limits({.read_max_bytes = 1024}, 0); })) << "a read budget must leave room for text";
         s.put_limits({.max_file_bytes = 5}, 0);
         expect(config::revision_of(*s.current(), "app") == app) << "sections are independent";
         expect(throws<config::revision_conflict>([&] { s.put_project("app", {}, 0); })) << "creating an existing project conflicts";

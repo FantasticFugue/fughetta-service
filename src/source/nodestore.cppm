@@ -2,6 +2,7 @@ module;
 #include <sqlite3.h>
 export module nodestore;
 import std;
+import meta;
 import engine;
 import codec;
 
@@ -74,6 +75,11 @@ struct statement {
         if (data.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
             sqlite3_bind_blob(handle, n, data.data(), static_cast<int>(data.size()), SQLITE_TRANSIENT) != SQLITE_OK)
             fail(nodes::code::storage_failure, "cannot bind object bytes");
+    }
+    template <class E>
+        requires std::is_enum_v<E>
+    void text(int n, E item) {
+        text(n, meta::name(item));
     }
     void text(int n, std::string_view data) {
         if (data.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||

@@ -198,14 +198,10 @@ auto run_core(const std::filesystem::path& root, const std::string& project, con
         return std::ranges::any_of(test::decode<std::vector<worker_status>>(reply.body),
                                    [&](const auto& status) { return status.online && status.name == worker.name; });
     });
-    auto inspect = test::decode<tools::source_operations::output>(test::tool(port, "source_read", json::write(tools::source_read::input{.project = project})));
     const auto data = class_file();
     auto text = private_input ? content::hex_encode({reinterpret_cast<const unsigned char*>(data.data()), data.size()}) : project;
-    auto edit = tools::source_edit::input{.project = project,
-                                          .observed = inspect.version,
-                                          .operation_id = "initial",
-                                          .changes = std::vector<tools::change>{{.kind = "create", .path = "class.txt", .text = std::move(text)}}};
-    test::tool(port, "source_edit", json::write(edit));
+    test::tool(port, "write",
+               json::write(json::object{{"project", project}, {"operation_id", "initial"}, {"path", "class.txt"}, {"content", std::move(text)}}));
     const auto prepared = test::decode<tools::results>(
         test::tool(port, "execute",
                    json::write(tools::operation_call::input{
