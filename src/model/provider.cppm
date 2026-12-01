@@ -211,9 +211,11 @@ concept layout = requires(std::string_view text) {
     { T::check(text) } -> std::same_as<std::uint64_t>;
 };
 
-// What a step's reports say: its diagnostics, with paths relative to the tree, and the tests it ran.
+// What a step's reports say: its diagnostics, with paths relative to the tree and the step that reported them, and the
+// tests it ran.
 struct finding {
     std::string file{};
+    std::string task{};
     std::uint32_t line = 0;
     std::uint32_t column = 0;
     std::string severity;
@@ -227,6 +229,8 @@ struct tally {
     std::uint32_t failed = 0;
     std::uint32_t skipped = 0;
     std::vector<std::string> failed_tests{};
+    // What a failed test reported, by its name: the assertion and where it failed, as the runner wrote them.
+    std::map<std::string, std::string, std::less<>> failure_details{};
     std::vector<std::string> skipped_tests{};
 };
 using test_coverage = std::map<std::string, std::set<std::string, std::less<>>, std::less<>>;

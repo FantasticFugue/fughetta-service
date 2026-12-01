@@ -356,12 +356,15 @@ struct start_run : tool<"run",
     };
     struct diagnostic_view {
         std::string path;
-        std::uint32_t line = 0;
-        std::string severity, message;
+        std::uint32_t line = 0, column = 0;
+        std::string severity, message, task;
+    };
+    struct failure_view {
+        std::string name, detail;
     };
     struct tests_view {
         std::uint32_t total = 0, failed = 0, skipped = 0;
-        std::vector<std::string> failures{};
+        std::vector<failure_view> failures{};
     };
     struct output_view {
         std::string name, path, digest;
@@ -397,14 +400,26 @@ struct start_run : tool<"run",
         text += std::format("{} in {:.1f}s{}, job {}", c.status, c.seconds, c.cached ? " from cache" : "", out.job);
         if (out.error)
             text += "\nerror: " + *out.error;
-        for (const auto& d : out.diagnostics)
-            text += std::format("\n{}:{}: {}: {}", d.path, d.line, d.severity, d.message);
+        for (const auto& d : out.diagnostics) {
+            text += '\n';
+            if (!d.path.empty())
+                text += d.column ? std::format("{}:{}:{}: ", d.path, d.line, d.column) : d.line ? std::format("{}:{}: ", d.path, d.line) : d.path + ": ";
+            text += std::format("{}: {}", d.severity, d.message);
+            if (!d.task.empty() && d.task != out.target)
+                text += " [" + d.task + "]";
+        }
         if (out.tests) {
             text += std::format("\ntests: {} of {} failed", out.tests->failed, out.tests->total);
             if (out.tests->skipped)
                 text += std::format(", {} skipped", out.tests->skipped);
-            for (const auto& name : out.tests->failures)
-                text += "\n- " + name;
+            for (const auto& f : out.tests->failures) {
+                text += "\n- " + f.name;
+                if (f.detail.empty())
+                    continue;
+                text += ':';
+                for (const auto line : f.detail | std::views::split('\n'))
+                    text += "\n    " + std::string{std::string_view{line}};
+            }
         }
         if (!out.log.empty())
             text += "\n```\n" + out.log + (out.log.ends_with('\n') ? "" : "\n") + "```";
@@ -433,9 +448,14 @@ struct start_run : tool<"run",
         if (!r.error.empty())
             out.error = r.error;
         for (const auto& d : r.diagnostics)
-            out.diagnostics.push_back({d.file, d.line, d.severity, d.message});
-        if (r.tests)
-            out.tests = tests_view{r.tests->total, r.tests->failed, r.tests->skipped, r.tests->failed_tests};
+            out.diagnostics.push_back({d.file, d.line, d.column, d.severity, d.message, d.task});
+        if (r.tests) {
+            out.tests = tests_view{r.tests->total, r.tests->failed, r.tests->skipped};
+            for (const auto& name : r.tests->failed_tests) {
+                const auto detail = r.tests->failure_details.find(name);
+                out.tests->failures.push_back({name, detail == r.tests->failure_details.end() ? "" : detail->second});
+            }
+        }
         // The log of the step that failed, or of the last step when all passed.
         const auto failed = std::ranges::find_if(r.steps, [](const step_result& step) { return step.exit_code != 0; });
         if (failed != r.steps.end())

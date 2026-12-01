@@ -744,7 +744,32 @@ static constexpr auto cases = [] {
         auto suites = builds::report_protocols::read("junit", R"(<testsuites><testsuite name="unit"><testcase name="t" classname="m"/></testsuite>
 <testsuite name="integration"><testcase name="t" classname="m"><failure/></testcase></testsuite></testsuites>)");
         expect(suites.tests->total == 2 && suites.tests->failed_tests == std::vector<std::string>{"m.t"}) << "cases of two suites stay apart";
+        auto detailed =
+            builds::report_protocols::read("junit", R"(<testsuite><testcase name="test_sum" classname="t"><failure message="assert 3 == 4">def test_sum():
+&gt;       assert add(1, 2) == 4
+E       assert 3 == 4
+
+tests/t.py:5: AssertionError
+</failure></testcase><testcase name="quiet"><failure/></testcase></testsuite>)");
+        expect(detailed.tests->failure_details.size() == 1u >> fatal) << "a bare failure has no detail";
+        expect(detailed.tests->failure_details.at("t.test_sum") ==
+               "assert 3 == 4\ndef test_sum():\n>       assert add(1, 2) == 4\nE       assert 3 == 4\n\ntests/t.py:5: AssertionError");
         expect(throws([] { builds::report_protocols::read("junit", "<testsuite"); }));
+    };
+    "SARIF results resolve their URIs against the run's base URIs"_test = [] {
+        auto gcc = builds::report_protocols::read("sarif", R"({"version":"2.1.0","runs":[{
+"originalUriBaseIds":{"PWD":{"uri":"file:///work/my%20tree/"}},
+"results":[{"ruleId":"error","level":"error","message":{"text":"no member named 'totl'"},
+"locations":[{"physicalLocation":{"artifactLocation":{"uri":"summary.cpp","uriBaseId":"PWD"},"region":{"startLine":7,"startColumn":19}}}]},
+{"level":"note","message":{"text":"declared here"},"locations":[{"physicalLocation":{"artifactLocation":{"uri":"file:///usr/include/x.h"}}}]},
+{"level":"warning","ruleId":"-Wunused","message":{},"locations":[]}]}]})");
+        expect((gcc.diagnostics.size() == 3u) >> fatal);
+        auto& typo = gcc.diagnostics[0];
+        expect(typo.file == "/work/my tree/summary.cpp" && typo.line == 7 && typo.column == 19 && typo.severity == "error");
+        expect(typo.message == "no member named 'totl'");
+        expect(gcc.diagnostics[1].file == "/usr/include/x.h" && gcc.diagnostics[1].severity == "note");
+        expect(gcc.diagnostics[2].file.empty() && gcc.diagnostics[2].message == "-Wunused" && gcc.diagnostics[2].severity == "warning");
+        expect(throws([] { builds::report_protocols::read("sarif", "{"); }));
     };
     "a worker reads the reports a step left, relative to the tree"_test = [] {
         test::scratch tmp{"build-reports"};

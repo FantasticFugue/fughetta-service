@@ -595,6 +595,7 @@ auto collect(const step& bound, const std::filesystem::path& reports, const std:
             auto rel = (file.is_absolute() ? file : std::filesystem::path{bound.cwd} / file).lexically_normal().lexically_relative(root);
             if (!rel.empty() && *rel.begin() != "..")
                 d.file = rel.generic_string();
+            d.task = bound.name;
             out.diagnostics.push_back(std::move(d));
         }
         if (found.tests) {
@@ -604,6 +605,7 @@ auto collect(const step& bound, const std::filesystem::path& reports, const std:
             out.tests->failed += found.tests->failed;
             out.tests->skipped += found.tests->skipped;
             std::ranges::move(found.tests->failed_tests, std::back_inserter(out.tests->failed_tests));
+            out.tests->failure_details.merge(found.tests->failure_details);
             std::ranges::move(found.tests->skipped_tests, std::back_inserter(out.tests->skipped_tests));
         }
         if (found.runnables) {

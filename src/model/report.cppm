@@ -39,6 +39,14 @@ template <> struct protocol<"codequality"> {
 };
 static_assert(parses<protocol<"codequality">>);
 
+// SARIF 2.1.0, as GCC (-fdiagnostics-add-output=sarif), Clang and MSVC (/experimental:log) write it: the results of every
+// run, each with a level, a message and a physical location whose URI is absolute or resolved against the run's base URIs.
+// error stays error, warning stays warning and the rest are notes.
+template <> struct protocol<"sarif"> {
+    static auto read(std::string_view text) -> reading;
+};
+static_assert(parses<protocol<"sarif">>);
+
 // CTest's test list as JSON (--show-only=json-v1): every test it would run is a test suite a run configuration can start.
 template <> struct protocol<"ctest"> {
     static auto read(std::string_view text) -> reading;
@@ -54,11 +62,15 @@ static_assert(parses<protocol<"cmake_codemodel">>);
 } // namespace builds
 
 namespace {
+struct junit_failure {
+    xml::attribute<std::optional<std::string>, "message"> message;
+    xml::text body;
+};
 struct junit_case {
     xml::attribute<std::optional<std::string>, "name"> name;
     xml::attribute<std::optional<std::string>, "classname"> classname;
-    xml::elements<std::string, "failure"> failure;
-    xml::elements<std::string, "error"> error;
+    xml::elements<junit_failure, "failure"> failure;
+    xml::elements<junit_failure, "error"> error;
     xml::elements<std::string, "skipped"> skipped;
 };
 struct junit_suite {
@@ -108,7 +120,30 @@ struct issue {
 struct junit_outcome {
     std::set<std::string, std::less<>> seen;
     std::map<std::string, std::string, std::less<>> failed, skipped;
+    std::map<std::string, std::string, std::less<>> details;
 };
+
+// What a failure says: its message and the last lines of its body, where runners put the assertion and its location.
+auto failure_detail(const junit_failure& f) -> std::string {
+    constexpr std::size_t lines = 6, max_bytes = 800;
+    std::string out = f.message.value.value_or("");
+    std::string_view body = f.body.value;
+    while (!body.empty() && std::isspace(static_cast<unsigned char>(body.back())))
+        body.remove_suffix(1);
+    auto start = body.size();
+    for (std::size_t n = 0; n < lines && start > 0; ++n) {
+        const auto newline = body.rfind('\n', start - 1);
+        start = newline == std::string_view::npos ? 0 : newline;
+    }
+    auto tail = body.substr(start);
+    while (!tail.empty() && std::isspace(static_cast<unsigned char>(tail.front())))
+        tail.remove_prefix(1);
+    if (!tail.empty() && tail != out)
+        out += (out.empty() ? "" : "\n") + std::string{tail};
+    if (out.size() > max_bytes)
+        out.resize(max_bytes);
+    return out;
+}
 
 void walk(const junit_suite& suite, const std::string& path, junit_outcome& out) {
     auto here = path + suite.name.value.value_or("") + '\0';
@@ -123,6 +158,11 @@ void walk(const junit_suite& suite, const std::string& path, junit_outcome& out)
         // Reporters name one case in several testcase nodes; the failure stands over a skip whatever order they arrive in.
         if (!c.failure.value.empty() || !c.error.value.empty()) {
             out.skipped.erase(key);
+            if (!out.details.contains(name)) {
+                const auto& first = c.failure.value.empty() ? c.error.value.front() : c.failure.value.front();
+                if (auto detail = failure_detail(first); !detail.empty())
+                    out.details.emplace(name, std::move(detail));
+            }
             out.failed.emplace(std::move(key), std::move(name));
         } else if (!c.skipped.value.empty()) {
             if (!out.failed.contains(key))
@@ -193,6 +233,7 @@ auto protocol<"junit">::read(std::string_view text) -> reading {
         tests.failed_tests.push_back(name);
     for (auto& [key, name] : outcome.skipped)
         tests.skipped_tests.push_back(name);
+    tests.failure_details = std::move(outcome.details);
     return {.tests = std::move(tests)};
 }
 
@@ -283,6 +324,93 @@ auto protocol<"cmake_codemodel">::read(std::string_view text) -> reading {
     auto target = json::read<cmake_target, json::defaults>(text);
     if (target && target->type == "EXECUTABLE" && !target->name.empty() && !target->artifacts.empty())
         out.runnables->push_back({.kind = runnable_kind::executable, .name = std::move(target->name), .path = std::move(target->artifacts.front().path)});
+    return out;
+}
+
+namespace {
+struct sarif_text {
+    std::string text{};
+};
+struct sarif_artifact {
+    std::string uri{};
+    std::optional<std::string> uriBaseId{};
+};
+struct sarif_region {
+    std::uint32_t startLine = 0;
+    std::uint32_t startColumn = 0;
+};
+struct sarif_physical {
+    std::optional<sarif_artifact> artifactLocation{};
+    std::optional<sarif_region> region{};
+};
+struct sarif_location {
+    std::optional<sarif_physical> physicalLocation{};
+};
+struct sarif_result {
+    std::string level{};
+    std::string ruleId{};
+    sarif_text message{};
+    std::vector<sarif_location> locations{};
+};
+struct sarif_base {
+    std::string uri{};
+};
+struct sarif_run {
+    std::map<std::string, sarif_base, std::less<>> originalUriBaseIds{};
+    std::vector<sarif_result> results{};
+};
+struct sarif_log {
+    std::vector<sarif_run> runs{};
+};
+
+// A file URI's path, with its percent escapes decoded; a relative reference is a path as it stands.
+auto uri_path(std::string_view uri) -> std::string {
+    if (uri.starts_with("file://")) {
+        uri.remove_prefix(7);
+        // file:///home/... and file://localhost/home/... name the same path; a Windows drive follows a slash.
+        uri.remove_prefix(std::min(uri.find('/'), uri.size()));
+        if (uri.size() > 2 && uri[2] == ':')
+            uri.remove_prefix(1);
+    }
+    std::string out;
+    for (std::size_t i = 0; i < uri.size(); ++i) {
+        auto hex = [](char c) { return std::isxdigit(static_cast<unsigned char>(c)) != 0; };
+        if (uri[i] == '%' && i + 2 < uri.size() && hex(uri[i + 1]) && hex(uri[i + 2])) {
+            out += static_cast<char>(std::stoi(std::string{uri.substr(i + 1, 2)}, nullptr, 16));
+            i += 2;
+        } else
+            out += uri[i];
+    }
+    return out;
+}
+} // namespace
+
+auto protocol<"sarif">::read(std::string_view text) -> reading {
+    auto log = json::read<sarif_log, json::defaults>(text);
+    if (!log)
+        throw std::runtime_error(log.error().what());
+    reading out;
+    for (auto& run : log->runs)
+        for (auto& r : run.results) {
+            finding found{.severity = r.level == "error" || r.level == "warning" ? r.level : "note", .message = std::move(r.message.text)};
+            if (found.message.empty())
+                found.message = r.ruleId;
+            if (!r.locations.empty() && r.locations.front().physicalLocation) {
+                auto& at = *r.locations.front().physicalLocation;
+                if (at.artifactLocation) {
+                    std::filesystem::path file{uri_path(at.artifactLocation->uri)};
+                    if (at.artifactLocation->uriBaseId && !file.is_absolute())
+                        if (auto base = run.originalUriBaseIds.find(*at.artifactLocation->uriBaseId); base != run.originalUriBaseIds.end())
+                            file = std::filesystem::path{uri_path(base->second.uri)} / file;
+                    found.file = file.generic_string();
+                }
+                if (at.region) {
+                    found.line = at.region->startLine;
+                    found.column = at.region->startColumn;
+                }
+            }
+            out.diagnostics.push_back(std::move(found));
+        }
     return out;
 }
 

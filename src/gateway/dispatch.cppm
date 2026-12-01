@@ -301,6 +301,7 @@ auto read(jobs::build_report& r, std::size_t max = 100) -> std::pair<std::vector
             tests->failed += step.tests->failed;
             tests->skipped += step.tests->skipped;
             std::ranges::move(step.tests->failed_tests, std::back_inserter(tests->failed_tests));
+            tests->failure_details.merge(step.tests->failure_details);
             std::ranges::move(step.tests->skipped_tests, std::back_inserter(tests->skipped_tests));
         }
         for (auto& d : step.diagnostics) {

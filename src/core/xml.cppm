@@ -22,6 +22,11 @@ template <class T, meta::fixed_string Name> struct elements {
     static constexpr auto name = Name;
     std::vector<T> value;
 };
+
+// The text an element holds.
+struct text {
+    std::string value{};
+};
 } // namespace xml
 
 namespace xml::detail {
@@ -78,6 +83,8 @@ template <class T, meta::fixed_string Name> void read_field(pugi::xml_node node,
     for (auto child : node.children(Name.chars))
         field.value.push_back(read_value<T>(child));
 }
+
+inline void read_field(pugi::xml_node node, text& field) { field.value = node.child_value(); }
 
 template <class T> auto read_value(pugi::xml_node node) -> T {
     if constexpr (scalar<T>) {
@@ -137,6 +144,11 @@ template <class T, meta::fixed_string Name> void write_field(pugi::xml_node node
 template <class T, meta::fixed_string Name> void write_field(pugi::xml_node node, const elements<T, Name>& field) {
     for (const auto& value : field.value)
         write_value(node.append_child(Name.chars), value);
+}
+
+inline void write_field(pugi::xml_node node, const text& field) {
+    if (!field.value.empty())
+        put(node.text(), field.value);
 }
 
 template <class T> void write_value(pugi::xml_node node, const T& value) {

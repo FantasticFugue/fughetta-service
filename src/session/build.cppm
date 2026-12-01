@@ -59,7 +59,7 @@ template <meta::fixed_string... Names> struct protocols {
 };
 using adapters = catalog<"cmake", "bazel", "command", "vcpkg", "tsc", "bun", "uv", "ty", "ruff", "gradle", "msbuild", "cargo">;
 using artifacts = formats<"compilation_database", "project_model">;
-using report_protocols = protocols<"junit", "bep", "libtest", "codequality", "lcov", "ctest", "cmake_codemodel">;
+using report_protocols = protocols<"junit", "bep", "libtest", "codequality", "sarif", "lcov", "ctest", "cmake_codemodel">;
 using builder = adapters::builder;
 
 struct task {
