@@ -238,6 +238,11 @@ struct dispatch {
     }
 };
 
+// A peer that aborts mid-request reaches here too; the log line is how a silent drop gets distinguished from a gateway fault.
+void unhandled(const std::string& serving, const std::exception& e) {
+    logging::error(std::format("gateway: connection closed after unhandled exception{}: {}", serving.empty() ? "" : " while serving " + serving, e.what()));
+}
+
 class server {
 public:
     using socket = native::socket;
@@ -254,6 +259,7 @@ public:
         std::string serving;
         try {
             while (!conn.should_close()) {
+                serving.clear();
                 auto in = co_await http::coroutine::receive(conn);
                 serving = std::format("{} {}", in.head.method.token(), in.head.target);
                 auto doc = ctx_.config.current(ctx_.core);
@@ -393,11 +399,12 @@ public:
                 }
                 co_await web::respond(conn, std::move(in.token), std::move(r.head), std::move(r.body));
             }
+        } catch (const http::protocol_error& e) {
+            // A keep-alive client that closes between requests ends the connection normally.
+            if (!serving.empty() || e.info().condition != http::error_condition::peer_closed)
+                unhandled(serving, e);
         } catch (const std::exception& e) {
-            // A peer that aborts mid-request reaches here too; the log line is how a
-            // silent drop gets distinguished from a gateway fault.
-            logging::error(
-                std::format("gateway: connection closed after unhandled exception{}: {}", serving.empty() ? "" : " while serving " + serving, e.what()));
+            unhandled(serving, e);
         }
         peer.close();
     }

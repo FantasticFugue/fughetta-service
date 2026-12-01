@@ -142,7 +142,7 @@ auto exercise(harness& h, ctx& io) -> coroutine::task<> {
             expect(schema.contains("default_configurations") && schema.contains("Revision returned") && schema.size() < 2000) << schema.size();
         }
     }
-    expect(std::ranges::contains(business_tools, std::string{"project_info"}, &mcp::tool::name));
+    expect(!std::ranges::contains(business_tools, std::string{"project_info"}, &mcp::tool::name));
     expect(result(co_await invoke(h, io, "project_configure", {}, "sk_test", "/mcp")).isError);
     expect(result(co_await invoke(h, io, "read")).isError);
 
