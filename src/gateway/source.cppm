@@ -1273,6 +1273,8 @@ struct source_operations {
 };
 
 struct source_diff : tool<"source_diff", "Compare two project revisions and return a unified diff for changed text.", &read_only_annotations> {
+    // An interim tool stays out of tools/list and stays callable until the surface tool that replaces it is connected.
+    static constexpr bool listed = false;
     struct revision {
         json::described<"Recorded revision. Defaults to the current project state.", std::optional<std::string>> version{};
     };
@@ -1293,6 +1295,8 @@ struct source_diff : tool<"source_diff", "Compare two project revisions and retu
 
 struct contributions
     : tool<"contributions", "Read project history, inspect or undo a contribution, redo a reversal, or recover a write receipt.", &write_annotations> {
+    // An interim tool stays out of tools/list and stays callable until the surface tool that replaces it is connected.
+    static constexpr bool listed = false;
     using history_action = json::literal<"history", "contribution", "reverse", "redo", "receipt">;
     struct input {
         injected<supplied::project> project{};

@@ -27,6 +27,8 @@ export import :surface;
 export namespace tools {
 struct project_info
     : tool<"project_info", "Read project settings, the effective configuration and the available build and run operations.", &read_only_annotations> {
+    // An interim tool stays out of tools/list and stays callable until the surface tool that replaces it is connected.
+    static constexpr bool listed = false;
     struct input {
         injected<supplied::project> project{};
     };
@@ -85,6 +87,8 @@ struct operation_call : tool<"execute", "Run an operation on a fixed project rev
                                         "one the service reads (CTest, Bazel, pytest). Executions read a fixed source revision. "
                                         "Use operation prepare_analysis to publish analysis for the selected revision. "
                                         "If the result is running, call execute again with its retry arguments to read the same job."> {
+    // An interim tool stays out of tools/list and stays callable until the surface tool that replaces it is connected.
+    static constexpr bool listed = false;
     static constexpr mcp::tool_annotations annotations{
         .readOnlyHint = false, .destructiveHint = true, .idempotentHint = false, .openWorldHint = true, .title = "Execute project code"};
 
@@ -289,6 +293,8 @@ struct artifact : tool<"artifact",
                        "decode them in offset order into a local file, and preserve its executable flag. "
                        "Continue at next_offset until eof; no source synchronization is required.",
                        &read_only_annotations> {
+    // An interim tool stays out of tools/list and stays callable until the surface tool that replaces it is connected.
+    static constexpr bool listed = false;
     struct input {
         injected<supplied::project> project{};
         json::described<"Digest from an export or step log, or an artifact name from a semantic query", std::string> digest;

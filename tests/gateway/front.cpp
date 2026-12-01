@@ -1315,17 +1315,16 @@ static constexpr auto front_suite = [] {
         // Each initialized client is its own connection and gets its own default handle.
         expect(a[16].session.size() == 32u && a[17].session.size() == 32u && a[16].session != a[17].session);
         expect(a[0].session.empty());
-        for (const auto name : {"project_info", "execute"})
-            expect(a[0].body.contains(std::format(R"("name":"{}")", name)));
         expect(a[0].status == 200 && !a[0].body.contains("outputSchema"));
         expect(!a[0].body.contains(R"("name":"task")"));
-        for (auto name : {"contributions", "artifact", "source_diff", "read", "edit", "wait_for", "query"})
+        for (auto name : {"read", "grep", "edit", "write", "move", "remove", "wait_for", "query"})
             expect(a[0].body.contains(std::format(R"("name":"{}")", name)));
-        // Surface tools that are not connected yet, and the interim symbol tools, stay out of the list.
-        for (auto name : {"run", "history", "fork", "symbol", "symbol_inspect", "symbol_relations", "symbol_check"})
+        // Surface tools that are not connected yet, and the interim tools, stay out of the list.
+        for (auto name : {"run", "history", "fork", "symbol", "symbol_inspect", "symbol_relations", "symbol_check", "project_info", "execute", "contributions",
+                          "artifact", "source_diff"})
             expect(!a[0].body.contains(std::format(R"("name":"{}")", name))) << name;
         const auto catalog = json::read<json::value>(a[0].body)->to_object()->get("result")->to_object()->get("tools")->to_array().value();
-        expect(catalog.size() == 13u);
+        expect(catalog.size() == 8u);
         std::println("tools/list bytes: {}", a[0].body.size());
         for (auto name : {"source_read", "source_search", "source_edit"})
             expect(!a[0].body.contains(std::format(R"("name":"{}")", name)));
@@ -1335,19 +1334,17 @@ static constexpr auto front_suite = [] {
             if (const auto hints = tool.get("annotations"))
                 annotations.emplace(tool.get("name")->to_string().value(), hints->to_object().value());
         }
-        for (const auto name : {"project_info", "artifact", "source_diff", "read", "grep", "query", "wait_for"}) {
+        for (const auto name : {"read", "grep", "query", "wait_for"}) {
             const auto& hints = annotations.at(name);
             expect(hints.get("readOnlyHint") == json::value{true}) << name;
             expect(hints.get("destructiveHint") == json::value{false}) << name;
             expect(hints.get("idempotentHint") == json::value{true}) << name;
         }
-        for (const auto name : {"contributions", "execute", "edit", "write", "move", "remove"}) {
+        for (const auto name : {"edit", "write", "move", "remove"}) {
             const auto& hints = annotations.at(name);
             expect(hints.get("readOnlyHint") == json::value{false}) << name;
             expect(hints.get("destructiveHint") == json::value{true}) << name;
         }
-        expect(annotations.at("execute").get("openWorldHint") == json::value{true});
-        expect(annotations.at("execute").get("title") == json::value{"Execute project code"});
         expect(a[1].status == 405);
         expect(a[2].status == 400 && a[2].body.contains("-32700"));
         expect(a[3].status == 400);
