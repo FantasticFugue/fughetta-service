@@ -123,6 +123,8 @@ struct call_context {
     // Programs that read the reply's structured value ask for it with _meta fughetta/structured. Model clients get the text block
     // alone, because several of them render structuredContent into the model's context next to the text.
     bool structured = false;
+    // Where the client reached this server, as scheme://authority[/prefix]. Download links are built on it.
+    std::string address{};
 };
 
 // Where a call's notifications go: the event stream its client reads, tagged with the progress token the client chose. One without a

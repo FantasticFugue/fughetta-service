@@ -374,6 +374,25 @@ static constexpr auto front_suite = [] {
                 expect(std::ranges::any_of(ran_view.outputs, [](const auto& o) { return o.name == "binary" && o.path == "app"; })) << ran.body;
                 const auto ran_text = json::write(ran_result.content.front());
                 expect(ran_text.contains(ran_view.revision + " build passed in ") && ran_text.contains("output binary: app (")) << ran_text;
+                // query returns a text output inline and names the outputs when the one asked for is missing.
+                const auto fetched = co_await h.mcp(io, call("query", std::format(R"({{"project":"app","job":"{}","output":"binary"}})", ran_view.job)));
+                const auto fetched_view = mcp_data<tools::surface::query::output>(tool_result(fetched.body));
+                expect(fetched_view.fetched && fetched_view.fetched->text == data && fetched_view.fetched->digest == digest.str()) << fetched.body;
+                const auto fetched_log =
+                    co_await h.mcp(io, call("query", std::format(R"({{"project":"app","job":"{}","output":"log/compile"}})", ran_view.job)));
+                expect(mcp_data<tools::surface::query::output>(tool_result(fetched_log.body)).fetched->text == log) << fetched_log.body;
+                const auto missing = co_await h.mcp(io, call("query", std::format(R"({{"project":"app","job":"{}","output":"nope"}})", ran_view.job)));
+                expect(tool_result(missing.body).isError && missing.body.contains("unknown_output") && missing.body.contains("log/compile")) << missing.body;
+                // A download link needs no bearer token; its signature binds the project, the digest and the expiry.
+                const auto now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+                const auto link = [&](std::string_view project, std::int64_t expires, std::string_view signed_for) {
+                    return std::format("/downloads/{}/{}?expires={}&signature={}", project, digest.str(), expires,
+                                       keyring::link_signature(signed_for, digest.str(), expires));
+                };
+                const auto downloaded = co_await h.ask(io, GET, link("app", now + 60, "app"), {}, {}, false);
+                expect(downloaded.status == 200 && downloaded.body == data) << downloaded.body;
+                expect((co_await h.ask(io, GET, link("other", now + 60, "app"), {}, {}, false)).status == 403) << "a signature is bound to its project";
+                expect((co_await h.ask(io, GET, link("app", now - 1, "app"), {}, {}, false)).status == 403) << "an expired link is refused";
                 const auto unknown = co_await h.mcp(io, call("run", R"({"project":"app","target":"nope"})"));
                 expect(tool_result(unknown.body).isError && unknown.body.contains("unknown_target") && unknown.body.contains("compile") &&
                        unknown.body.contains("in configuration native"))

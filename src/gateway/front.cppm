@@ -271,7 +271,8 @@ public:
                 const std::string_view endpoint{t.path};
                 const bool mcp_endpoint =
                     endpoint == "/mcp" || endpoint == "/mcp/config" || (endpoint.starts_with("/mcp/p/") && config::valid_name(endpoint.substr(7)));
-                const bool health = method == "GET" && t.path == "/healthz";
+                // A download link carries its own signature, checked by the route.
+                const bool health = method == "GET" && (t.path == "/healthz" || t.path.starts_with("/downloads/"));
                 const bool preflight = method == "OPTIONS" && origin;
                 const auto& auth = request_auth(doc->server, in.head);
                 const bool trusted = auth.mode == config::auth_mode::trusted;
@@ -385,7 +386,7 @@ public:
                     if (method != "POST") {
                         r = error(405, "MCP takes POST; this server offers no GET stream");
                         r.head.fields.push_back({"allow", "POST"});
-                    } else if (auto answer = co_await mcp(conn, in, body, origin, c.who, endpoint)) {
+                    } else if (auto answer = co_await mcp(conn, in, body, origin, c.who, endpoint, public_address(in.head, trusted))) {
                         r = std::move(*answer);
                     } else {
                         continue;
@@ -518,9 +519,27 @@ private:
         return std::nullopt;
     }
 
+    // Where the client reached this server. Behind a trusted front the forwarded headers name the public address.
+    static auto public_address(const http::request& head, bool trusted) -> std::string {
+        std::string scheme = head.scheme.empty() ? "http" : head.scheme;
+        std::string authority = head.authority.empty() ? std::string{web::header(head, "host").value_or("")} : head.authority;
+        std::string prefix;
+        if (trusted) {
+            if (auto v = web::header(head, "x-forwarded-proto"))
+                scheme = *v;
+            if (auto v = web::header(head, "x-forwarded-host"))
+                authority = *v;
+            if (auto v = web::header(head, "x-forwarded-prefix"))
+                prefix = *v;
+        }
+        while (prefix.ends_with('/'))
+            prefix.pop_back();
+        return std::format("{}://{}{}", scheme, authority, prefix);
+    }
+
     template <class Conn, class In>
-    auto mcp(Conn& conn, In& in, const std::string& body, std::optional<std::string_view> origin, const worlds::actor* who, std::string_view endpoint)
-        -> coroutine::task<std::optional<web::reply>> {
+    auto mcp(Conn& conn, In& in, const std::string& body, std::optional<std::string_view> origin, const worlds::actor* who, std::string_view endpoint,
+             std::string address) -> coroutine::task<std::optional<web::reply>> {
         if (auto v = web::header(in.head, "mcp-protocol-version"); v && !mcp::supported(*v)) {
             co_return error(400, std::format("unsupported MCP-Protocol-Version '{}'", *v));
         }
@@ -528,6 +547,7 @@ private:
         std::string connection{web::header(in.head, "mcp-session-id").value_or("")};
         if (connection.size() > 128)
             co_return error(400, "Mcp-Session-Id exceeds 128 characters");
+        const mcp::call_context base{.connection = std::move(connection), .address = std::move(address)};
         auto rpc = json::read<mcp::request>(body);
         if (!rpc) {
             co_return web::json_reply(400, json::write(mcp::response{.error = {mcp::error{{mcp::code::parse_error}, {rpc.error().what()}}}}));
@@ -539,13 +559,13 @@ private:
         }
         if (!rpc->id) {
             mcp::notifier drop;
-            co_await handle(*rpc, drop, *who, endpoint, connection);
+            co_await handle(*rpc, drop, *who, endpoint, base);
             co_return web::reply{.head = {.status = 202}};
         }
         auto accept = web::header(in.head, "accept").value_or("");
         if (accept.find("text/event-stream") == std::string_view::npos || rpc->method != "tools/call") {
             mcp::notifier drop;
-            auto out = co_await cancellable(*rpc, drop, *who, endpoint, connection);
+            auto out = co_await cancellable(*rpc, drop, *who, endpoint, base);
             auto reply = web::json_reply(200, json::write(out ? **out : cancelled(*rpc)));
             // Each initialized client is one connection with its own default handle.
             if (rpc->method == "initialize")
@@ -589,7 +609,7 @@ private:
                 ~stop_heartbeat() { source.request_stop(); }
             } stop{heartbeat_stop};
             mcp::notifier forward{events};
-            auto out = co_await cancellable(*rpc, forward, *who, endpoint, connection, disconnected.get_token());
+            auto out = co_await cancellable(*rpc, forward, *who, endpoint, base, disconnected.get_token());
             if (disconnected.stop_requested()) {
                 // The request ticket has been released; no response can reach this peer.
             } else if (!out)
@@ -606,16 +626,18 @@ private:
         co_return std::nullopt;
     }
 
-    auto handle(const mcp::request& rpc, mcp::notifier& out, const worlds::actor& who, std::string_view endpoint, std::string_view connection)
+    auto handle(const mcp::request& rpc, mcp::notifier& out, const worlds::actor& who, std::string_view endpoint, mcp::call_context base)
         -> coroutine::task<std::optional<mcp::response>> {
-        if (endpoint.starts_with("/mcp/p/"))
-            co_return co_await project_.handle(rpc, out, who, {.project = std::string{endpoint.substr(7)}, .connection = std::string{connection}});
+        if (endpoint.starts_with("/mcp/p/")) {
+            base.project = std::string{endpoint.substr(7)};
+            co_return co_await project_.handle(rpc, out, who, std::move(base));
+        }
         if (endpoint == "/mcp/config")
-            co_return co_await settings_.handle(rpc, out, who, {.connection = std::string{connection}});
-        co_return co_await mcp_.handle(rpc, out, who, {.connection = std::string{connection}});
+            co_return co_await settings_.handle(rpc, out, who, std::move(base));
+        co_return co_await mcp_.handle(rpc, out, who, std::move(base));
     }
 
-    auto cancellable(const mcp::request& rpc, mcp::notifier& out, const worlds::actor& who, std::string_view endpoint, std::string_view connection,
+    auto cancellable(const mcp::request& rpc, mcp::notifier& out, const worlds::actor& who, std::string_view endpoint, const mcp::call_context& base,
                      coroutine::stop_token peer = {}) -> coroutine::task<std::optional<std::optional<mcp::response>>> {
         struct forward {
             coroutine::stop_source* source;
@@ -643,7 +665,7 @@ private:
         std::optional<std::optional<mcp::response>> r;
         std::exception_ptr failure;
         try {
-            r = co_await coroutine::under(source.get_token(), handle(rpc, out, who, endpoint, connection));
+            r = co_await coroutine::under(source.get_token(), handle(rpc, out, who, endpoint, base));
         } catch (...) {
             failure = util::capture_current_exception();
         }

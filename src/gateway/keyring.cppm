@@ -32,6 +32,17 @@ inline auto mint() -> std::string {
     return out;
 }
 
+// The key that signs download links. It lives as long as this process, so a restart ends every link it gave out.
+inline auto link_key() -> const std::string& {
+    static const auto key = mint();
+    return key;
+}
+
+// What a download link signs: the export, the project allowed to read it, and when the link expires.
+inline auto link_signature(std::string_view project, std::string_view digest, std::int64_t expires) -> std::string {
+    return content::hex_encode(content::hmac_sha256(link_key(), std::format("{}\n{}\n{}", project, digest, expires)));
+}
+
 inline auto bearer(std::string_view value) -> std::optional<std::string_view> {
     if (value.size() <= 7 || !std::ranges::equal(value.substr(0, 7), std::string_view{"bearer "}, {},
                                                  [](char c) { return static_cast<char>(std::tolower(static_cast<unsigned char>(c))); }))

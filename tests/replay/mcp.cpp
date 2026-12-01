@@ -1163,9 +1163,10 @@ auto answer_object(std::string_view text) -> std::optional<value> {
 }
 
 // Reads a live omp run of one arm. The Fughetta arm may call only its
-// Fughetta tools; the control arm may call only omp's own tools. Input tokens
-// count every prompt token sent, cached or not.
-auto omp_run(const std::filesystem::path& file, side which, std::string& model) -> run_result {
+// Fughetta tools, and omp's bash when the arm allows a shell; the control arm
+// may call only omp's own tools. Input tokens count every prompt token sent,
+// cached or not.
+auto omp_run(const std::filesystem::path& file, side which, bool shell, std::string& model) -> run_result {
     constexpr std::string_view prefix = "mcp__fughetta_";
     std::ifstream input{file};
     test::require(bool(input), "cannot open " + file.string());
@@ -1206,7 +1207,9 @@ auto omp_run(const std::filesystem::path& file, side which, std::string& model) 
         const auto tool_name = fughetta ? name.substr(prefix.size()) : name;
         // omp lists every tool the server lists, so a live Fughetta run may call any surface tool; the arm's tools only bound replayed
         // trajectories, and its required tools must still be called. Interim tools outside the surface still fail the run.
-        const bool allowed = which == side::control ? !name.starts_with("mcp__") : fughetta && bool(json::from_value<tool>(value{std::string{tool_name}}));
+        const bool beside = which == side::fughetta && shell && name == "bash";
+        const bool allowed =
+            which == side::control ? !name.starts_with("mcp__") : beside || (fughetta && bool(json::from_value<tool>(value{std::string{tool_name}})));
         if (!allowed)
             result.outside.push_back(name);
         std::vector<std::string> texts;
@@ -1223,7 +1226,7 @@ auto omp_run(const std::filesystem::path& file, side which, std::string& model) 
                 if (auto structured = presented_job(text))
                     record_conclusion(result.seen, event->args, object{{"structured_content", *structured}}, "structured_content");
         }
-        std::ranges::move(texts, std::back_inserter(result.seen.results));
+        std::ranges::move(texts, std::back_inserter(beside ? result.seen.outputs : result.seen.results));
     }
     result.seen.counted = which == side::fughetta;
     return result;
@@ -1235,7 +1238,7 @@ void judge_live(const std::filesystem::path& directory, const std::filesystem::p
     test::require(which == side::fughetta || bool(spec.arms.control), spec.id + " has no control arm");
     const auto& arm = which == side::fughetta ? spec.arms.fughetta : *spec.arms.control;
     std::string model;
-    const auto result = omp_run(events, which, model);
+    const auto result = omp_run(events, which, arm.shell.value_or(false), model);
     auto failures = result.answer ? judge(spec, *result.answer, result.seen) : std::vector<std::string>{"no JSON answer"};
     std::vector<std::string> missing;
     if (which == side::fughetta)

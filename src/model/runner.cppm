@@ -20,6 +20,8 @@ struct result {
     std::vector<builds::finding> diagnostics{};
     std::optional<builds::tally> tests{};
     std::optional<builds::exported_file> log{};
+    // The step's report files, delivered as outputs of the run.
+    std::vector<builds::exported_file> reports{};
     bool log_truncated = false;
     std::string log_error{};
     std::string cache_error{};

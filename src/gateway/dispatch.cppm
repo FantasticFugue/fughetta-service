@@ -41,6 +41,7 @@ struct step_result {
     bool log_truncated = false;
     std::string log_error{}, cache_error{};
     std::vector<std::string> tasks{};
+    std::vector<builds::exported_file> reports{};
 };
 
 using diagnostic = builds::finding;
@@ -727,6 +728,16 @@ auto sync_and_run(native::scheduler& io, storage::registry& files, std::size_t c
             logged += log.size;
             transfer.push_back(&*r.steps[index].log);
         }
+    for (auto& step : r.steps) {
+        if (step.reports.size() > constants::step_report_files)
+            throw tool_error("invalid_worker_reply", "too many report files");
+        for (auto& file : step.reports) {
+            if (!file.name.starts_with("report/") || !content::is_hash(file.digest) || file.size > constants::log_bytes - logged)
+                throw tool_error("invalid_worker_reply", "invalid report file");
+            logged += file.size;
+            transfer.push_back(&file);
+        }
+    }
     std::set<std::string, std::less<>> transfer_ids;
     for (const auto* file : transfer)
         transfer_ids.insert(file->digest.str());
@@ -929,7 +940,7 @@ auto dispatch(services& s, std::string project, config::effective_config config,
         std::tie(r.diagnostics, r.tests) = detail::read(rep);
         for (auto& st : rep.steps)
             r.steps.push_back({st.name, st.exit_code, st.timed_out, st.seconds, std::move(st.output), st.truncated, std::move(st.log), st.log_truncated,
-                               std::move(st.log_error), std::move(st.cache_error), std::move(st.tasks)});
+                               std::move(st.log_error), std::move(st.cache_error), std::move(st.tasks), std::move(st.reports)});
         r.blobs_sent = sync.blobs;
         r.bytes_sent = sync.bytes;
         r.exports = std::move(rep.exports);
@@ -1849,21 +1860,28 @@ auto execute(services& s, mcp::call_context context, std::string project, std::s
         r.snapshot = version;
         auto downloads = r.exports;
         downloads.insert(downloads.end(), r.models.begin(), r.models.end());
-        for (const auto& step : r.steps)
+        for (const auto& step : r.steps) {
             if (step.log)
                 downloads.push_back(*step.log);
+            downloads.insert(downloads.end(), step.reports.begin(), step.reports.end());
+        }
         auto granted = co_await s.files.grant_exports(s.core, project, std::move(downloads));
         std::size_t index = 0;
         for (auto& file : r.exports)
             file = std::move(granted.at(index++));
         for (auto& file : r.models)
             file = std::move(granted.at(index++));
-        for (auto& step : r.steps)
+        for (auto& step : r.steps) {
             if (step.log)
                 *step.log = std::move(granted.at(index++));
+            for (auto& file : step.reports)
+                file = std::move(granted.at(index++));
+        }
         if (std::ranges::any_of(r.models, [](const auto& file) { return !file.delivery_error.empty(); }) ||
-            std::ranges::any_of(r.exports, [](const auto& file) { return !file.delivery_error.empty(); }) ||
-            std::ranges::any_of(r.steps, [](const auto& step) { return step.log && !step.log->delivery_error.empty(); }))
+            std::ranges::any_of(r.exports, [](const auto& file) { return !file.delivery_error.empty(); }) || std::ranges::any_of(r.steps, [](const auto& step) {
+                return (step.log && !step.log->delivery_error.empty()) ||
+                       std::ranges::any_of(step.reports, [](const auto& file) { return !file.delivery_error.empty(); });
+            }))
             co_await s.job_queue().forget(s.core, key);
         if (!retried && held->reuse() == "cache" &&
             (std::ranges::any_of(r.models, [](const auto& file) { return !file.delivery_error.empty(); }) ||

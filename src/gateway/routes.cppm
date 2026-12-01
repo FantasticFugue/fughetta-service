@@ -1,5 +1,7 @@
 module front;
 import std;
+import content;
+import delivery;
 import native;
 import constants;
 import json;
@@ -347,6 +349,38 @@ struct get_export : endpoint<"GET", "/api/v1/projects/{project}/exports/{digest}
         };
         co_return ok(
             chunk{part.digest.str(), part.offset, part.total, tools::lines::base64({reinterpret_cast<const char*>(part.bytes.data()), part.bytes.size()})});
+    }
+};
+// An output's bytes for whoever holds the link query gave out. The signature binds project, digest and expiry; no bearer token is needed.
+struct get_download : endpoint<"GET", "/downloads/{project}/{digest}", access::open> {
+    static auto handle(context& c, params p, const web::target& target, std::string_view) -> coroutine::task<web::reply> {
+        const auto expires = target.number("expires", 0, std::numeric_limits<std::int64_t>::max());
+        const auto signature = target.text("signature").value_or("");
+        const auto now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+        if (!content::secure_equal(signature, keyring::link_signature(p[0], p[1], static_cast<std::int64_t>(expires))))
+            throw coded_error(403, nodes::code::permission_denied, "the download link is not valid");
+        if (static_cast<std::int64_t>(expires) < now)
+            throw coded_error(403, nodes::code::permission_denied, "the download link has expired; query the output again for a new one");
+        std::string body;
+        std::uint64_t total = 0;
+        do {
+            jobs::source_bytes bytes;
+            try {
+                bytes = co_await c.files.read_export(c.core, p[0], {p[1], body.size(), jobs::part_size});
+            } catch (const delivery::export_not_found&) {
+                throw coded_error(404, "not_found", "the output is no longer stored");
+            }
+            const auto& part = bytes.parts.at(0);
+            total = part.total;
+            body.append(reinterpret_cast<const char*>(part.bytes.data()), part.bytes.size());
+            if (part.bytes.empty())
+                break;
+        } while (body.size() < total);
+        web::reply out{.head = {.status = 200}, .body = std::move(body)};
+        out.head.fields.push_back({"content-type", "application/octet-stream"});
+        out.head.fields.push_back({"cache-control", "no-store"});
+        out.head.fields.push_back({"x-content-digest", std::format("sha-256={}", p[1])});
+        co_return out;
     }
 };
 struct post_mail : endpoint<"POST", "/api/v1/projects/{project}/d-mail", access::member> {
@@ -1058,13 +1092,14 @@ template <class... Endpoints> struct routes {
     }
 };
 
-using admin_api = routes<api::get_config, api::get_server, api::put_server, api::get_limits, api::put_limits, api::get_granted, api::put_granted,
-                         api::get_runtime, api::put_runtime, api::post_source, api::post_handle_close, api::post_analysis, api::get_analysis_schema,
-                         api::get_export, api::post_mail, api::get_mail, api::get_source, api::post_node, api::post_node_capture, api::get_node_source,
-                         api::get_node_file, api::get_templates, api::post_generate, api::list_projects, api::get_project, api::put_project,
-                         api::delete_project, api::get_effective, api::get_build_adapters, api::get_settings_schema, api::plan_build, api::abandon_operation,
-                         api::get_calls, api::get_builds, api::get_workers, api::register_worker, api::pair_worker, api::delete_worker, api::rename_worker,
-                         api::get_usage, api::get_events, api::get_stats, api::get_me, api::get_host_activity, api::get_health, api::get_metrics>;
+using admin_api =
+    routes<api::get_config, api::get_server, api::put_server, api::get_limits, api::put_limits, api::get_granted, api::put_granted, api::get_runtime,
+           api::put_runtime, api::post_source, api::post_handle_close, api::post_analysis, api::get_analysis_schema, api::get_export, api::get_download,
+           api::post_mail, api::get_mail, api::get_source, api::post_node, api::post_node_capture, api::get_node_source, api::get_node_file, api::get_templates,
+           api::post_generate, api::list_projects, api::get_project, api::put_project, api::delete_project, api::get_effective, api::get_build_adapters,
+           api::get_settings_schema, api::plan_build, api::abandon_operation, api::get_calls, api::get_builds, api::get_workers, api::register_worker,
+           api::pair_worker, api::delete_worker, api::rename_worker, api::get_usage, api::get_events, api::get_stats, api::get_me, api::get_host_activity,
+           api::get_health, api::get_metrics>;
 
 auto route(context& c, std::string_view method, const web::target& target, std::string_view body) -> coroutine::task<web::reply> {
     co_return co_await admin_api::handle(c, method, target, body);

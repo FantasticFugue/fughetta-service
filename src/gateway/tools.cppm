@@ -21,6 +21,7 @@ export import publication;
 import native;
 import delivery;
 import mnemonic;
+import keyring;
 
 export import :analysis;
 export import :surface;
@@ -424,7 +425,7 @@ struct start_run : tool<"run",
         if (!out.log.empty())
             text += "\n```\n" + out.log + (out.log.ends_with('\n') ? "" : "\n") + "```";
         for (const auto& o : out.outputs)
-            text += std::format("\noutput {}: {} ({} bytes{})", o.name, o.path, o.size, o.executable ? ", executable" : "");
+            text += std::format("\noutput {}: {} ({} bytes{}, sha256 {})", o.name, o.path, o.size, o.executable ? ", executable" : "", o.digest);
         return text;
     }
 
@@ -464,6 +465,14 @@ struct start_run : tool<"run",
             out.log = tail(r.steps.back().output);
         for (const auto& file : r.exports)
             out.outputs.push_back({file.name, file.path, file.digest.str(), file.size, file.executable});
+        // Each step's full log and report files are outputs too.
+        for (const auto& step : r.steps) {
+            if (step.log && step.log->delivery_error.empty())
+                out.outputs.push_back({"log/" + step.name, step.name + ".log", step.log->digest.str(), step.log->size});
+            for (const auto& file : step.reports)
+                if (file.delivery_error.empty())
+                    out.outputs.push_back({file.name, file.path, file.digest.str(), file.size});
+        }
         return out;
     }
 
@@ -648,9 +657,26 @@ struct query : tool<"query",
         // The job named, or with no arguments the jobs this handle has running.
         std::optional<start_run::output> job{};
         std::vector<start_run::output> jobs{};
+        // The output named with the job: its text, or a link to download it.
+        struct fetched_view {
+            std::string name, digest;
+            std::uint64_t size = 0;
+            std::optional<std::string> text{};
+            std::optional<std::string> url{};
+            std::optional<std::string> expires{};
+        };
+        std::optional<fetched_view> fetched{};
     };
 
     static auto present(const output& out) -> std::string {
+        if (out.fetched) {
+            const auto& f = *out.fetched;
+            auto text =
+                std::format("{} job {} output {} ({} bytes, sha256 {})", out.revision, out.job ? out.job->job : std::string{}, f.name, f.size, f.digest);
+            if (f.text)
+                return text + "\n```\n" + *f.text + (f.text->ends_with('\n') || f.text->empty() ? "" : "\n") + "```";
+            return text + std::format("\ndownload: {}\nThe link expires at {}.", *f.url, *f.expires);
+        }
         if (out.job)
             return start_run::present(*out.job);
         auto text = std::format("{} {}\n", out.revision, out.path.value_or("this handle"));
@@ -661,7 +687,64 @@ struct query : tool<"query",
         return text + locks::describe(out.locks);
     }
 
-    static auto run(services& s, mcp::call_context, input in, mcp::notifier&, const worlds::actor& actor) -> coroutine::task<output> {
+    // Text that reads as UTF-8 without control bytes other than whitespace is returned inline.
+    static auto readable(std::string_view bytes) -> bool {
+        if (bytes.find('\0') != std::string_view::npos)
+            return false;
+        for (std::size_t i = 0; i < bytes.size();) {
+            const auto c = static_cast<unsigned char>(bytes[i]);
+            const std::size_t length = c < 0x80 ? 1 : (c >> 5) == 0x6 ? 2 : (c >> 4) == 0xe ? 3 : (c >> 3) == 0x1e ? 4 : 0;
+            if (!length || i + length > bytes.size())
+                return false;
+            if (length == 1 && c < 0x20 && c != '\n' && c != '\r' && c != '\t')
+                return false;
+            for (std::size_t k = 1; k < length; ++k)
+                if ((static_cast<unsigned char>(bytes[i + k]) >> 6) != 0x2)
+                    return false;
+            i += length;
+        }
+        return true;
+    }
+
+    static auto fetch(services& s, const mcp::call_context& context, const std::string& project, const start_run::output& job, const std::string& name)
+        -> coroutine::task<output::fetched_view> {
+        const auto found = std::ranges::find(job.outputs, name, &start_run::output_view::name);
+        if (found == job.outputs.end()) {
+            std::string names;
+            for (const auto& o : job.outputs)
+                names += (names.empty() ? "" : ", ") + o.name;
+            throw tool_error("unknown_output", names.empty() ? std::format("job {} has no outputs", job.job)
+                                                             : std::format("job {} has no output '{}'; its outputs are {}", job.job, name, names));
+        }
+        output::fetched_view out{.name = found->name, .digest = found->digest, .size = found->size};
+        if (found->size <= constants::output_inline_bytes) {
+            std::string bytes;
+            if (found->size) {
+                jobs::source_bytes read;
+                try {
+                    read = co_await s.files.read_export(s.core, project, {found->digest, 0, found->size});
+                } catch (const delivery::export_not_found&) {
+                    throw tool_error("unknown_output", std::format("output '{}' of job {} is no longer stored; run the target again", name, job.job));
+                }
+                const auto& part = read.parts.at(0);
+                bytes.assign(reinterpret_cast<const char*>(part.bytes.data()), part.bytes.size());
+            }
+            if (readable(bytes)) {
+                out.text = std::move(bytes);
+                co_return out;
+            }
+        }
+        if (context.address.empty())
+            throw tool_error("unavailable", "this connection has no address to build a download link on");
+        const auto expires = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now() + constants::download_lifetime);
+        const auto seconds = expires.time_since_epoch().count();
+        out.url = std::format("{}/downloads/{}/{}?expires={}&signature={}", context.address, project, found->digest, seconds,
+                              keyring::link_signature(project, found->digest, seconds));
+        out.expires = std::format("{:%FT%TZ}", expires);
+        co_return out;
+    }
+
+    static auto run(services& s, mcp::call_context context, input in, mcp::notifier&, const worlds::actor& actor) -> coroutine::task<output> {
         if (in.job.value() && in.path.value())
             throw tool_error("invalid_argument", "name a job or a path, not both");
         if (in.output.value() && !in.job.value())
@@ -669,10 +752,14 @@ struct query : tool<"query",
         const auto& project = in.project.value();
         const auto& handle = in.handle.value();
         if (in.job.value()) {
-            if (in.output.value())
-                throw tool_error("not_implemented", "Fetching an output is not connected yet; the run result lists each output's path.");
             const auto work = co_await start_run::named(s, project, *in.job.value(), actor);
             auto job = start_run::observed(*work);
+            if (in.output.value()) {
+                if (!job.conclusion)
+                    throw tool_error("unknown_output", std::format("job {} is still running and has no outputs yet; wait_for it first", job.job));
+                auto fetched = co_await fetch(s, context, project, job, *in.output.value());
+                co_return output{.revision = job.revision, .job = std::move(job), .fetched = std::move(fetched)};
+            }
             co_return output{.revision = job.revision, .job = std::move(job)};
         }
         if (in.path.value()) {

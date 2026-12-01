@@ -36,6 +36,11 @@ inline constexpr auto run_budget = std::chrono::seconds{15};
 inline constexpr std::size_t run_log_tail = 4096;
 // How long cancel waits for a job to stop before answering with its state.
 inline constexpr auto cancel_wait = std::chrono::seconds{5};
+// How long a download link from query stays valid, and the longest text output it returns inline instead of a link.
+inline constexpr auto download_lifetime = std::chrono::minutes{15};
+inline constexpr std::uint64_t output_inline_bytes = 32u << 10;
+// The most report files one step delivers as outputs.
+inline constexpr std::size_t step_report_files = 32;
 inline constexpr auto workspace_event_heartbeat = std::chrono::seconds{15};
 inline constexpr auto workspace_event_lifetime = std::chrono::minutes{5};
 inline constexpr auto language_idle = std::chrono::minutes{10};

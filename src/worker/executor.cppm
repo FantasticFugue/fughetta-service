@@ -2081,6 +2081,49 @@ private:
             log_bytes = constants::log_bytes;
         }
     }
+    // Exports the step's report files so the caller can fetch them as outputs, within what is left of the log budget.
+    auto save_step_reports(const std::filesystem::path& reports, const builds::step& step, runner::result& last, std::uint64_t& log_bytes)
+        -> coroutine::task<> {
+        try {
+            auto saved =
+                co_await io::blocking(rt_.get_scheduler(home_), pool_, [this, reports, &step, root = options_.root, budget = constants::log_bytes - log_bytes] {
+                    std::map<std::string, std::string, std::less<>> wanted;
+                    std::uint64_t size = 0;
+                    auto add = [&](const std::filesystem::path& file) {
+                        std::error_code ec;
+                        if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(file, ec)) || wanted.size() >= constants::step_report_files)
+                            return;
+                        const auto bytes = std::filesystem::file_size(file);
+                        if (bytes > budget - size)
+                            return;
+                        size += bytes;
+                        const auto relative = file.lexically_relative(reports).generic_string();
+                        wanted.emplace(std::format("report/{}/{}", step.name, relative), relative);
+                    };
+                    for (const auto& report : step.reports) {
+                        const auto path = reports / report.file;
+                        if (!report.directory) {
+                            add(path);
+                            continue;
+                        }
+                        std::error_code ec;
+                        std::vector<std::filesystem::path> children;
+                        for (const auto& child : std::filesystem::directory_iterator(path, ec))
+                            children.push_back(child.path());
+                        std::ranges::sort(children);
+                        for (const auto& child : children)
+                            add(child);
+                    }
+                    std::shared_lock guard{exports_lock_};
+                    return std::pair{size, delivery::capture(reports, wanted, root / "exports", true)};
+                });
+            log_bytes += saved.first;
+            last.reports = std::move(saved.second);
+        } catch (const std::exception& error) {
+            if (last.log_error.empty())
+                last.log_error = error.what();
+        }
+    }
     auto commit_generated(const jobs::build_request& r, const builds::step& step, const std::filesystem::path& reports) -> coroutine::task<> {
         co_await locked([&](store& s) {
             struct manifest {
@@ -2189,9 +2232,11 @@ private:
             hold.locks.clear();
             if (!log_setup_error.empty())
                 last.log_error = log_setup_error;
-            const bool publish_log = !analyzing && r.measure.empty() && ((step.gradle && last.timed_out) || last.truncated || last.output.size() > 8192);
-            co_await save_step_log(logs, log_name, publish_log, last, log_bytes);
+            const bool deliver = !analyzing && r.measure.empty();
+            co_await save_step_log(logs, log_name, deliver, last, log_bytes);
             auto found = co_await io::blocking(rt_.get_scheduler(home_), pool_, [&] { return builds::collect(local, reports, dir); });
+            if (deliver && !local.reports.empty())
+                co_await save_step_reports(reports, local, last, log_bytes);
             last.diagnostics = std::move(found.diagnostics);
             last.tests = std::move(found.tests);
             last.coverage = std::move(found.coverage);
