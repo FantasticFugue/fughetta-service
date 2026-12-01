@@ -1,6 +1,8 @@
 # Windows: IOCP. Only this provider includes <windows.h>, and every executable
 # that links the platform layer gets an 8 MiB main-thread stack.
 set(PLATFORM_FAMILY windows)
+# Each test suite links the layers itself: a DLL exports only what it marks.
+set(TESTING_LIBRARY STATIC)
 set(PLATFORM_MODULES windows/winapi)
 set(PLATFORM_IMPLEMENTATION windows/create windows/machine windows/console windows/group windows/flush)
 set(PLATFORM_DEFINITIONS WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 NTDDI_VERSION=0x0A00000C)

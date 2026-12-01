@@ -28,14 +28,21 @@ set(TEST_ENVIRONMENT
 # Sanitized builds run the tests, and the services and helpers they start,
 # with the stricter checks on; LeakSanitizer runs only on Linux.
 if(CLANG_SANITIZER)
-  set(ASAN_OPTIONS "detect_stack_use_after_return=1:check_initialization_order=1:strict_init_order=1")
+  # The shared testing library and each suite both register the same module
+  # globals, so strict ordering reports their cross-module initializers.
+  set(ASAN_OPTIONS "detect_stack_use_after_return=1:check_initialization_order=1")
+  if(NOT TESTING_LIBRARY STREQUAL "SHARED")
+    string(APPEND ASAN_OPTIONS ":strict_init_order=1")
+  endif()
   if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
     string(APPEND ASAN_OPTIONS ":detect_leaks=1")
   endif()
   list(APPEND TEST_ENVIRONMENT "ASAN_OPTIONS=${ASAN_OPTIONS}" "UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1")
 endif()
 
-add_layer(testing)
+# A shared testing library holds every layer whole. It precedes the layers on a
+# suite's link line, so the suite resolves them there and pulls nothing from them.
+add_library(testing ${TESTING_LIBRARY})
 add_modules(testing testing support fixture launch)
 # boost.ut's global module fragment differs per platform; the header itself is
 # included in the module purview, as its module mode expects.
@@ -43,7 +50,14 @@ add_modules(testing testing/${PLATFORM_FAMILY} ut)
 set_source_files_properties("${FUGHETTA_SOURCE}/testing/${PLATFORM_FAMILY}/ut.cppm" PROPERTIES
   COMPILE_DEFINITIONS BOOST_UT_CXX_MODULES=1 COMPILE_OPTIONS -Wno-include-angled-in-module-purview)
 add_implementation(testing testing service)
-target_link_libraries(testing PUBLIC gateway Boost::ut PRIVATE source)
+set(TESTING_LAYERS core platform io model toolchain languages session gateway source worker host)
+if(TESTING_LIBRARY STREQUAL "SHARED")
+  string(JOIN "," TESTING_WHOLE ${TESTING_LAYERS})
+  set_property(TARGET testing PROPERTY LINK_LIBRARY_OVERRIDE "WHOLE_ARCHIVE,${TESTING_WHOLE}")
+  target_link_libraries(testing PUBLIC ${TESTING_LAYERS} Boost::ut)
+else()
+  target_link_libraries(testing PUBLIC gateway Boost::ut PRIVATE source)
+endif()
 
 function(add_suite NAME SOURCE)
   cmake_parse_arguments(PARSE_ARGV 2 SUITE "SERVICE" "TIMEOUT" "ENVIRONMENT")

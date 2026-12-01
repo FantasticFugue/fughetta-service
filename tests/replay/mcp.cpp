@@ -1088,6 +1088,133 @@ auto codex_run(const std::filesystem::path& file, const toolset& arm, surface wh
     return result;
 }
 
+// The parts of an `omp --mode json` event the judgment reads. Assistant
+// messages hold usage and the answer; a finished tool execution holds the
+// call's name and result. Fughetta tools are named `mcp__fughetta_<tool>`.
+struct omp_content {
+    std::string type;
+    std::optional<std::string> text;
+};
+struct omp_usage {
+    std::uint64_t input, output, cacheRead, cacheWrite;
+};
+struct omp_message {
+    std::string role;
+    std::optional<std::vector<omp_content>> content;
+    std::optional<omp_usage> usage;
+    std::optional<std::string> model;
+};
+struct omp_result {
+    std::optional<std::vector<omp_content>> content;
+};
+struct omp_event {
+    std::string type;
+    std::optional<omp_message> message;
+    std::optional<std::string> toolName;
+    std::optional<value> args;
+    std::optional<omp_result> result;
+    std::optional<bool> isError;
+};
+
+// The JSON object in an answer, which a model may wrap in prose or a code fence.
+auto answer_object(std::string_view text) -> std::optional<value> {
+    const auto first = text.find('{');
+    const auto last = text.rfind('}');
+    if (first == std::string_view::npos || last == std::string_view::npos || last < first)
+        return std::nullopt;
+    auto parsed = json::read<value>(text.substr(first, last - first + 1));
+    return parsed ? std::optional<value>{std::move(*parsed)} : std::nullopt;
+}
+
+// Reads a live omp run of one arm. The Fughetta arm may call only its
+// Fughetta tools; the control arm may call only omp's own tools. Input tokens
+// count every prompt token sent, cached or not.
+auto omp_run(const std::filesystem::path& file, const toolset& arm, side which, std::string& model) -> run_result {
+    constexpr std::string_view prefix = "mcp__fughetta_";
+    std::ifstream input{file};
+    test::require(bool(input), "cannot open " + file.string());
+    run_result result;
+    for (std::string line; std::getline(input, line);) {
+        if (line.empty())
+            continue;
+        auto event = json::read<omp_event>(line);
+        test::require(bool(event), file.string() + ": " + (event ? std::string{} : event.error().message));
+        if (event->type == "message_end" && event->message && event->message->role == "assistant") {
+            const auto& message = *event->message;
+            if (message.usage) {
+                const auto& used = *message.usage;
+                result.counts.input_tokens += used.input + used.cacheRead + used.cacheWrite;
+                result.counts.cached_input_tokens += used.cacheRead;
+                result.counts.output_tokens += used.output;
+            }
+            if (message.model)
+                model = *message.model;
+            for (const auto& part : message.content.value_or(std::vector<omp_content>{}))
+                if (part.type == "text" && part.text)
+                    if (auto answer = answer_object(*part.text))
+                        result.answer = std::move(*answer);
+            continue;
+        }
+        if (event->type != "tool_execution_end" || !event->toolName)
+            continue;
+        const auto& name = *event->toolName;
+        const bool completed = !event->isError.value_or(false);
+        ++(completed ? result.counts.calls : result.counts.failed_calls);
+        const bool fughetta = name.starts_with(prefix);
+        const auto tool_name = fughetta ? name.substr(prefix.size()) : name;
+        const bool allowed =
+            which == side::control ? !name.starts_with("mcp__") : fughetta && std::ranges::any_of(arm.tools, [&](tool t) { return spelled(t) == tool_name; });
+        if (!allowed)
+            result.outside.push_back(name);
+        std::vector<std::string> texts;
+        for (const auto& part : event->result ? event->result->content.value_or(std::vector<omp_content>{}) : std::vector<omp_content>{})
+            if (part.text)
+                texts.push_back(*part.text);
+        if (fughetta) {
+            result.seen.used.insert(tool_name);
+            if (completed) {
+                ++result.seen.calls[tool_name];
+                result.seen.since.insert_or_assign(tool_name, result.seen.results.size());
+            }
+            for (const auto& text : texts)
+                if (auto structured = json::read<value>(text))
+                    record_conclusion(result.seen, event->args, object{{"structured_content", *structured}}, "structured_content");
+        }
+        std::ranges::move(texts, std::back_inserter(result.seen.results));
+    }
+    result.seen.counted = which == side::fughetta;
+    return result;
+}
+
+// Judges a live omp run and prints its row; the run itself is not kept.
+void judge_live(const std::filesystem::path& directory, const std::filesystem::path& events, side which) {
+    const auto spec = read_file<task>(directory / "task.json");
+    test::require(which == side::fughetta || bool(spec.arms.control), spec.id + " has no control arm");
+    const auto& arm = which == side::fughetta ? spec.arms.fughetta : *spec.arms.control;
+    std::string model;
+    const auto result = omp_run(events, arm, which, model);
+    auto failures = result.answer ? judge(spec, *result.answer, result.seen) : std::vector<std::string>{"no JSON answer"};
+    std::vector<std::string> missing;
+    if (which == side::fughetta)
+        for (const auto required : arm.required.value_or(std::vector<tool>{}))
+            if (!result.seen.calls.contains(spelled(required)))
+                missing.push_back(spelled(required));
+    std::cout << json::write(object{{"task", spec.id},
+                                    {"arm", spelled(which)},
+                                    {"model", model},
+                                    {"calls", result.counts.calls},
+                                    {"failed_calls", result.counts.failed_calls},
+                                    {"input_tokens", result.counts.input_tokens},
+                                    {"cached_input_tokens", result.counts.cached_input_tokens},
+                                    {"output_tokens", result.counts.output_tokens},
+                                    {"calls_by_tool", json::to_value(result.seen.calls)},
+                                    {"passed", failures.empty() && missing.empty() && result.outside.empty()},
+                                    {"failures", json::to_value(failures)},
+                                    {"missing_tools", json::to_value(missing)},
+                                    {"outside_tools", json::to_value(result.outside)}})
+              << '\n';
+}
+
 auto task_directories(const std::filesystem::path& root) -> std::vector<std::filesystem::path> {
     std::vector<std::filesystem::path> found;
     for (const auto& entry : std::filesystem::directory_iterator{root})
@@ -1240,7 +1367,7 @@ void record(workspace& service, const value& scenario, std::istream& input) {
 } // namespace
 
 int main(int argc, char** argv) try {
-    test::require(argc >= 2, "usage: mcp-replay-test <scenario> [record|candidate|tokens|summary|prompt|serve|soak-close|soak-idle]");
+    test::require(argc >= 2, "usage: mcp-replay-test <scenario> [record|candidate|tokens|summary|prompt|judge|serve|soak-close|soak-idle]");
     const std::filesystem::path directory{argv[1]};
     auto mode = argc >= 3 ? std::string_view{argv[2]} : std::string_view{};
     const auto tokenizer_root = std::filesystem::path{REPLAY_ROOT} / "tokenizers";
@@ -1253,6 +1380,13 @@ int main(int argc, char** argv) try {
         const auto which = json::from_value<side>(value{std::string{argc == 5 ? argv[4] : "fughetta"}});
         test::require(bool(which), "unknown arm");
         write_prompt(directory, argv[3], *which);
+        return 0;
+    }
+    if (mode == "judge") {
+        test::require(argc == 5, "usage: mcp-replay-test <task> judge <omp-events.jsonl> fughetta|control");
+        const auto which = json::from_value<side>(value{std::string{argv[4]}});
+        test::require(bool(which), "unknown arm");
+        judge_live(directory, argv[3], *which);
         return 0;
     }
     if (mode == "tokens") {
