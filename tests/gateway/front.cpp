@@ -581,6 +581,95 @@ static constexpr auto front_suite = [] {
     };
     "a queued execution outlives the MCP wait and can be cancelled with its job"_test = [] { keepalive_case(R"({"progressToken":"heartbeat"})"); };
     "an MCP call without a progress token still streams keepalives"_test = [] { keepalive_case(""); };
+    "wait_for, query and cancel follow a job by the name run gave"_test = [] {
+        using namespace std::chrono_literals;
+        harness h;
+        auto run_core = [&](ctx& io, std::size_t) -> coroutine::task<> {
+            auto listener = native::listener{io, {net::ip::address_v4::loopback(), 0}};
+            h.port = listener.local_endpoint().port();
+            auto run_children = [&](coroutine::scope& children) -> coroutine::task<> {
+                static constexpr auto run_child = [](harness& h, native::listener& listener, coroutine::scope& children) -> coroutine::task<> {
+                    for (;;) {
+                        auto [connection, peer] = co_await net::async_accept(listener);
+                        children.spawn(h.server.serve(std::move(connection)));
+                    }
+                };
+                children.spawn(run_child(h, listener, children));
+                co_await h.save(io, "/api/v1/config/limits", R"({"wait_seconds":1})");
+                config::settings project;
+                project.configurations["test"] = fixture::graph(fixture::commands({"true"}));
+                project.default_configurations = {"test"};
+                co_await h.save(io, "/api/v1/projects/app", config::write(project));
+                co_await h.ask(
+                    io, http::method::POST, "/api/v1/projects/app/source",
+                    R"({"project":"app","action":"apply","observed":"@0","operation_id":"seed","changes":[{"kind":"create","path":"a.txt","text":"a"}]})");
+                const worlds::actor owner{.issuer = "token", .user = "tester", .caller = "tester", .role = "owner"};
+                // The handle the service binds to agent runner, as the plugin's calls will find it.
+                const auto bound = co_await h.files.node(0, "app", {.action = "session_bind", .agent = tools::agent_key(owner, "runner")}, owner, false);
+                expect(fatal(bound.code == "ok")) << bound.reason;
+                const auto handle = bound.coordination.get().session;
+                auto slow = [&io](tools::services&, mcp::notifier& note) -> coroutine::task<tools::results> {
+                    note({.method = "notifications/progress", .params = json::object{{"message", "Testing"}}});
+                    co_await execution::schedule_after(io, 30s);
+                    co_return tools::results{.ok = true};
+                };
+                const auto running = co_await h.queue.start_execution(
+                    0, {.project = "app", .worldline = "main", .version = "@1", .actor = worlds::identity_key(owner), .handle = handle, .target = "test"},
+                    std::move(slow));
+                const auto name = mnemonic::numbered(running->id);
+                const auto ask = [&](std::string_view tool, std::string args) -> coroutine::task<mcp::tool_result> {
+                    const auto reply = co_await h.mcp(io, call(tool, args));
+                    expect(fatal(reply.status == 200)) << reply.body;
+                    co_return tool_result(reply.body);
+                };
+                // With no arguments, query lists the jobs this handle has running.
+                const auto mine = co_await ask("query", R"({"project":"app","agent":"runner"})");
+                expect(fatal(!mine.isError)) << mine.content.front().text;
+                const auto listed = mcp_data<tools::surface::query::output>(mine).jobs;
+                expect(listed.size() == 1u && listed.front().job == name && listed.front().stage == std::optional<std::string>{"Testing"})
+                    << mine.content.front().text;
+                expect(mine.content.front().text.contains(std::format("job {} runs test, now: Testing", name))) << mine.content.front().text;
+                const auto others = co_await ask("query", R"({"project":"app","agent":"other"})");
+                expect(mcp_data<tools::surface::query::output>(others).jobs.empty()) << others.content.front().text;
+                const auto state = co_await ask("query", std::format(R"({{"project":"app","job":"{}"}})", name));
+                const auto state_view = mcp_data<tools::surface::query::output>(state);
+                expect(fatal(state_view.job.has_value())) << state.content.front().text;
+                expect(!state_view.job->conclusion && state_view.job->target == "test" && state_view.revision == "@1") << state.content.front().text;
+                // wait_for answers waiting when the service timeout passes first, with the job's stages.
+                const auto waited = co_await ask("wait_for", std::format(R"({{"project":"app","job":"{}"}})", name));
+                const auto waited_view = mcp_data<tools::surface::wait_for::output>(waited);
+                expect(waited_view.state == tools::surface::wait_for::output::state_kind::waiting && waited_view.job && !waited_view.job->conclusion)
+                    << waited.content.front().text;
+                expect(waited.content.front().text.contains("Call wait_for with this job.")) << waited.content.front().text;
+                const auto cancelled = co_await ask("cancel", std::format(R"({{"project":"app","job":"{}"}})", name));
+                const auto cancelled_view = mcp_data<tools::surface::cancel::output>(cancelled);
+                expect(cancelled_view.conclusion && cancelled_view.conclusion->status == "cancelled") << cancelled.content.front().text;
+                expect(cancelled.content.front().text.contains("cancelled, job " + name)) << cancelled.content.front().text;
+                // A job that finishes within the wait returns what a finished run returns.
+                auto quick = [](tools::services&, mcp::notifier&) -> coroutine::task<tools::results> {
+                    tools::results done{.ok = true};
+                    done.results.push_back({.configuration = "test", .ok = true, .steps = {{.name = "test", .exit_code = 0, .output = "all passed\n"}}});
+                    co_return done;
+                };
+                const auto finished = co_await h.queue.start_execution(
+                    0, {.project = "app", .worldline = "main", .version = "@1", .actor = worlds::identity_key(owner), .handle = handle, .target = "test"},
+                    std::move(quick));
+                const auto result = co_await ask("wait_for", std::format(R"({{"project":"app","job":"{}"}})", mnemonic::numbered(finished->id)));
+                const auto result_view = mcp_data<tools::surface::wait_for::output>(result);
+                expect(result_view.state == tools::surface::wait_for::output::state_kind::finished && result_view.job && result_view.job->conclusion &&
+                       result_view.job->conclusion->status == "passed" && result_view.job->log == "all passed\n")
+                    << result.content.front().text;
+                for (const auto* tool : {"wait_for", "query", "cancel"}) {
+                    const auto unknown = co_await ask(tool, R"({"project":"app","job":"not-a-job"})");
+                    expect(unknown.isError && json::write(*unknown.structuredContent).contains("unknown_job")) << tool << unknown.content.front().text;
+                }
+                while (!h.queue.idle())
+                    co_await execution::schedule_after(io, 20ms);
+            };
+            co_await coroutine::with_scope(std::move(run_children));
+        };
+        h.rt.run(std::move(run_core));
+    };
     "an MCP answer larger than the progress buffer reaches an SSE reader"_test = [] {
         // NOLINTNEXTLINE(bugprone-implicit-widening-of-multiplication-result): bounded constant cannot overflow
         harness h{"token", std::chrono::seconds{15}, 96 * 1024};
@@ -1331,14 +1420,14 @@ static constexpr auto front_suite = [] {
         expect(a[0].session.empty());
         expect(a[0].status == 200 && !a[0].body.contains("outputSchema"));
         expect(!a[0].body.contains(R"("name":"task")"));
-        for (auto name : {"read", "grep", "edit", "write", "move", "remove", "run", "wait_for", "query"})
+        for (auto name : {"read", "grep", "edit", "write", "move", "remove", "run", "wait_for", "query", "cancel"})
             expect(a[0].body.contains(std::format(R"("name":"{}")", name)));
         // Surface tools that are not connected yet, and the interim tools, stay out of the list.
         for (auto name : {"history", "fork", "symbol", "symbol_inspect", "symbol_relations", "symbol_check", "project_info", "execute", "contributions",
                           "artifact", "source_diff"})
             expect(!a[0].body.contains(std::format(R"("name":"{}")", name))) << name;
         const auto catalog = json::read<json::value>(a[0].body)->to_object()->get("result")->to_object()->get("tools")->to_array().value();
-        expect(catalog.size() == 9u);
+        expect(catalog.size() == 10u);
         std::println("tools/list bytes: {}", a[0].body.size());
         for (auto name : {"source_read", "source_search", "source_edit"})
             expect(!a[0].body.contains(std::format(R"("name":"{}")", name)));

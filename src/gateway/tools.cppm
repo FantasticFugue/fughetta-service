@@ -392,6 +392,8 @@ struct start_run : tool<"run",
             return text + "\nCall wait_for with this job.";
         }
         const auto& c = *out.conclusion;
+        if (c.status == "cancelled")
+            return text + std::format("cancelled, job {}", out.job);
         text += std::format("{} in {:.1f}s{}, job {}", c.status, c.seconds, c.cached ? " from cache" : "", out.job);
         if (out.error)
             text += "\nerror: " + *out.error;
@@ -487,29 +489,209 @@ struct start_run : tool<"run",
             auto done = co_await perform(s, note);
             co_return concluded(std::move(out), done);
         }
-        auto work = co_await s.job_queue().start_execution(s.core, backlog::execution_request{project, line, out.revision, worlds::identity_key(actor)},
-                                                           std::move(perform));
-        out.job = mnemonic::numbered(work->id);
-        const auto deadline = std::chrono::steady_clock::now() + constants::run_budget;
+        auto work = co_await s.job_queue().start_execution(
+            s.core, backlog::execution_request{project, line, out.revision, worlds::identity_key(actor), in.handle.value(), target}, std::move(perform));
+        co_await follow(s, *work, std::chrono::steady_clock::now() + constants::run_budget, note);
+        co_return observed(*work);
+    }
+
+    // Waits until the job finishes or the deadline passes, passing its progress on.
+    static auto follow(services& s, const backlog::execution_ticket& work, std::chrono::steady_clock::time_point deadline, mcp::notifier& note)
+        -> coroutine::task<> {
         auto io = s.workers.io_context().get_scheduler(s.core);
         std::string last;
-        while (!work->done() && std::chrono::steady_clock::now() < deadline) {
-            if (auto progress = work->progress(); progress != last) {
+        while (!work.done() && std::chrono::steady_clock::now() < deadline) {
+            if (auto progress = work.progress(); progress != last) {
                 last = std::move(progress);
                 note({.method = "notifications/progress", .params = json::object{{"message", last}}});
             }
             co_await execution::schedule_after(
                 io, std::min<std::chrono::steady_clock::duration>(std::chrono::milliseconds{50}, deadline - std::chrono::steady_clock::now()));
         }
-        if (work->done()) {
-            auto done = work->result();
-            co_return concluded(std::move(out), done);
+    }
+
+    // A job as run reports it: its result once finished, else the stages it has passed.
+    static auto observed(const backlog::execution_ticket& work) -> output {
+        output out{.revision = work.request.version, .target = work.request.target, .job = mnemonic::numbered(work.id)};
+        if (!work.done()) {
+            out.stages = work.stages();
+            out.stage = work.progress();
+            return out;
         }
-        out.stages = work->stages();
-        out.stage = work->progress();
+        // result() throws a cancelled job's error before `out` is handed on.
+        try {
+            const auto& done = work.result();
+            return concluded(std::move(out), done);
+        } catch (const tool_error& e) {
+            if (e.code != "cancelled")
+                throw;
+        }
+        out.conclusion = conclusion_view{.status = "cancelled"};
+        return out;
+    }
+
+    // The job a name from run stands for, when this caller started it in the project.
+    static auto named(services& s, const std::string& project, const std::string& name, const worlds::actor& actor)
+        -> coroutine::task<std::shared_ptr<backlog::execution_ticket>> {
+        const auto id = mnemonic::number_of(name);
+        if (id && s.queue)
+            try {
+                co_return co_await s.job_queue().running_execution(s.core, *id, project, actor);
+            } catch (const tool_error& e) {
+                if (e.code != "not_found")
+                    throw;
+            }
+        throw tool_error("unknown_job", std::format("No job {} in this project; run returns job names.", name));
+    }
+};
+
+struct wait_for : tool<"wait_for",
+                       "Wait until a job finishes or a locked scope is released. Returns the finished job's result, or the "
+                       "scope's current content. Returns waiting when the service timeout passes first.",
+                       &read_only_annotations> {
+    using input = wait_input;
+    struct output {
+        enum class state_kind : std::uint8_t { not_locked, released, finished, waiting };
+        // The revision the state was seen at.
+        std::string revision;
+        state_kind state = state_kind::not_locked;
+        std::vector<locks::holder> locks{};
+        std::optional<read::output> content{};
+        // A job's result as a finished run returns it, or its stages while it still runs.
+        std::optional<start_run::output> job{};
+    };
+
+    static auto present(const output& out) -> std::string {
+        if (out.job)
+            return start_run::present(*out.job);
+        if (out.state == output::state_kind::waiting)
+            return std::format("{} waiting\n{}", out.revision, locks::describe(out.locks));
+        return std::format("{} {}\n", out.revision, json::enum_spelling(out.state)) + (out.content ? read::present(*out.content) : std::string{});
+    }
+
+    static auto run(services& s, mcp::call_context context, input in, mcp::notifier& note, const worlds::actor& actor) -> coroutine::task<output> {
+        if (in.job.value() && in.path.value())
+            throw tool_error("invalid_argument", "name a job or a path, not both");
+        if (!in.job.value() && !in.path.value())
+            throw tool_error("invalid_argument", "name the job or the locked path to wait for");
+        const auto& project = in.project.value();
+        const auto& handle = in.handle.value();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{config::resolve(*s.snapshot(), project).limits.wait_seconds};
+        if (in.job.value()) {
+            const auto work = co_await start_run::named(s, project, *in.job.value(), actor);
+            co_await start_run::follow(s, *work, deadline, note);
+            auto job = start_run::observed(*work);
+            const auto state = job.conclusion ? output::state_kind::finished : output::state_kind::waiting;
+            co_return output{.revision = job.revision, .state = state, .job = std::move(job)};
+        }
+        const auto where = locations::parse(*in.path.value());
+        auto io = s.workers.io_context().get_scheduler(s.core);
+        output out;
+        std::optional<semantic::place> seen;
+        for (;;) {
+            auto [revision, held] = co_await locks::on<locks::whose::others>(s, project, handle, where, actor, seen);
+            out.revision = std::move(revision);
+            if (held.empty())
+                break;
+            out.state = output::state_kind::released;
+            if (std::chrono::steady_clock::now() >= deadline) {
+                out.state = output::state_kind::waiting;
+                out.locks = std::move(held);
+                co_return out;
+            }
+            co_await execution::schedule_after(
+                io, std::min<std::chrono::steady_clock::duration>(std::chrono::milliseconds{200}, deadline - std::chrono::steady_clock::now()));
+        }
+        // A released path entry may still have no file behind it; then the release is the whole answer.
+        std::optional<tool_error> absent;
+        try {
+            out.content = co_await read::run(s, context, {.project = project, .handle = handle, .path = *in.path.value()}, note, actor);
+            out.revision = out.content->revision;
+        } catch (const tool_error& e) {
+            absent = e;
+        }
+        if (absent && (absent->code != "not_found" || out.state != output::state_kind::released))
+            throw *absent;
         co_return out;
     }
 };
+
+struct query : tool<"query",
+                    "Read without waiting: a job's state, result and outputs; one output's content; the lock on a scope; "
+                    "or, with no arguments, this handle's jobs and locks.",
+                    &read_only_annotations> {
+    using input = query_input;
+    struct output {
+        std::string revision;
+        std::optional<std::string> path{};
+        std::vector<locks::holder> locks{};
+        // The job named, or with no arguments the jobs this handle has running.
+        std::optional<start_run::output> job{};
+        std::vector<start_run::output> jobs{};
+    };
+
+    static auto present(const output& out) -> std::string {
+        if (out.job)
+            return start_run::present(*out.job);
+        auto text = std::format("{} {}\n", out.revision, out.path.value_or("this handle"));
+        for (const auto& job : out.jobs)
+            text += std::format("job {} runs {}{}\n", job.job, job.target, job.stage ? ", now: " + *job.stage : std::string{});
+        if (out.locks.empty())
+            return text + (out.path ? "not locked\n" : "holds no locks\n");
+        return text + locks::describe(out.locks);
+    }
+
+    static auto run(services& s, mcp::call_context, input in, mcp::notifier&, const worlds::actor& actor) -> coroutine::task<output> {
+        if (in.job.value() && in.path.value())
+            throw tool_error("invalid_argument", "name a job or a path, not both");
+        if (in.output.value() && !in.job.value())
+            throw tool_error("invalid_argument", "output names an output of a job; name the job too");
+        const auto& project = in.project.value();
+        const auto& handle = in.handle.value();
+        if (in.job.value()) {
+            if (in.output.value())
+                throw tool_error("not_implemented", "Fetching an output is not connected yet; the run result lists each output's path.");
+            const auto work = co_await start_run::named(s, project, *in.job.value(), actor);
+            auto job = start_run::observed(*work);
+            co_return output{.revision = job.revision, .job = std::move(job)};
+        }
+        if (in.path.value()) {
+            std::optional<semantic::place> seen;
+            auto [revision, held] = co_await locks::on<locks::whose::everyone>(s, project, handle, locations::parse(*in.path.value()), actor, seen);
+            co_return output{.revision = std::move(revision), .path = *in.path.value(), .locks = std::move(held)};
+        }
+        auto reply = co_await node_call(s, project, {.action = "scope_list", .session = handle}, actor, true);
+        auto& held = reply.coordination.get().locks;
+        std::erase_if(held, [&](const nodes::scope_lock& lock) { return lock.session != handle; });
+        output out{.revision = revision_name(reply.labels.get().revision_name, reply.version), .locks = locks::holders(std::move(held))};
+        if (s.queue)
+            for (const auto& work : co_await s.job_queue().executions_of(s.core, project, handle))
+                out.jobs.push_back(start_run::observed(*work));
+        co_return out;
+    }
+};
+
+struct cancel : tool<"cancel", "Cancel a job. Returns its state afterwards.", &write_annotations> {
+    using input = cancel_input;
+    using output = start_run::output;
+
+    static auto present(const output& out) -> std::string { return start_run::present(out); }
+
+    static auto run(services& s, mcp::call_context, input in, mcp::notifier& note, const worlds::actor& actor) -> coroutine::task<output> {
+        const auto& project = in.project.value();
+        const auto work = co_await start_run::named(s, project, in.job.value(), actor);
+        if (!work->done()) {
+            // A job that finishes meanwhile is no longer queued; its result is the answer.
+            try {
+                co_await s.job_queue().cancel(s.core, work->id, actor);
+            } catch (const config::not_found&) {
+            }
+            co_await start_run::follow(s, *work, std::chrono::steady_clock::now() + constants::cancel_wait, note);
+        }
+        co_return start_run::observed(*work);
+    }
+};
+
 } // namespace tools::surface
 
 export namespace tools {

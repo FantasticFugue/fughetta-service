@@ -101,6 +101,19 @@ auto backlog::running_execution(std::size_t here, std::uint64_t id, const std::s
     co_return co_await cores::call(rt_.get_scheduler(here), rt_.get_scheduler(0), std::move(find));
 }
 
+auto backlog::executions_of(std::size_t here, std::string project, std::string handle) -> coroutine::task<std::vector<std::shared_ptr<execution_ticket>>> {
+    auto list = [this, project = std::move(project), handle = std::move(handle)]() -> coroutine::task<std::vector<std::shared_ptr<execution_ticket>>> {
+        std::vector<std::shared_ptr<execution_ticket>> out;
+        for (const auto& [id, ticket] : executions_)
+            if (!ticket->done() && ticket->request.project == project && ticket->request.handle == handle)
+                out.push_back(ticket);
+        co_return out;
+    };
+    if (here == 0)
+        co_return co_await list();
+    co_return co_await cores::call(rt_.get_scheduler(here), rt_.get_scheduler(0), std::move(list));
+}
+
 auto backlog::execute_request(std::shared_ptr<execution_ticket> ticket, execution_runner run) -> coroutine::task<> {
     mcp::notifier note{[ticket](const mcp::notification& event) {
         const auto fields = event.params.to_object();

@@ -353,7 +353,7 @@ auto surface_test(tools::services& services, mcp::notifier& note, const worlds::
     expect(lines_seen.locks.size() == 1u) << surface::query::present(lines_seen);
     const auto [no_jobs, no_jobs_text] =
         co_await refusal([&] { return surface::query::run(services, {}, {.project = project, .handle = undoer, .job = std::string{"7"}}, note, actor); });
-    expect(no_jobs == "not_implemented") << no_jobs << no_jobs_text;
+    expect(no_jobs == "unknown_job") << no_jobs << no_jobs_text;
     auto wait = [&](std::string by, std::string path) {
         return surface::wait_for::run(services, {}, {.project = project, .handle = std::move(by), .path = std::move(path)}, note, actor);
     };

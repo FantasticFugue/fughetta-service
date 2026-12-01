@@ -390,6 +390,24 @@ void record_conclusion(evidence& run, const std::optional<value>& arguments, con
         run.conclusions.insert_or_assign(target, *status);
 }
 
+// The structured result a run, wait_for, query or cancel text stands for: a
+// model client gets only the text, whose first line is "@N target status...,
+// job name", so a live run is judged from it.
+auto presented_job(std::string_view text) -> std::optional<value> {
+    const auto line = text.substr(0, text.find('\n'));
+    const auto named = line.rfind(", job ");
+    if (!line.starts_with('@') || named == std::string_view::npos)
+        return {};
+    auto words = line.substr(0, named) | std::views::split(' ') | std::views::transform([](auto word) { return std::string_view{word}; });
+    const std::vector<std::string_view> parts(words.begin(), words.end());
+    if (parts.size() < 3)
+        return {};
+    object job{{"job", std::string{line.substr(named + 6)}}};
+    if (const auto status = parts[2]; status != "running")
+        job.emplace_back("conclusion", object{{"status", std::string{status}}});
+    return value{std::move(job)};
+}
+
 // Collects every string leaf of a result, so an answer can be found in the
 // text a call returned whatever the result's shape.
 void leaves(const value& item, std::vector<std::string>& out) {
@@ -1110,6 +1128,7 @@ struct omp_result {
 struct omp_event {
     std::string type;
     std::optional<omp_message> message;
+    std::optional<std::string> toolCallId;
     std::optional<std::string> toolName;
     std::optional<value> args;
     std::optional<omp_result> result;
@@ -1151,6 +1170,8 @@ auto omp_run(const std::filesystem::path& file, side which, std::string& model) 
     std::ifstream input{file};
     test::require(bool(input), "cannot open " + file.string());
     run_result result;
+    // A call's arguments arrive with its start event; its end event carries only the result.
+    std::map<std::string, value> arguments;
     for (std::string line; std::getline(input, line);) {
         if (line.empty())
             continue;
@@ -1172,8 +1193,12 @@ auto omp_run(const std::filesystem::path& file, side which, std::string& model) 
                         result.answer = std::move(*answer);
             continue;
         }
+        if (event->type == "tool_execution_start" && event->toolCallId && event->args)
+            arguments.insert_or_assign(*event->toolCallId, *event->args);
         if (event->type != "tool_execution_end" || !event->toolName)
             continue;
+        if (const auto started = event->toolCallId ? arguments.find(*event->toolCallId) : arguments.end(); started != arguments.end())
+            event->args = started->second;
         const auto& name = *event->toolName;
         const bool completed = !event->isError.value_or(false);
         ++(completed ? result.counts.calls : result.counts.failed_calls);
@@ -1195,7 +1220,7 @@ auto omp_run(const std::filesystem::path& file, side which, std::string& model) 
                 result.seen.since.insert_or_assign(tool_name, result.seen.results.size());
             }
             for (const auto& text : texts)
-                if (auto structured = json::read<value>(text))
+                if (auto structured = presented_job(text))
                     record_conclusion(result.seen, event->args, object{{"structured_content", *structured}}, "structured_content");
         }
         std::ranges::move(texts, std::back_inserter(result.seen.results));

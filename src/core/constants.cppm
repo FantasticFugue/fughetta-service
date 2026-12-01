@@ -34,6 +34,8 @@ inline constexpr auto mcp_execution_wait = std::chrono::seconds{15};
 // How long run waits for its job before it answers with the job name, and how much of a step's output it returns.
 inline constexpr auto run_budget = std::chrono::seconds{15};
 inline constexpr std::size_t run_log_tail = 4096;
+// How long cancel waits for a job to stop before answering with its state.
+inline constexpr auto cancel_wait = std::chrono::seconds{5};
 inline constexpr auto workspace_event_heartbeat = std::chrono::seconds{15};
 inline constexpr auto workspace_event_lifetime = std::chrono::minutes{5};
 inline constexpr auto language_idle = std::chrono::minutes{10};

@@ -169,6 +169,8 @@ public:
 
     struct execution_request {
         std::string project, worldline, version, actor;
+        // The handle that started it and what it runs, for the surface tools that follow it.
+        std::string handle{}, target{};
     };
     struct validation_request {
         std::string configuration;
@@ -214,6 +216,8 @@ public:
         -> coroutine::task<std::shared_ptr<execution_ticket>>;
     auto running_execution(std::size_t here, std::uint64_t id, const std::string& project, const worlds::actor& actor)
         -> coroutine::task<std::shared_ptr<execution_ticket>>;
+    // The unfinished execution jobs a handle started in a project, oldest first.
+    auto executions_of(std::size_t here, std::string project, std::string handle) -> coroutine::task<std::vector<std::shared_ptr<execution_ticket>>>;
     struct activity {
         std::size_t queued = 0, running = 0;
     };
