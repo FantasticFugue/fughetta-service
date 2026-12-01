@@ -63,6 +63,8 @@ struct config_result {
     std::string export_error{};
     std::vector<std::string> export_skipped{};
     std::string dependency_cache{};
+    // How the queue answered: executed, shared with an equal job in flight, or cache.
+    std::string reuse{};
     builds::timings timings{};
     std::vector<semantic::artifact_receipt> artifact_receipts{};
     std::vector<std::string> runtime_observation_configurations{};
@@ -187,11 +189,17 @@ public:
             std::lock_guard guard{progress_mutex_};
             return progress_;
         }
+        // The stages the job has left behind, oldest first.
+        auto stages() const -> std::vector<std::string> {
+            std::lock_guard guard{progress_mutex_};
+            return stages_;
+        }
 
     private:
         friend class backlog;
         mutable std::mutex progress_mutex_;
         std::string progress_ = "Preparing execution inputs";
+        std::vector<std::string> stages_;
         std::optional<results> result_;
         std::exception_ptr error_;
         std::atomic<bool> finished_{false};
@@ -1826,6 +1834,7 @@ auto execute(services& s, mcp::call_context context, std::string project, std::s
             named.stage = config.name + ": " + p.stage;
             note(progress_note(named));
         }));
+        r.reuse = held->reuse();
         r.dependency_cache = dependency_status;
         r.timings.dependency_seconds = dependency_seconds;
         r.timings.client_sync_seconds = context.client_sync_seconds;

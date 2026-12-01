@@ -884,11 +884,7 @@ struct remove : tool<"remove", "Remove a file or directory. undo restores it.", 
     }
 };
 
-using run = pending<"run",
-                    "Run an operation, task, task output or run configuration on the current source. Returns the conclusion, "
-                    "diagnostics, failed tests, the log tail and outputs when it finishes within a short budget; otherwise the "
-                    "job name to pass to wait_for.",
-                    run_input, "Use execute meanwhile.", &execution_annotations>;
+// run (start_run) is defined in the tools module, beside the job queue it starts jobs on.
 
 // Locks on a scope. Waiting never takes the lock: once the holder lets go, the waiter rereads and writes like anyone else.
 namespace locks {

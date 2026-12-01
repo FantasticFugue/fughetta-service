@@ -180,6 +180,44 @@ inline auto phrase(std::uint64_t seed) -> std::string {
 // The name drawn from a hex digest, such as the hash of an operation ID.
 inline auto phrase(std::string_view digest) -> std::string { return phrase(util::parse_number<std::uint64_t>(digest.substr(0, 16), 16).value_or(0)); }
 
+// The seed a name was drawn from, so that phrase(*seed(name)) == name; nothing for a text that is not three listed words.
+inline auto seed(std::string_view text) -> std::optional<std::uint64_t> {
+    std::uint64_t out = 0;
+    int count = 0;
+    for (auto part : std::views::split(text, '-')) {
+        const auto word = std::string_view{part.begin(), part.end()};
+        const auto found = std::ranges::lower_bound(words, word);
+        if (count == 3 || found == words.end() || *found != word)
+            return std::nullopt;
+        out |= static_cast<std::uint64_t>(found - words.begin()) << (11 * count++);
+    }
+    if (count != 3)
+        return std::nullopt;
+    return out;
+}
+
+namespace detail {
+inline constexpr std::uint64_t name_bits = (std::uint64_t{1} << 33) - 1;
+inline constexpr std::uint64_t spread = 0x9e3779b97f4a7c15;
+// The inverse of spread modulo 2^64 by Newton's iteration; each step doubles the correct low bits, from three.
+inline constexpr std::uint64_t gather = [] {
+    std::uint64_t x = spread;
+    for (int i = 0; i < 6; ++i)
+        x *= 2 - spread * x;
+    return x;
+}();
+static_assert(spread * gather == 1);
+} // namespace detail
+
+// The name of a counter value below 2^33: consecutive values draw unrelated names, and number_of gives the value back.
+inline auto numbered(std::uint64_t value) -> std::string { return phrase((value * detail::spread) & detail::name_bits); }
+inline auto number_of(std::string_view name) -> std::optional<std::uint64_t> {
+    const auto drawn = seed(name);
+    if (!drawn)
+        return std::nullopt;
+    return (*drawn * detail::gather) & detail::name_bits;
+}
+
 // Whether a text has the shape of an assigned name: three listed words joined by hyphens.
 inline auto well_formed(std::string_view text) -> bool {
     int count = 0;

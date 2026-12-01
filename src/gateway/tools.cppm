@@ -20,6 +20,7 @@ export import templates;
 export import publication;
 import native;
 import delivery;
+import mnemonic;
 
 export import :analysis;
 export import :surface;
@@ -337,6 +338,181 @@ struct artifact : tool<"artifact",
     }
 };
 
+} // namespace tools
+
+export namespace tools::surface {
+struct start_run : tool<"run",
+                        "Run an operation, task, task output or run configuration on the current source. Returns the conclusion, "
+                        "diagnostics, failed tests, the log tail and outputs when it finishes within a short budget; otherwise the "
+                        "job name to pass to wait_for.",
+                        &execution_annotations> {
+    using input = run_input;
+    struct conclusion_view {
+        // passed or failed.
+        std::string status;
+        double seconds = 0;
+        // Answered from an earlier equal run instead of executing.
+        bool cached = false;
+    };
+    struct diagnostic_view {
+        std::string path;
+        std::uint32_t line = 0;
+        std::string severity, message;
+    };
+    struct tests_view {
+        std::uint32_t total = 0, failed = 0, skipped = 0;
+        std::vector<std::string> failures{};
+    };
+    struct output_view {
+        std::string name, path, digest;
+        std::uint64_t size = 0;
+        bool executable = false;
+    };
+    struct output {
+        std::string revision, target, job;
+        std::optional<conclusion_view> conclusion{};
+        std::optional<std::string> error{};
+        std::vector<diagnostic_view> diagnostics{};
+        std::optional<tests_view> tests{};
+        std::string log{};
+        std::vector<output_view> outputs{};
+        // While the job runs: the stages it has finished and the one it is in.
+        std::vector<std::string> stages{};
+        std::optional<std::string> stage{};
+    };
+
+    static auto present(const output& out) -> std::string {
+        auto text = std::format("{} {} ", out.revision, out.target);
+        if (!out.conclusion) {
+            text += std::format("running, job {}", out.job);
+            for (const auto& stage : out.stages)
+                text += "\ndone: " + stage;
+            if (out.stage)
+                text += "\nnow: " + *out.stage;
+            return text + "\nCall wait_for with this job.";
+        }
+        const auto& c = *out.conclusion;
+        text += std::format("{} in {:.1f}s{}, job {}", c.status, c.seconds, c.cached ? " from cache" : "", out.job);
+        if (out.error)
+            text += "\nerror: " + *out.error;
+        for (const auto& d : out.diagnostics)
+            text += std::format("\n{}:{}: {}: {}", d.path, d.line, d.severity, d.message);
+        if (out.tests) {
+            text += std::format("\ntests: {} of {} failed", out.tests->failed, out.tests->total);
+            if (out.tests->skipped)
+                text += std::format(", {} skipped", out.tests->skipped);
+            for (const auto& name : out.tests->failures)
+                text += "\n- " + name;
+        }
+        if (!out.log.empty())
+            text += "\n```\n" + out.log + (out.log.ends_with('\n') ? "" : "\n") + "```";
+        for (const auto& o : out.outputs)
+            text += std::format("\noutput {}: {} ({} bytes{})", o.name, o.path, o.size, o.executable ? ", executable" : "");
+        return text;
+    }
+
+    // The end of a step's output, cut at a line start.
+    static auto tail(std::string_view log) -> std::string {
+        if (log.size() <= constants::run_log_tail)
+            return std::string{log};
+        auto rest = log.substr(log.size() - constants::run_log_tail);
+        if (const auto line = rest.find('\n'); line != std::string_view::npos)
+            rest.remove_prefix(line + 1);
+        return std::string{rest};
+    }
+
+    static auto concluded(output out, const results& done) -> output {
+        if (done.results.empty())
+            throw tool_error("failed", "The run produced no result.");
+        const auto& r = done.results.front();
+        if (r.error_code == "no_worker")
+            throw tool_error("unmet_requires", r.error);
+        out.conclusion = conclusion_view{.status = r.ok ? "passed" : "failed", .seconds = r.seconds, .cached = r.reuse == "cache"};
+        if (!r.error.empty())
+            out.error = r.error;
+        for (const auto& d : r.diagnostics)
+            out.diagnostics.push_back({d.file, d.line, d.severity, d.message});
+        if (r.tests)
+            out.tests = tests_view{r.tests->total, r.tests->failed, r.tests->skipped, r.tests->failed_tests};
+        // The log of the step that failed, or of the last step when all passed.
+        const auto failed = std::ranges::find_if(r.steps, [](const step_result& step) { return step.exit_code != 0; });
+        if (failed != r.steps.end())
+            out.log = tail(failed->output);
+        else if (!r.steps.empty())
+            out.log = tail(r.steps.back().output);
+        for (const auto& file : r.exports)
+            out.outputs.push_back({file.name, file.path, file.digest.str(), file.size, file.executable});
+        return out;
+    }
+
+    static auto run(services& s, mcp::call_context context, input in, mcp::notifier& note, const worlds::actor& actor) -> coroutine::task<output> {
+        const auto project = project_of(in);
+        auto target = std::move(in.target.value());
+        auto settings = s.snapshot();
+        services pinned{settings, s.workers, s.files, s.core, s.queue};
+        const auto effective = co_await detail::with_discovered(pinned, config::resolve(*settings, project));
+        std::vector<std::string> names;
+        if (in.configuration.value())
+            names.push_back(*in.configuration.value());
+        const auto& config = effective.pick(names, target).front().get();
+        try {
+            builds::resolve(config.build, target);
+        } catch (const std::invalid_argument& error) {
+            throw tool_error("unknown_target", std::format("{} in configuration {}", error.what(), config.name));
+        }
+        const bool plain = !in.targets.value() && !in.filter.value() && !in.labels.value() && !in.args.value();
+        auto job = detail::operation(config,
+                                     {.target = target,
+                                      .parameters = {.targets = in.targets.value().value_or(std::vector<std::string>{}),
+                                                     .args = in.args.value().value_or(std::vector<std::string>{}),
+                                                     .filter = in.filter.value(),
+                                                     .labels = in.labels.value()}},
+                                     target == "test" && plain);
+        for (auto& [key, value] : in.env.value().value_or(builds::environment{}))
+            job.config.env.insert_or_assign(key, value);
+        const std::string line{"main"};
+        const auto head = co_await node_call(pinned, project, {.action = "head", .worldline = line}, actor, true);
+        // The cache answers only builds until adapters declare which tasks may be cached.
+        const bool cacheable = target == "build";
+        auto perform = [settings, context, project, actor, target, cacheable, line, version = head.version,
+                        job = std::move(job)](services& zero, mcp::notifier& progress) mutable -> coroutine::task<results> {
+            services frozen{settings, zero.workers, zero.files, zero.core, zero.queue};
+            context.project = project;
+            std::vector<detail::planned_job> jobs;
+            jobs.push_back(std::move(job));
+            co_return co_await execute_all(frozen, context, project, target, cacheable, false, std::move(jobs), progress, line, version, actor, false);
+        };
+        output out{.revision = revision_name(head.labels.get().revision_name, head.version), .target = target};
+        if (!context.bounded_execution || !s.queue) {
+            auto done = co_await perform(s, note);
+            co_return concluded(std::move(out), done);
+        }
+        auto work = co_await s.job_queue().start_execution(s.core, backlog::execution_request{project, line, out.revision, worlds::identity_key(actor)},
+                                                           std::move(perform));
+        out.job = mnemonic::numbered(work->id);
+        const auto deadline = std::chrono::steady_clock::now() + constants::run_budget;
+        auto io = s.workers.io_context().get_scheduler(s.core);
+        std::string last;
+        while (!work->done() && std::chrono::steady_clock::now() < deadline) {
+            if (auto progress = work->progress(); progress != last) {
+                last = std::move(progress);
+                note({.method = "notifications/progress", .params = json::object{{"message", last}}});
+            }
+            co_await execution::schedule_after(
+                io, std::min<std::chrono::steady_clock::duration>(std::chrono::milliseconds{50}, deadline - std::chrono::steady_clock::now()));
+        }
+        if (work->done()) {
+            auto done = work->result();
+            co_return concluded(std::move(out), done);
+        }
+        out.stages = work->stages();
+        out.stage = work->progress();
+        co_return out;
+    }
+};
+} // namespace tools::surface
+
+export namespace tools {
 // Sent to every client at initialization.
 inline constexpr std::string_view guidance =
     "Use read, grep and symbol to find code, and edit, write, move and remove to change it. "
@@ -348,7 +524,7 @@ inline constexpr std::string_view guidance =
     "diff, undo and redo look at and reverse your own contributions.";
 
 // The twenty tools of the surface, then the interim tools that answer until each surface tool is connected.
-using standard = toolbox<surface::read, surface::grep, surface::edit, surface::write, surface::move, surface::remove, surface::run, surface::wait_for,
+using standard = toolbox<surface::read, surface::grep, surface::edit, surface::write, surface::move, surface::remove, surface::start_run, surface::wait_for,
                          surface::query, surface::cancel, surface::configurations, surface::symbol, surface::usages, surface::impact, surface::diff,
                          surface::undo, surface::redo, surface::history, surface::fork, surface::configure, source_diff, symbol_inspect, symbol_relations,
                          symbol_check, project_info, contributions, operation_call, artifact>;

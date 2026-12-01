@@ -31,6 +31,9 @@ inline constexpr char repository_database[] = "repository.sqlite";
 inline constexpr auto client_sync_limit = std::chrono::hours{24};
 inline constexpr auto mcp_heartbeat = std::chrono::seconds{15};
 inline constexpr auto mcp_execution_wait = std::chrono::seconds{15};
+// How long run waits for its job before it answers with the job name, and how much of a step's output it returns.
+inline constexpr auto run_budget = std::chrono::seconds{15};
+inline constexpr std::size_t run_log_tail = 4096;
 inline constexpr auto workspace_event_heartbeat = std::chrono::seconds{15};
 inline constexpr auto workspace_event_lifetime = std::chrono::minutes{5};
 inline constexpr auto language_idle = std::chrono::minutes{10};

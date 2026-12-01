@@ -364,6 +364,20 @@ static constexpr auto front_suite = [] {
                 expect(model_miss.status == 200 && builds == 6);
                 model_object = co_await h.files.read_model(0, "app", {.model = model_digest, .object = {digest}});
                 expect(model_object.parts.at(0).total == data.size()) << "an evicted model is republished on the same cache lookup";
+                // run answers within its budget with the conclusion, the log tail and the outputs, first naming the revision it ran.
+                const auto ran = co_await h.mcp(io, call("run", R"({"project":"app","target":"build"})"));
+                const auto ran_result = tool_result(ran.body);
+                expect(fatal(!ran_result.isError && !ran_result.content.empty())) << ran.body;
+                const auto ran_view = mcp_data<tools::surface::start_run::output>(ran_result);
+                expect(ran_view.revision.starts_with("@") && ran_view.target == "build" && !ran_view.job.empty()) << ran.body;
+                expect(ran_view.conclusion && ran_view.conclusion->status == "passed") << ran.body;
+                expect(std::ranges::any_of(ran_view.outputs, [](const auto& o) { return o.name == "binary" && o.path == "app"; })) << ran.body;
+                const auto ran_text = json::write(ran_result.content.front());
+                expect(ran_text.contains(ran_view.revision + " build passed in ") && ran_text.contains("output binary: app (")) << ran_text;
+                const auto unknown = co_await h.mcp(io, call("run", R"({"project":"app","target":"nope"})"));
+                expect(tool_result(unknown.body).isError && unknown.body.contains("unknown_target") && unknown.body.contains("compile") &&
+                       unknown.body.contains("in configuration native"))
+                    << unknown.body;
                 remove_project = true;
                 const auto removed = co_await h.mcp(io, call("execute", R"({"project":"app","operation":"build","fresh":true})"));
                 const auto removed_result = mcp_data<tools::results>(tool_result(removed.body));
@@ -1317,14 +1331,14 @@ static constexpr auto front_suite = [] {
         expect(a[0].session.empty());
         expect(a[0].status == 200 && !a[0].body.contains("outputSchema"));
         expect(!a[0].body.contains(R"("name":"task")"));
-        for (auto name : {"read", "grep", "edit", "write", "move", "remove", "wait_for", "query"})
+        for (auto name : {"read", "grep", "edit", "write", "move", "remove", "run", "wait_for", "query"})
             expect(a[0].body.contains(std::format(R"("name":"{}")", name)));
         // Surface tools that are not connected yet, and the interim tools, stay out of the list.
-        for (auto name : {"run", "history", "fork", "symbol", "symbol_inspect", "symbol_relations", "symbol_check", "project_info", "execute", "contributions",
+        for (auto name : {"history", "fork", "symbol", "symbol_inspect", "symbol_relations", "symbol_check", "project_info", "execute", "contributions",
                           "artifact", "source_diff"})
             expect(!a[0].body.contains(std::format(R"("name":"{}")", name))) << name;
         const auto catalog = json::read<json::value>(a[0].body)->to_object()->get("result")->to_object()->get("tools")->to_array().value();
-        expect(catalog.size() == 8u);
+        expect(catalog.size() == 9u);
         std::println("tools/list bytes: {}", a[0].body.size());
         for (auto name : {"source_read", "source_search", "source_edit"})
             expect(!a[0].body.contains(std::format(R"("name":"{}")", name)));
@@ -1345,6 +1359,9 @@ static constexpr auto front_suite = [] {
             expect(hints.get("readOnlyHint") == json::value{false}) << name;
             expect(hints.get("destructiveHint") == json::value{true}) << name;
         }
+        // run executes project code: it changes nothing in the source, but its commands may reach anywhere.
+        expect(annotations.at("run").get("openWorldHint") == json::value{true});
+        expect(annotations.at("run").get("idempotentHint") == json::value{false});
         expect(a[1].status == 405);
         expect(a[2].status == 400 && a[2].body.contains("-32700"));
         expect(a[3].status == 400);

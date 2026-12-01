@@ -111,7 +111,11 @@ auto backlog::execute_request(std::shared_ptr<execution_ticket> ticket, executio
             return;
         if (const auto text = message->to_string()) {
             std::lock_guard guard{ticket->progress_mutex_};
-            ticket->progress_ = *text;
+            if (*text != ticket->progress_) {
+                if (!std::ranges::contains(ticket->stages_, ticket->progress_))
+                    ticket->stages_.push_back(std::move(ticket->progress_));
+                ticket->progress_ = *text;
+            }
         }
     }};
     try {

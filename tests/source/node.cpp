@@ -660,6 +660,15 @@ const auto cases = [] {
         auto pinned = good(node, {.action = "scope_register", .revision = base.version, .declaration_ranges = {{"run", {"a.cpp", 4, 7}}}});
         expect(pinned.declaration_anchors.at("run") == original.declaration_anchors.at("run"));
     };
+    "numbered names give their counter value back"_test = [] {
+        for (const std::uint64_t value : {std::uint64_t{0}, std::uint64_t{1}, std::uint64_t{2}, std::uint64_t{12345}, (std::uint64_t{1} << 33) - 1}) {
+            const auto name = mnemonic::numbered(value);
+            expect(mnemonic::well_formed(name)) << name;
+            expect(mnemonic::number_of(name) == std::optional{value}) << name;
+        }
+        expect(mnemonic::numbered(1) != mnemonic::numbered(2));
+        expect(!mnemonic::number_of("not-a-name"));
+    };
     "closing a handle releases the scopes its writes hold and keeps its contributions"_test = [] {
         test::scratch tmp{"scope-sessions"};
         nodes::local_node node{tmp.dir / "a"};
