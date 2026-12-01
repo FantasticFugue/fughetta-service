@@ -9,7 +9,7 @@ set(HOST_MODULES linux/transport backend containerd oci protobuf resources)
 set(HOST_LIBRARIES httpant::imports)
 set(HOST_SERVICE managed)
 
-set(DEVICE_ADMIN posix/admin)
+set(LOCAL_ADMIN posix/administration)
 
 # Relative relocations packed as RELR: about a fifth of each sanitized debug executable.
 add_link_options(LINKER:-z,pack-relative-relocs)

@@ -19,6 +19,9 @@ import runtime;
 import host;
 import enrollment;
 import publiccache;
+import administration;
+import profiles;
+import world;
 #if defined(FUGHETTA_ENABLE_DEVICE_ENROLLMENT)
 import content;
 import durability;
@@ -28,6 +31,50 @@ import worker;
 #endif
 
 namespace gateway {
+// `fughetta-service import|export` reach the running service through this endpoint in the storage directory.
+struct exchange_order {
+    std::string action, project, directory;
+};
+struct exchange_outcome {
+    std::string code = "ok", reason{};
+    std::vector<std::string> paths{};
+    std::uint64_t files = 0, written = 0, removed = 0;
+    std::string revision{};
+    bool created = false;
+    std::string preset{};
+};
+inline constexpr std::string_view exchange_endpoint = "projects";
+inline const administration::limits exchange_bounds{
+    .request = 64 * 1024, .response = 4 * 1024 * 1024, .receive = std::chrono::seconds{5}, .wait = std::chrono::hours{2}};
+inline auto exchange_root(const std::filesystem::path& storage) -> std::filesystem::path { return storage / "admin"; }
+
+// A first import seeds the project's ignore list from the directory's top-level `.gitignore`; a negation removes the patterns it contradicts.
+inline auto seeded_ignore(const std::filesystem::path& directory) -> std::vector<std::string> {
+    std::vector<std::string> out;
+    std::ifstream input{directory / ".gitignore"};
+    for (std::string line; std::getline(input, line);) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t'))
+            line.pop_back();
+        if (line.empty() || line.starts_with('#'))
+            continue;
+        if (line.starts_with('!')) {
+            auto kept = line.substr(1);
+            std::erase_if(out, [&](const std::string& pattern) { return content::ignored(pattern, kept); });
+            continue;
+        }
+        out.push_back(std::move(line));
+    }
+    return out;
+}
+
+inline auto top_level_names(const std::filesystem::path& directory) -> std::set<std::string, std::less<>> {
+    std::set<std::string, std::less<>> names;
+    for (const auto& entry : std::filesystem::directory_iterator{directory})
+        if (entry.is_regular_file())
+            names.insert(entry.path().filename().string());
+    return names;
+}
+
 #if defined(FUGHETTA_ENABLE_DEVICE_ENROLLMENT)
 inline constexpr std::string_view core_storage_marker = "core-storage";
 
@@ -146,6 +193,7 @@ public:
             if (remote)
                 children.spawn(accept_tunnels(*remote, here, children));
             if (core == 0) {
+                serve_exchanges();
                 children.spawn(queue_->serve(io));
 #if defined(FUGHETTA_ENABLE_DEVICE_ENROLLMENT)
                 if (route_)
@@ -225,6 +273,80 @@ private:
         front::server http;
     };
 
+    // Requests are served one at a time on their own thread; each runs as a task on core zero.
+    void serve_exchanges() {
+        const auto root = exchange_root(server_.storage);
+        std::filesystem::create_directories(root);
+        administration::prepare(root);
+        auto ready = std::make_shared<std::promise<void>>();
+        auto started = ready->get_future();
+        exchanges_ = std::jthread([this, root, ready](std::stop_token stop) {
+            try {
+                administration::serve(root, exchange_endpoint, exchange_bounds, stop, *ready,
+                                      [this, stop](std::string_view text) { return relay(std::string{text}, stop); });
+            } catch (...) {
+                try {
+                    ready->set_exception(std::current_exception());
+                } catch (const std::future_error&) {
+                    logging::error("gateway: the local administration endpoint stopped unexpectedly");
+                }
+            }
+        });
+        started.get();
+    }
+
+    auto relay(std::string text, std::stop_token stop) -> std::string {
+        auto done = std::make_shared<std::promise<std::string>>();
+        auto reply = done->get_future();
+        rt_.post(0, [this, text = std::move(text), done] { rt_.spawn(0, answer(std::move(text), done)); });
+        while (reply.wait_for(std::chrono::milliseconds{100}) != std::future_status::ready)
+            if (stop.stop_requested())
+                return json::write(exchange_outcome{.code = "unavailable", .reason = "the service is stopping"});
+        return reply.get();
+    }
+
+    auto answer(std::string text, std::shared_ptr<std::promise<std::string>> done) -> coroutine::task<> {
+        exchange_outcome out;
+        try {
+            out = co_await exchange(text);
+        } catch (const std::exception& failure) {
+            out = {.code = "invalid_argument", .reason = failure.what()};
+        }
+        done->set_value(json::write(out));
+    }
+
+    auto exchange(std::string_view text) -> coroutine::task<exchange_outcome> {
+        auto order = json::read<exchange_order>(text);
+        if (!order || (order->action != "import" && order->action != "export"))
+            co_return exchange_outcome{.code = "invalid_argument", .reason = "expected {action: import|export, project, directory}"};
+        const bool inbound = order->action == "import";
+        const std::filesystem::path directory{order->directory};
+        if (!directory.is_absolute() || !std::filesystem::is_directory(directory))
+            co_return exchange_outcome{.code = "invalid_argument", .reason = "the directory must be an existing absolute path"};
+        exchange_outcome out;
+        if (!hub_.current(0)->projects.contains(order->project)) {
+            if (!inbound)
+                co_return exchange_outcome{.code = "not_found", .reason = "no project named " + order->project};
+            config::settings created{.ignore = seeded_ignore(directory)};
+            if (auto recipe = recipes::detect(top_level_names(directory))) {
+                out.preset = std::string{recipe->view()};
+                created.presets = recipes::presets{{"default", recipes::preset{.recipe = *recipe}}};
+            }
+            co_await hub_.edit(0, [&](config::store& st) { st.put_project(order->project, created, 0); });
+            out.created = true;
+        }
+        auto reply = co_await files_.exchange(0, order->project, inbound ? jobs::exchange_action::inbound : jobs::exchange_action::outbound, order->directory,
+                                              worlds::service_actor("admin"));
+        out.code = reply.code;
+        out.reason = reply.reason;
+        out.paths = std::move(reply.paths);
+        out.files = reply.files;
+        out.written = reply.written;
+        out.removed = reply.removed;
+        out.revision = reply.revision;
+        co_return out;
+    }
+
     auto accept_http(listener& l, per_core& here, coroutine::scope& children) -> coroutine::task<> {
         for (;;) {
             auto [connection, peer] = co_await net::async_accept(l);
@@ -266,6 +388,7 @@ private:
     storage::registry files_;
     std::vector<std::unique_ptr<per_core>> cores_;
     std::unique_ptr<tools::backlog> queue_;
+    std::jthread exchanges_;
 };
 } // namespace gateway
 
@@ -286,6 +409,35 @@ auto add_token(int argc, char** argv) -> int {
     server.auth.tokens.push_back({.name = arguments.get<std::string>("name"), .hash = keyring::hash(token), .role = role});
     store.put_server(server, doc->revisions.server);
     std::println("{}", token);
+    return 0;
+}
+
+// `fughetta-service import|export PROJECT DIRECTORY [config.json]` asks the running service to copy a directory in or the mainline out.
+export int exchange_cli(int argc, char** argv) {
+    if (argc < 3 || argc > 4)
+        throw std::invalid_argument("usage: fughetta-service import|export PROJECT DIRECTORY [config.json]");
+    const std::filesystem::path file = argc == 4 ? argv[3] : "config.json";
+    const auto doc = config::load(file);
+    auto directory = std::filesystem::weakly_canonical(std::filesystem::absolute(argv[2]));
+    if (!directory.has_filename())
+        directory = directory.parent_path();
+    const gateway::exchange_order order{.action = argv[0], .project = argv[1], .directory = directory.string()};
+    auto text = administration::request(gateway::exchange_root(doc.server.storage), gateway::exchange_endpoint, json::write(order), gateway::exchange_bounds);
+    auto out = json::read<gateway::exchange_outcome>(text);
+    if (!out)
+        throw std::runtime_error("invalid response from the local administration endpoint");
+    if (out->code != "ok") {
+        std::println(std::cerr, "{}: {}", out->code, out->reason);
+        for (const auto& path : out->paths)
+            std::println(std::cerr, "  {}", path);
+        return 1;
+    }
+    if (out->created)
+        std::println("created project {}{}", order.project, out->preset.empty() ? "" : " with preset " + out->preset);
+    if (order.action == "import")
+        std::println("{} files, {} changed, {}", out->files, out->written, out->revision);
+    else
+        std::println("{} written, {} deleted, {}", out->written, out->removed, out->revision);
     return 0;
 }
 

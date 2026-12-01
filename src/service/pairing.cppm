@@ -1,5 +1,6 @@
 export module pairing;
 import std;
+import administration;
 import utility;
 import build;
 import toolchain;
@@ -18,10 +19,9 @@ import httpant.tls;
 import tls;
 
 export namespace pairing {
-using handler = std::function<std::string(std::string_view)>;
-void prepare_admin(const std::filesystem::path& root);
-void serve_admin(const std::filesystem::path& root, std::stop_token stop, std::promise<void>& ready, const handler& handle);
-auto admin_request(const std::filesystem::path& root, std::string_view action) -> std::string;
+// The enrollment endpoint lives in the device state directory and accepts only the short `start` and `status` actions.
+inline constexpr std::string_view endpoint = "enrollment";
+inline const administration::limits bounds{};
 
 class manager {
 public:
@@ -29,14 +29,14 @@ public:
         : settings_(*doc.enrollment), root_(std::filesystem::path{doc.server.storage} / "device"), instance_(std::move(instance)), tools_(doc.tools),
           sdks_(doc.sdk_manifests), backend_(doc.worker_backend) {
         std::filesystem::create_directories(root_);
-        prepare_admin(root_);
+        administration::prepare(root_);
         lock_.emplace(root_, "device enrollment");
         resume_registration();
         auto ready = std::make_shared<std::promise<void>>();
         auto started = ready->get_future();
         admin_ = std::jthread([this, ready](std::stop_token stop) {
             try {
-                serve_admin(root_, stop, *ready, [this](std::string_view action) { return command(action); });
+                administration::serve(root_, endpoint, bounds, stop, *ready, [this](std::string_view action) { return command(action); });
             } catch (...) {
                 try {
                     ready->set_exception(util::capture_current_exception());

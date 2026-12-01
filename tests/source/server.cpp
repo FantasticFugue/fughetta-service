@@ -14,6 +14,7 @@ import fleet;
 import mcp;
 import support;
 import fixture;
+import content;
 
 namespace {
 using namespace boost::ut;
@@ -132,6 +133,100 @@ static constexpr auto cases = [] {
         stop.request_stop();
         expect(throws<source::stopped>([&] { source::call(endpoint, capture, stop.get_token()); }));
         expect(source::call(endpoint, capture).replayed);
+    };
+
+    "directory import and export keep the mainline and the directory equal"_test = [] {
+        test::scratch tmp{"source-exchange"};
+        test::source_service server{tmp.dir / "source"};
+        const worlds::actor tester{.issuer = "token", .user = "tester", .caller = "suite", .role = "owner"};
+        auto endpoint = server.endpoint();
+        const auto dir = tmp.dir / "checkout";
+        const auto executable = [](const std::filesystem::path& p, bool on) {
+            std::filesystem::permissions(p, std::filesystem::perms::owner_exec,
+                                         on ? std::filesystem::perm_options::add : std::filesystem::perm_options::remove);
+        };
+        const auto runs = [](const std::filesystem::path& p) {
+            return (std::filesystem::status(p).permissions() & std::filesystem::perms::owner_exec) != std::filesystem::perms::none;
+        };
+        test::spit(dir / "a.txt", "one\n");
+        test::spit(dir / "bin/run.sh", "#!/bin/sh\n");
+        executable(dir / "bin/run.sh", true);
+        test::spit(dir / "data.bin", std::string{"\0\1\2", 3});
+        test::spit(dir / ".git/HEAD", "ref: refs/heads/main\n");
+        test::spit(dir / "build/out.o", "object");
+        auto exchange = [&](jobs::exchange_action action) {
+            return source::call(
+                endpoint, jobs::node_exchange{
+                              .project = "app", .ignore = {"build/"}, .principal = jobs::source_identity(tester), .action = action, .directory = dir.string()});
+        };
+        auto call = [&](nodes::node_request request) {
+            return source::call(endpoint, jobs::node_call{.project = "app", .principal = jobs::source_identity(tester), .request = std::move(request)});
+        };
+        auto read = [&](std::string path) {
+            auto out = call({.action = "read", .target = std::move(path)});
+            return out.code == "ok" && out.files.size() == 1u ? std::optional{out.files[0]} : std::nullopt;
+        };
+        auto apply = [&](std::string op, std::vector<nodes::edit> edits) {
+            auto head = call({.action = "head"});
+            return call(
+                {.action = "apply", .operation = content::hash_of(op).str(), .caller_operation = op, .expected = head.frontier, .edits = std::move(edits)});
+        };
+
+        auto first = exchange(jobs::exchange_action::inbound);
+        expect((first.code == "ok") >> fatal) << first.reason;
+        expect(first.files == 3u && first.written == 3u && first.revision.starts_with('@'));
+        auto tree = call({.action = "tree"});
+        expect(tree.files.size() == 3u);
+        expect(read("a.txt") && read("a.txt")->text == "one\n");
+        expect(read("bin/run.sh") && read("bin/run.sh")->executable);
+        expect(!read(".git/HEAD") && !read("build/out.o"));
+        expect(exchange(jobs::exchange_action::inbound).written == 0u) << "an unchanged directory imports nothing";
+
+        // Content and mode of one file change together; a file appears and one disappears.
+        test::spit(dir / "bin/run.sh", "#!/bin/sh\nexit 0\n");
+        executable(dir / "bin/run.sh", false);
+        test::spit(dir / "b.txt", "two\n");
+        std::filesystem::remove(dir / "data.bin");
+        auto second = exchange(jobs::exchange_action::inbound);
+        expect((second.code == "ok") >> fatal) << second.reason;
+        expect(second.written == 4u);
+        expect(read("bin/run.sh") && read("bin/run.sh")->text == "#!/bin/sh\nexit 0\n" && !read("bin/run.sh")->executable);
+        expect(read("b.txt") && !read("data.bin"));
+
+        // The mainline moves on; export writes it back and leaves files it never imported alone.
+        expect(apply("edit-a", {{.kind = nodes::edit_kind::edit, .path = "a.txt", .text = "more\n", .offset = 4}}).code == "ok");
+        expect(apply("remove-b", {{.kind = nodes::edit_kind::remove, .path = "b.txt"}}).code == "ok");
+        expect(apply("create-c", {{.kind = nodes::edit_kind::create, .path = "src/c.txt", .text = "three\n"}}).code == "ok");
+        test::spit(dir / "local.txt", "mine");
+        auto out = exchange(jobs::exchange_action::outbound);
+        expect((out.code == "ok") >> fatal) << out.reason;
+        expect(out.written == 2u && out.removed == 1u);
+        expect(test::slurp(dir / "a.txt") == "one\nmore\n" && test::slurp(dir / "src/c.txt") == "three\n");
+        expect(!std::filesystem::exists(dir / "b.txt") && test::slurp(dir / "local.txt") == "mine");
+        expect(!runs(dir / "bin/run.sh"));
+        const auto stamp = std::filesystem::last_write_time(dir / "a.txt");
+        auto again = exchange(jobs::exchange_action::outbound);
+        expect(again.code == "ok" && again.written == 0u && again.removed == 0u);
+        expect(std::filesystem::last_write_time(dir / "a.txt") == stamp);
+
+        // A directory edited since the last exchange is not overwritten, and nothing else is written either.
+        expect(apply("edit-a-again", {{.kind = nodes::edit_kind::edit, .path = "a.txt", .text = "x", .offset = 0}}).code == "ok");
+        expect(apply("create-d", {{.kind = nodes::edit_kind::create, .path = "d.txt", .text = "four\n"}}).code == "ok");
+        test::spit(dir / "a.txt", "edited by hand\n");
+        auto refused = exchange(jobs::exchange_action::outbound);
+        expect(refused.code == nodes::code::directory_changed);
+        expect(refused.paths == std::vector<std::string>{"a.txt"});
+        expect(test::slurp(dir / "a.txt") == "edited by hand\n" && !std::filesystem::exists(dir / "d.txt"));
+        // Importing first takes the hand edit in; the next export writes the merged mainline.
+        auto resolved = exchange(jobs::exchange_action::inbound);
+        expect((resolved.code == "ok") >> fatal) << resolved.reason;
+        expect(exchange(jobs::exchange_action::outbound).code == "ok");
+        expect(test::slurp(dir / "d.txt") == "four\n");
+
+        std::filesystem::create_symlink("a.txt", dir / "link");
+        auto special = exchange(jobs::exchange_action::inbound);
+        expect(special.code == nodes::code::unsupported_content);
+        expect(special.paths == std::vector<std::string>{"link"});
     };
 
     "node operation receipts use the project key across workspace callers"_test = [] {

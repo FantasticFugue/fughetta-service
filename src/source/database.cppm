@@ -69,6 +69,51 @@ void local_node::expire_idle_sessions() {
     state_->trim_kernel();
 }
 
+auto local_node::exchanged(std::string_view directory) const -> std::optional<exchange_record> {
+    auto& s = *state_;
+    read_snapshot snapshot{*s.db};
+    statement head{*s.db, "SELECT frontier, pending FROM exchanges WHERE directory=?1"};
+    head.text(1, directory);
+    if (!head.next())
+        return std::nullopt;
+    exchange_record out{json_strings(head.data(0)), {}, head.data(1), {}};
+    statement files{*s.db, "SELECT staged, path, digest, size, executable, binary FROM exchange_files WHERE directory=?1 ORDER BY staged, path"};
+    files.text(1, directory);
+    while (files.next())
+        (files.number(0) ? out.staged : out.files).push_back({files.data(1), files.data(2), files.number(3), files.number(4) != 0, files.number(5) != 0});
+    return out;
+}
+
+void local_node::record_exchange(std::string_view directory, const exchange_record& record) {
+    auto& s = *state_;
+    transaction tx{*s.db};
+    {
+        statement head{*s.db, "INSERT INTO exchanges(directory, frontier, pending) VALUES(?1, ?2, ?3) "
+                              "ON CONFLICT(directory) DO UPDATE SET frontier=excluded.frontier, pending=excluded.pending"};
+        head.text(1, directory);
+        head.text(2, json::write(record.frontier));
+        head.text(3, record.pending);
+        head.next();
+        statement clear{*s.db, "DELETE FROM exchange_files WHERE directory=?1"};
+        clear.text(1, directory);
+        clear.next();
+        statement row{*s.db, "INSERT INTO exchange_files(directory, staged, path, digest, size, executable, binary) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)"};
+        for (const auto staged : {false, true})
+            for (const auto& file : staged ? record.staged : record.files) {
+                row.reset();
+                row.text(1, directory);
+                row.number(2, staged);
+                row.text(3, file.path);
+                row.text(4, file.digest);
+                row.number(5, file.size);
+                row.number(6, file.executable);
+                row.number(7, file.binary);
+                row.next();
+            }
+    }
+    tx.commit();
+}
+
 void local_node::confirm_with(std::optional<std::reference_wrapper<commit_check>> check) { state_->db->confirm = check; }
 auto local_node::initialize(std::string genesis_nonce) -> node_reply {
     if (!genesis_nonce.empty() && !content::is_hash(genesis_nonce))

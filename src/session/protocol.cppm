@@ -242,6 +242,25 @@ struct node_capture {
     std::uint64_t file_limit = 0, project_limit = 0, workspace_limit = 0;
 };
 
+// `inbound` imports the directory into the project; `outbound` exports the mainline to it.
+enum class exchange_action { inbound, outbound };
+// Copy a directory into the project, or the mainline projection out to it. `directory` is absolute.
+struct node_exchange {
+    std::string project;
+    std::vector<std::string> ignore;
+    source_principal principal;
+    exchange_action action = exchange_action::inbound;
+    std::string directory;
+    std::uint64_t file_limit = 0, project_limit = 0, workspace_limit = 0;
+};
+struct exchange_reply {
+    std::string code = "ok", reason{};
+    // The paths that refused the exchange: unsupported files on import, files changed in the directory on export.
+    std::vector<std::string> paths{};
+    std::uint64_t files = 0, written = 0, removed = 0;
+    std::string revision{};
+};
+
 using step = builds::step;
 
 // A language server to ask about a tree's documents once its steps succeeded.
@@ -732,9 +751,9 @@ using signals =
 
 using requests =
     meta::list<rpc<"node.call", node_call, nodes::node_reply>, rpc<"node.capture", node_capture, nodes::node_reply>,
-               rpc<"node.usage", node_usage, node_usage_reply>, rpc<"hash_file", hash_file, digest>, rpc<"sync.offer", sync_offer, sync_plan>,
-               rpc<"execute.holds", tree_holds, authority_ack>, rpc<"sync.parts", source_bytes, authority_ack>, rpc<"build", build_request, build_report>,
-               rpc<"analysis", analysis_request, build_report>, rpc<"analysis.reuse", reuse_request, reuse_reply>,
+               rpc<"node.exchange", node_exchange, exchange_reply>, rpc<"node.usage", node_usage, node_usage_reply>, rpc<"hash_file", hash_file, digest>,
+               rpc<"sync.offer", sync_offer, sync_plan>, rpc<"execute.holds", tree_holds, authority_ack>, rpc<"sync.parts", source_bytes, authority_ack>,
+               rpc<"build", build_request, build_report>, rpc<"analysis", analysis_request, build_report>, rpc<"analysis.reuse", reuse_request, reuse_reply>,
                rpc<"analysis.shard", shard_read, shard_piece>, rpc<"model.read", model_read, source_bytes>, rpc<"export.read", export_read, source_bytes>,
                rpc<"dependency.fill", dependency_fill, build_report>>;
 

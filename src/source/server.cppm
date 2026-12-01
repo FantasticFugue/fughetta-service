@@ -14,6 +14,7 @@ import usage;
 import package;
 import constants;
 import process;
+import directories;
 
 export namespace source_server {
 class service {
@@ -29,6 +30,7 @@ public:
         transport::dispatcher<socket> dispatch;
         dispatch.on<jobs::node_call>([this, core](jobs::node_call request, auto&) { return node(core, std::move(request)); });
         dispatch.on<jobs::node_capture>([this, core](jobs::node_capture request, auto&) { return capture(core, std::move(request)); });
+        dispatch.on<jobs::node_exchange>([this, core](jobs::node_exchange request, auto&) { return exchange(core, std::move(request)); });
         dispatch.on<jobs::node_usage>([this, core](jobs::node_usage request, auto&) { return usage(core, std::move(request)); });
         try {
             auto first = co_await coroutine::deadline(io, std::chrono::seconds{10}, chan.recv());
@@ -400,6 +402,18 @@ private:
                 auto reply = files.capture_node(node, request.operation, request.expected, request.intent, request.file_limit, request.project_limit);
                 reply.operation = request.operation;
                 return reply;
+            });
+        });
+    }
+
+    auto exchange(std::size_t core, jobs::node_exchange request) -> coroutine::task<jobs::exchange_reply> {
+        config::check_name("project", request.project);
+        auto root = storage_ / constants::repositories_directory / request.project;
+        co_return co_await io::blocking(rt_.get_scheduler(core), pool_, [this, root, request = std::move(request)] {
+            authorize(request.principal);
+            return repositories_.with(root, [&](nodes::local_node& node) {
+                confirmation confirmed{*this, node, request.principal, request.workspace_limit};
+                return directories::exchange(node, request);
             });
         });
     }

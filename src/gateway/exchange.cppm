@@ -16,7 +16,9 @@ auto exchange(native::scheduler& io, net::ip::tcp::endpoint endpoint, Req reques
         children.spawn(chan.pump([](const transport::frame&) {}));
         co_await chan.post(jobs::hello{.name = "gateway", .auth = jobs::source_token(), .platform = {}, .protocol = jobs::protocol_version});
         issued = true;
-        auto result = co_await coroutine::deadline(io, std::chrono::seconds{120}, chan.call(request));
+        // Copying a whole directory takes longer than one node call.
+        const auto budget = std::same_as<Req, jobs::node_exchange> ? std::chrono::seconds{1800} : std::chrono::seconds{120};
+        auto result = co_await coroutine::deadline(io, budget, chan.call(request));
         if (!result)
             throw std::runtime_error("source request timed out; mutation outcome may be unknown");
         if (!*result)
@@ -64,6 +66,9 @@ auto call(net::ip::tcp::endpoint source, jobs::node_call request, coroutine::sto
     return detail::invoke(source, std::move(request), stop);
 }
 auto call(net::ip::tcp::endpoint source, jobs::node_capture request, coroutine::stop_token stop) -> nodes::node_reply {
+    return detail::invoke(source, std::move(request), stop);
+}
+auto call(net::ip::tcp::endpoint source, jobs::node_exchange request, coroutine::stop_token stop) -> jobs::exchange_reply {
     return detail::invoke(source, std::move(request), stop);
 }
 auto call(net::ip::tcp::endpoint source, jobs::node_usage request, coroutine::stop_token stop) -> jobs::node_usage_reply {

@@ -9,4 +9,4 @@ if(FUGHETTA_INSTANCE)
 endif()
 set(HOST_SERVICE unsupported)
 
-set(DEVICE_ADMIN posix/admin)
+set(LOCAL_ADMIN posix/administration)

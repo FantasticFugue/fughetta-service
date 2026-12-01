@@ -6,6 +6,7 @@ import worker;
 import signals;
 import hostrole;
 #if defined(FUGHETTA_ENABLE_DEVICE_ENROLLMENT)
+import administration;
 import pairing;
 import configuration;
 import json;
@@ -18,6 +19,7 @@ int application(int argc, char** argv) {
                      "       fughetta-service worker run --config PATH\n"
                      "       fughetta-service public-cache-fill CONFIG DIRECTORY KEY [KEY ...]\n"
                      "       fughetta-service --role host [config.json]\n"
+                     "       fughetta-service import|export PROJECT DIRECTORY [config.json]\n"
 #if defined(FUGHETTA_ENABLE_DEVICE_ENROLLMENT)
                      "       fughetta-service pair start|status CONFIG_PATH\n"
 #endif
@@ -33,7 +35,7 @@ int application(int argc, char** argv) {
         const auto doc = config::load(argv[3]);
         if (!doc.enrollment)
             throw std::invalid_argument("Device enrollment is not configured on this instance");
-        auto reply = pairing::admin_request(std::filesystem::path{doc.server.storage} / "device", argv[2]);
+        auto reply = administration::request(std::filesystem::path{doc.server.storage} / "device", pairing::endpoint, argv[2], pairing::bounds);
         auto status = json::read<json::object>(reply);
         if (!status)
             throw std::runtime_error("Invalid response from the device administration endpoint");
@@ -41,6 +43,8 @@ int application(int argc, char** argv) {
         return status->get("state").value_or(nullptr) == json::value{"error"} ? 1 : 0;
     }
 #endif
+    if (argc > 1 && (std::string_view{argv[1]} == "import" || std::string_view{argv[1]} == "export"))
+        return exchange_cli(argc - 1, argv + 1);
     if (argc > 1 && std::string_view{argv[1]} == "worker")
         return worker_cli(argc - 1, argv + 1);
     if (argc > 2 && std::string_view{argv[1]} == "--role") {

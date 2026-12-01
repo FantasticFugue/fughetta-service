@@ -248,6 +248,18 @@ public:
         co_return out;
     }
 
+    // Brings a local directory into the project, or writes the mainline back to it.
+    auto exchange(std::size_t here, std::string project, jobs::exchange_action action, std::string directory, worlds::actor actor)
+        -> coroutine::task<jobs::exchange_reply> {
+        auto settings = config::resolve(*config_.current(here), project);
+        auto out =
+            co_await remote(here, jobs::node_exchange{std::move(project), settings.ignore, jobs::source_identity(actor), action, std::move(directory),
+                                                      settings.limits.max_file_bytes, settings.limits.max_project_bytes, settings.limits.max_workspace_bytes});
+        if (action == jobs::exchange_action::inbound && changed)
+            changed();
+        co_return out;
+    }
+
     template <class F>
         requires std::copy_constructible<F>
     auto with(std::size_t here, std::string project, F f) -> coroutine::task<std::invoke_result_t<F&, project_ctx&>> {

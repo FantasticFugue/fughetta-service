@@ -25,6 +25,22 @@ protected:
     ~commit_check() = default;
 };
 
+// A file as a directory held it when it was last imported or exported.
+struct exchanged_file {
+    std::string path, digest;
+    std::uint64_t size = 0;
+    bool executable = false, binary = false;
+    friend auto operator==(const exchanged_file&, const exchanged_file&) -> bool = default;
+};
+// What a directory and the project last agreed on: `files` is the projection of `frontier`. While `pending` names an operation,
+// `staged` is what the directory held when that operation was sent; it replaces `files` once the operation is known to have committed.
+struct exchange_record {
+    std::vector<std::string> frontier;
+    std::vector<exchanged_file> files;
+    std::string pending;
+    std::vector<exchanged_file> staged;
+};
+
 class local_node {
     struct impl;
     std::unique_ptr<impl> state_;
@@ -41,6 +57,8 @@ public:
     auto coordination_counts() const -> coordination_usage;
     auto session_deadline() const -> std::optional<std::uint64_t>;
     void expire_idle_sessions();
+    auto exchanged(std::string_view directory) const -> std::optional<exchange_record>;
+    void record_exchange(std::string_view directory, const exchange_record& record);
     // `check`, while set, is asked as each write commits.
     void confirm_with(std::optional<std::reference_wrapper<commit_check>> check);
 };

@@ -317,6 +317,27 @@ using presets = std::map<std::string, preset, std::less<>>;
 
 auto expand(const std::string& name, const preset& choice) -> pipeline::configuration;
 auto overlay(json::value base, const json::value& patch) -> json::value;
+// The recipe a directory's top-level file names point to, if any.
+auto detect(const std::set<std::string, std::less<>>& names) -> std::optional<kind> {
+    const auto has = [&](std::string_view name) { return names.contains(name); };
+    const auto ends = [&](std::string_view suffix) { return std::ranges::any_of(names, [&](const std::string& n) { return n.ends_with(suffix); }); };
+    if (has("CMakeLists.txt")) {
+        if (has("vcpkg.json"))
+            return kind::make<"cpp-cmake-vcpkg">();
+        if (has("conanfile.txt") || has("conanfile.py"))
+            return kind::make<"cpp-cmake-conan">();
+        return kind::make<"cpp-cmake">();
+    }
+    if (has("meson.build"))
+        return kind::make<"cpp-meson">();
+    if (has("build.gradle") || has("build.gradle.kts") || has("settings.gradle") || has("settings.gradle.kts"))
+        return kind::make<"kotlin-gradle">();
+    if (ends(".sln") || ends(".slnx") || ends(".csproj") || ends(".fsproj"))
+        return kind::make<"dotnet-msbuild">();
+    if (has("pyproject.toml"))
+        return kind::make<"python-uv">();
+    return std::nullopt;
+}
 } // namespace recipes
 
 namespace pipeline {

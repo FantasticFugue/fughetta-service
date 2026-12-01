@@ -29,7 +29,8 @@ void local_node::impl::expand_writes(node_request& in) {
         return;
     std::map<std::string_view, std::size_t> counts;
     for (const auto& change : in.edits)
-        ++counts[change.path];
+        if (change.kind != edit_kind::mode)
+            ++counts[change.path];
     const auto observed = source.projection(in.expected);
     std::vector<edit> expanded;
     for (const auto& change : in.edits) {
@@ -150,7 +151,7 @@ auto local_node::impl::effects(const node_request& in, const std::vector<std::st
         effects.emplace_back(value::map{{"selections", strings(source.effect_ids(in.target))}, {"type", "activate"}, {"value", *in.activation}});
     }
     std::size_t created = 0;
-    std::set<std::string, std::less<>> touched;
+    std::set<std::string, std::less<>> touched, modes, replaced;
     std::vector<std::reference_wrapper<const nodes::edit>> ordered_edits;
     ordered_edits.reserve(in.edits.size());
     // A file is placed only on a path that is free once the batch is done: one this batch empties, or one nobody holds.
@@ -186,8 +187,25 @@ auto local_node::impl::effects(const node_request& in, const std::vector<std::st
     std::uint64_t previous_begin = 0, previous_end = 0;
     for (const nodes::edit& e : ordered_edits) {
         checked_path(e.path);
-        if (e.kind == nodes::edit_kind::edit ? touched.contains(e.path) : !touched.insert(e.path).second)
-            fail(nodes::code::invalid_record, "multiple edits of one path require separate observed batches");
+        // A mode change combines with a content change of the same file; every other kind stands alone on its path.
+        auto alone = [&] {
+            if (!touched.insert(e.path).second)
+                fail(nodes::code::invalid_record, "multiple edits of one path require separate observed batches");
+        };
+        if (e.kind == nodes::edit_kind::edit) {
+            if (touched.contains(e.path))
+                fail(nodes::code::invalid_record, "multiple edits of one path require separate observed batches");
+        } else if (e.kind == nodes::edit_kind::mode) {
+            if (!modes.insert(e.path).second || (touched.contains(e.path) && !replaced.contains(e.path)))
+                fail(nodes::code::invalid_record, "multiple edits of one path require separate observed batches");
+        } else if (e.kind == nodes::edit_kind::binary) {
+            alone();
+            replaced.insert(e.path);
+        } else {
+            if (modes.contains(e.path))
+                fail(nodes::code::invalid_record, "multiple edits of one path require separate observed batches");
+            alone();
+        }
         if (e.kind == nodes::edit_kind::create || e.kind == nodes::edit_kind::binary_create) {
             claim(e.path);
             auto file = writer + ":" + in.operation + ":file:" + std::to_string(created++);

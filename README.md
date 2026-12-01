@@ -521,6 +521,26 @@ The Console Worker relays these subscriptions through
 `--help` prints the public commands. The `--role` arguments are internal process
 entry points used by the supervisor and process tests.
 
+Source enters and leaves a running service through two local commands. They
+talk to the instance over a private socket under `<storage>/admin` (a named
+pipe with an owner ACL on Windows) and take the same configuration file:
+
+```sh
+build/debug/fughetta-service import app /path/to/checkout config.json
+build/debug/fughetta-service export app /path/to/checkout config.json
+```
+
+The first `import` creates the project. It seeds the ignore list from the
+directory's top-level `.gitignore` and picks a preset from the top-level file
+names. Each later `import` brings in the files that changed since the last
+exchange as one contribution. `export` writes the mainline into the directory
+and removes files the mainline deleted; untracked files stay. Both keep raw
+bytes and the executable bit and skip `.git` at any depth. `export` writes
+nothing when the directory changed since the last exchange
+(`directory_changed`); import those changes first. Neither command accepts a
+directory with symbolic links, special files or files over the file limit
+(`unsupported_content`).
+
 Hosted cores set `server.auth.mode` to `"trusted"`, `server.auth.workspace` to
 their immutable workspace ID, and `server.auth.front_token` to a secret shared
 with the hosted gateway. The gateway sends the secret as

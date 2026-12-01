@@ -199,7 +199,11 @@ void create_schema(database& db) {
            "PRIMARY KEY(version_id, file_id)) WITHOUT ROWID;"
            "CREATE INDEX IF NOT EXISTS manifest_files_by_path ON manifest_files(version_id, path);"
            "CREATE TABLE IF NOT EXISTS manifest_paths(version_id TEXT NOT NULL, path TEXT NOT NULL, file_id TEXT NOT NULL, present INTEGER NOT NULL, "
-           "PRIMARY KEY(version_id, path, file_id)) WITHOUT ROWID;");
+           "PRIMARY KEY(version_id, path, file_id)) WITHOUT ROWID;"
+           "CREATE TABLE IF NOT EXISTS exchanges(directory TEXT PRIMARY KEY, frontier TEXT NOT NULL, pending TEXT NOT NULL) WITHOUT ROWID;"
+           "CREATE TABLE IF NOT EXISTS exchange_files(directory TEXT NOT NULL, staged INTEGER NOT NULL, path TEXT NOT NULL, "
+           "digest TEXT NOT NULL, size INTEGER NOT NULL, executable INTEGER NOT NULL, binary INTEGER NOT NULL, "
+           "PRIMARY KEY(directory, staged, path)) WITHOUT ROWID;");
     const auto has_table = [&db](std::string_view name) {
         statement table{db, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1"};
         table.text(1, name);

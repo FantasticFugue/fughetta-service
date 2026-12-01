@@ -77,7 +77,7 @@ add_implementation(gateway gateway exchange routes broadcast backlog pairing)
 
 # source
 add_layer(source)
-add_modules(source source server storage kernel nodestore engineapi nodestate engine package linepattern)
+add_modules(source source server storage kernel nodestore engineapi nodestate engine package linepattern directories)
 add_implementation(source source database objects history coordination worldstate)
 
 # worker

@@ -22,4 +22,4 @@ set(HOST_LINK_OPTIONS "LINKER:/DELAYLOAD:computenetwork.dll" "LINKER:/DELAYLOAD:
     "LINKER:/DELAYLOAD:virtdisk.dll" "LINKER:/DELAYLOAD:fwpuclnt.dll" "LINKER:/DELAYLOAD:userenv.dll")
 set(HOST_SERVICE managed)
 
-set(DEVICE_ADMIN windows/admin)
+set(LOCAL_ADMIN windows/administration)
