@@ -730,6 +730,7 @@ struct worker {
     std::uint32_t max_analyses = 4;
     std::vector<worker_role> roles{execute_role, analyze_role};
     std::uint64_t max_cache_bytes = 20ull << 30;
+    std::uint64_t max_tree_bytes = 40ull << 30;
     std::uint32_t tree_ttl_days = 14;
     std::map<std::string, std::string, std::less<>> env;
     bool inherit_env = true;
@@ -794,8 +795,8 @@ inline auto parse_worker(std::string_view text) -> worker {
         throw std::invalid_argument("Worker roles are execute, analyze or both");
     if (w.dependency_publish && !std::ranges::contains(w.roles, execute_role))
         throw std::invalid_argument("a dependency publisher takes the execute role");
-    if (w.tree_ttl_days == 0)
-        throw std::invalid_argument("Worker tree_ttl_days must be positive");
+    if (w.tree_ttl_days == 0 || w.max_tree_bytes == 0)
+        throw std::invalid_argument("Worker tree_ttl_days and max_tree_bytes must be positive");
     validate(w.backend);
     if (w.execute_stdio && (w.worker_id || w.workspace_id || w.roles != std::vector<worker_role>{execute_role}))
         throw std::invalid_argument("execute_stdio requires an unregistered execute role");

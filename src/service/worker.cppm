@@ -53,7 +53,9 @@ public:
               replica::options{.root = cfg_.worker_id ? std::filesystem::path{cfg_.work_root} / *cfg_.workspace_id / *cfg_.worker_id
                                                       : std::filesystem::path{cfg_.work_root},
                                .worker = name_,
-                               .limits = {.max_cache_bytes = cfg_.max_cache_bytes, .tree_ttl = std::chrono::hours{24 * cfg_.tree_ttl_days}},
+                               .limits = {.max_cache_bytes = cfg_.max_cache_bytes,
+                                          .max_tree_bytes = cfg_.max_tree_bytes,
+                                          .tree_ttl = std::chrono::hours{24 * cfg_.tree_ttl_days}},
                                .env = cfg_.env,
                                .inherit_env = cfg_.inherit_env,
                                .tools = cfg_.tools,

@@ -14,6 +14,8 @@ import codec;
 export namespace replica {
 struct limits {
     std::uint64_t max_cache_bytes = 20ull << 30;
+    // Trees and their analysis state; idle trees leave, least recently placed first.
+    std::uint64_t max_tree_bytes = 40ull << 30;
     std::chrono::hours tree_ttl{24 * 14};
     std::chrono::hours offer_ttl{2};
     std::chrono::hours partial_ttl{24};
@@ -535,17 +537,30 @@ public:
                 std::filesystem::remove(f.path(), ec);
         for (auto& [_, recent] : offers_)
             std::erase_if(recent, [&](auto& r) { return now - r.used > limits_.offer_ttl; });
-        std::vector<std::string> stale_trees;
-        for (auto& m : manifests())
-            if (now - file_clock_to_sys(std::filesystem::last_write_time(m)) > limits_.tree_ttl && !busy.contains(key_of(m)))
-                stale_trees.push_back(key_of(m));
-        for (auto& k : stale_trees) {
-            std::error_code ignored;
-            std::filesystem::remove_all(tree(k), ignored);
-            std::filesystem::remove_all(analysis(k), ignored);
-            std::filesystem::remove(manifest_path(k), ignored);
-            std::filesystem::remove(generation_path(k), ignored);
-            std::filesystem::remove(warm_path(k), ignored);
+        std::vector<std::pair<std::filesystem::file_time_type, std::string>> idle;
+        std::uint64_t tree_bytes = 0;
+        for (auto& m : manifests()) {
+            auto key = key_of(m);
+            const auto bytes = directory_bytes(tree(key)) + directory_bytes(analysis(key));
+            tree_bytes += bytes;
+            if (busy.contains(key))
+                continue;
+            const auto placed = std::filesystem::last_write_time(m, ec);
+            if (ec)
+                continue;
+            if (now - file_clock_to_sys(placed) > limits_.tree_ttl) {
+                remove_tree(key);
+                tree_bytes -= bytes;
+            } else
+                idle.emplace_back(placed, std::move(key));
+        }
+        std::ranges::sort(idle);
+        for (const auto& [_, key] : idle) {
+            if (tree_bytes <= limits_.max_tree_bytes)
+                break;
+            const auto bytes = directory_bytes(tree(key)) + directory_bytes(analysis(key));
+            remove_tree(key);
+            tree_bytes -= std::min(bytes, tree_bytes);
         }
         if (cache_bytes_ <= limits_.max_cache_bytes)
             return;
@@ -576,6 +591,25 @@ public:
     }
 
 private:
+    static auto directory_bytes(const std::filesystem::path& dir) -> std::uint64_t {
+        std::uint64_t total = 0;
+        std::error_code ec;
+        for (std::filesystem::recursive_directory_iterator it{dir, std::filesystem::directory_options::skip_permission_denied, ec}, end; !ec && it != end;
+             it.increment(ec))
+            if (it->is_regular_file(ec) && !it->is_symlink(ec))
+                total += it->file_size(ec);
+        return total;
+    }
+
+    void remove_tree(std::string_view key) const {
+        std::error_code ignored;
+        std::filesystem::remove_all(tree(key), ignored);
+        std::filesystem::remove_all(analysis(key), ignored);
+        std::filesystem::remove(manifest_path(key), ignored);
+        std::filesystem::remove(generation_path(key), ignored);
+        std::filesystem::remove(warm_path(key), ignored);
+    }
+
     static auto inside(std::string_view path, std::string_view directory) -> bool {
         return path == directory || (path.starts_with(directory) && path[directory.size()] == '/');
     }

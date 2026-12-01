@@ -65,7 +65,15 @@ public:
     using dispatcher = transport::dispatcher<socket>;
 
     service(cores::context<native::scheduler>& rt, options o, execution::thread_pool& pool, std::size_t home = 0)
-        : rt_(rt), store_(o.root, o.limits), options_(std::move(o)), pool_(pool), home_(home) {}
+        : rt_(rt), store_(o.root, o.limits), options_(std::move(o)), pool_(pool), home_(home) {
+        // Semantic objects of an earlier process outlive it when it stopped abruptly.
+        std::error_code ec;
+        for (const auto& entry : std::filesystem::directory_iterator(store_.root(), ec))
+            if (entry.path().filename().string().starts_with("semantic-objects-")) {
+                std::error_code ignored;
+                std::filesystem::remove_all(entry.path(), ignored);
+            }
+    }
 
     void set_runtime(toolchain::identity identity) { options_.runtime = std::move(identity); }
     auto root() const -> const std::filesystem::path& { return options_.root; }
@@ -925,8 +933,7 @@ private:
         co_return nullptr;
     }
 
-    auto push(jobs::source_bytes p) -> coroutine::task<jobs::authority_ack> {
-        co_await collect_sessions();
+    auto busy_trees() const -> std::set<std::string, std::less<>> {
         std::set<std::string, std::less<>> busy = remote_holds_.trees;
         for (const auto& [key, _] : tree_locks_)
             busy.insert(key);
@@ -937,7 +944,12 @@ private:
         for (auto& [key, n] : active_)
             if (n > 0)
                 busy.insert(key);
-        co_return co_await locked([p = std::move(p), busy = std::move(busy)](store& s) {
+        return busy;
+    }
+
+    auto push(jobs::source_bytes p) -> coroutine::task<jobs::authority_ack> {
+        co_await collect_sessions();
+        co_return co_await locked([p = std::move(p), busy = busy_trees()](store& s) {
             auto ack = s.put(p);
             s.collect(busy);
             return ack;
@@ -1188,6 +1200,7 @@ private:
         auto resource = co_await reserve_memory(key, r.prepares.value_or(std::string{}), r.max_memory_bytes);
         holding hold{active_, key};
         ++active_[key];
+        co_await locked([busy = busy_trees()](store& s) { s.collect(busy); });
         if (!r.fresh)
             r.fresh = co_await locked([&](store& s) { return s.unfinished_generation(r.project, r.tree); });
         const auto bindings = toolchain::bind(options_.runtime, r.resolved_toolchain, options_.tools);

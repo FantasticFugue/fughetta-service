@@ -1010,6 +1010,23 @@ set(VCPKG_ENV_PASSTHROUGH_UNTRACKED PROBE_LEDGER)
         expect(std::filesystem::is_empty(tmp.dir / "blobs" / "partial"));
     };
 
+    "idle trees past the size budget go, least recently placed first"_test = [] {
+        test::scratch tmp{"replica"};
+        replica::store s{tmp.dir, {.max_tree_bytes = 25}};
+        std::string a(10, 'a');
+        auto plan = s.offer({"app", {{entry("a", a)}}});
+        s.put({{blob(a)}});
+        for (auto name : {"old", "busy", "mid", "new"}) {
+            s.checkout("app", plan.snapshot, name);
+            std::this_thread::sleep_for(10ms);
+        }
+        s.collect({"app/busy"});
+        expect(!std::filesystem::exists(s.tree("app/old"))) << "the oldest idle tree went";
+        expect(!std::filesystem::exists(s.tree("app/mid")));
+        expect(std::filesystem::exists(s.tree("app/busy") / "a")) << "a build holds it, though it is older";
+        expect(std::filesystem::exists(s.tree("app/new") / "a")) << "within the budget once the others left";
+    };
+
     "the cache lock and blob index survive reopening"_test = [] {
         test::scratch tmp{"cache-index"};
         {
