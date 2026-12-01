@@ -114,6 +114,10 @@ inline auto refuse_tool(tool_refusal r) -> mcp::tool_outcome {
     return {.text = markdown::failure(data), .error = true, .data = std::move(data)};
 }
 
+// A tool declares listed = false to stay out of tools/list while remaining callable: a pending tool that only refuses with
+// not_implemented, or an interim tool the mainline does not use yet.
+template <class T> inline constexpr bool listed_tool = !requires { requires !T::listed; };
+
 template <class... Tools> struct toolbox {
     static_assert(meta::distinct(std::array<std::string_view, sizeof...(Tools)>{Tools::name...}), "two tools share a name");
     static_assert((tool_for<Tools> && ...), "every tool runs on the gateway's services");
@@ -122,7 +126,19 @@ template <class... Tools> struct toolbox {
     public:
         explicit bound(services& s) : s_(s) {}
 
+        // What clients see: a tool that refuses every call until it is connected stays out of the list, so its description costs no
+        // context.
         auto list() const -> const std::vector<mcp::tool>& {
+            static const std::vector<mcp::tool> connected = [] {
+                std::vector<mcp::tool> out;
+                ((listed_tool<Tools> ? out.push_back(describe<Tools>()) : void()), ...);
+                return out;
+            }();
+            return connected;
+        }
+
+        // Every declared tool, connected or not, in declaration order.
+        auto declared() const -> const std::vector<mcp::tool>& {
             static const std::vector<mcp::tool> all{describe<Tools>()...};
             return all;
         }
@@ -140,7 +156,7 @@ template <class... Tools> struct toolbox {
         template <class T> static auto describe() -> mcp::tool {
             return {.name = std::string{T::name},
                     .description = std::string{T::description},
-                    .inputSchema = json::schema<typename T::input, json::strict>(),
+                    .inputSchema = json::schema<typename T::input, json::strict, json::compact>(),
                     .annotations = T::annotations};
         }
 

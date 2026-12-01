@@ -90,6 +90,8 @@ template <class T, meta::fixed_string Name> using optional = member<std::optiona
 
 struct defaults {};
 struct strict {};
+// A schema for a model to read: optional members are simply left out of required instead of also admitting null.
+struct compact {};
 struct camel_case {};
 
 template <class T> struct annotated {

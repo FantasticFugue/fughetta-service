@@ -105,10 +105,12 @@ struct harness {
     }
 };
 
-// A tools/call as the agent plugin sends it: the project, agent and operation number move from the arguments to `_meta`.
+// A tools/call as the agent plugin sends it: the project, agent and operation number move from the arguments to `_meta`, which also
+// asks for the structured value.
 auto call(std::string_view tool, std::string_view args, std::string_view meta = "") -> std::string {
     auto arguments = json::read<json::value>(args).value();
     auto supplied = meta.empty() ? json::object{} : json::read<json::value>(meta).value().to_object().value();
+    supplied["fughetta/structured"] = true;
     if (auto* fields = std::get_if<json::object>(&arguments.data))
         for (auto [key, name] : {std::pair{"project", "fughetta/project"}, std::pair{"agent", "fughetta/agent"}, std::pair{"parent", "fughetta/parent"},
                                  std::pair{"operation_id", "fughetta/operation"}})
@@ -1313,14 +1315,17 @@ static constexpr auto front_suite = [] {
         // Each initialized client is its own connection and gets its own default handle.
         expect(a[16].session.size() == 32u && a[17].session.size() == 32u && a[16].session != a[17].session);
         expect(a[0].session.empty());
-        for (const auto name : {"project_info", "execute", "symbol_inspect", "symbol_relations", "symbol_check"})
+        for (const auto name : {"project_info", "execute"})
             expect(a[0].body.contains(std::format(R"("name":"{}")", name)));
         expect(a[0].status == 200 && !a[0].body.contains("outputSchema"));
         expect(!a[0].body.contains(R"("name":"task")"));
-        for (auto name : {"contributions", "artifact", "source_diff", "read", "edit", "run", "history", "fork"})
+        for (auto name : {"contributions", "artifact", "source_diff", "read", "edit", "wait_for", "query"})
             expect(a[0].body.contains(std::format(R"("name":"{}")", name)));
+        // Surface tools that are not connected yet, and the interim symbol tools, stay out of the list.
+        for (auto name : {"run", "history", "fork", "symbol", "symbol_inspect", "symbol_relations", "symbol_check"})
+            expect(!a[0].body.contains(std::format(R"("name":"{}")", name))) << name;
         const auto catalog = json::read<json::value>(a[0].body)->to_object()->get("result")->to_object()->get("tools")->to_array().value();
-        expect(catalog.size() == 28u);
+        expect(catalog.size() == 13u);
         std::println("tools/list bytes: {}", a[0].body.size());
         for (auto name : {"source_read", "source_search", "source_edit"})
             expect(!a[0].body.contains(std::format(R"("name":"{}")", name)));
@@ -1330,14 +1335,13 @@ static constexpr auto front_suite = [] {
             if (const auto hints = tool.get("annotations"))
                 annotations.emplace(tool.get("name")->to_string().value(), hints->to_object().value());
         }
-        for (const auto name : {"project_info", "symbol_inspect", "symbol_relations", "symbol_check", "artifact", "source_diff", "read", "grep", "symbol",
-                                "usages", "impact", "diff", "history", "configurations", "query", "wait_for"}) {
+        for (const auto name : {"project_info", "artifact", "source_diff", "read", "grep", "query", "wait_for"}) {
             const auto& hints = annotations.at(name);
             expect(hints.get("readOnlyHint") == json::value{true}) << name;
             expect(hints.get("destructiveHint") == json::value{false}) << name;
             expect(hints.get("idempotentHint") == json::value{true}) << name;
         }
-        for (const auto name : {"contributions", "execute", "edit", "write", "move", "remove", "run", "undo", "redo", "fork", "configure"}) {
+        for (const auto name : {"contributions", "execute", "edit", "write", "move", "remove"}) {
             const auto& hints = annotations.at(name);
             expect(hints.get("readOnlyHint") == json::value{false}) << name;
             expect(hints.get("destructiveHint") == json::value{true}) << name;

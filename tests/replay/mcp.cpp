@@ -1116,14 +1116,31 @@ struct omp_event {
     std::optional<bool> isError;
 };
 
-// The JSON object in an answer, which a model may wrap in prose or a code fence.
+// The first JSON object in an answer, which a model may wrap in prose or a
+// code fence; the prose may hold braces of its own.
 auto answer_object(std::string_view text) -> std::optional<value> {
-    const auto first = text.find('{');
-    const auto last = text.rfind('}');
-    if (first == std::string_view::npos || last == std::string_view::npos || last < first)
-        return std::nullopt;
-    auto parsed = json::read<value>(text.substr(first, last - first + 1));
-    return parsed ? std::optional<value>{std::move(*parsed)} : std::nullopt;
+    for (auto first = text.find('{'); first != std::string_view::npos; first = text.find('{', first + 1)) {
+        std::size_t depth = 0;
+        bool quoted = false;
+        for (auto at = first; at < text.size(); ++at) {
+            const char c = text[at];
+            if (quoted) {
+                if (c == '\\')
+                    ++at;
+                else if (c == '"')
+                    quoted = false;
+            } else if (c == '"') {
+                quoted = true;
+            } else if (c == '{') {
+                ++depth;
+            } else if (c == '}' && --depth == 0) {
+                if (auto parsed = json::read<value>(text.substr(first, at - first + 1)); parsed && std::holds_alternative<object>(parsed->data))
+                    return std::move(*parsed);
+                break;
+            }
+        }
+    }
+    return std::nullopt;
 }
 
 // Reads a live omp run of one arm. The Fughetta arm may call only its

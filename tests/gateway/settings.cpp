@@ -104,8 +104,11 @@ auto arguments(std::string_view project, json::value body) -> json::value {
 }
 auto invoke(harness& h, ctx& io, std::string name, json::value args = json::object{}, std::string token = "sk_test", std::string path = "/mcp/config")
     -> coroutine::task<answer> {
-    auto rpc = json::write(mcp::request{
-        .jsonrpc = "2.0", .method = "tools/call", .id = 1, .params = json::to_value(mcp::call_params{.name = std::move(name), .arguments = std::move(args)})});
+    auto rpc = json::write(mcp::request{.jsonrpc = "2.0",
+                                        .method = "tools/call",
+                                        .id = 1,
+                                        .params = json::to_value(mcp::call_params{
+                                            .name = std::move(name), .arguments = std::move(args), ._meta = json::object{{"fughetta/structured", true}}})});
     co_return co_await h.ask(io, http::method::POST, std::move(path), std::move(rpc), {{"authorization", "Bearer " + token}}, false);
 }
 auto rest(harness& h, ctx& io, http::method method, std::string path, std::string body = "", std::string token = "sk_test") -> coroutine::task<answer> {

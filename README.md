@@ -1951,8 +1951,12 @@ state: `identity` reports their digest as `state_snapshot` and their coverage as
 `snapshot_events`, and a node opened with its rebuild flag replays the archive
 instead of trusting them.
 
-MCP replies carry one text block for the model and a `structuredContent`
-object for clients. `read` numbers each line as `N<tab>text`, and revision
+MCP replies carry one text block for the model. A client that reads the
+structured value sets `_meta` `fughetta/structured` to `true` on the call and
+also gets `structuredContent`; model clients leave it out, because several of
+them render it into the context next to the text. `tools/list` shows only the
+tools the service answers and leaves out the interim `symbol_*` tools, which
+stay callable. `read` numbers each line as `N<tab>text`, and revision
 comparisons show a unified text diff when the changed text fits the read limit.
 Submit replacements to `edit` without the line numbers.
 

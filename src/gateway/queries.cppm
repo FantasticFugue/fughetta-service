@@ -2042,6 +2042,8 @@ struct symbol_inspect : tool<"symbol_inspect",
                              "Inspect a symbol's signature, related types and source. Use definitions, symbols or scopes to narrow the facts. "
                              "Cold revisions report when analysis is in progress.",
                              &read_only_annotations> {
+    // Stays out of tools/list until stage 5 replaces it with symbol, usages and impact.
+    static constexpr bool listed = false;
     struct input {
         injected<supplied::project> project{};
         injected<supplied::handle> handle{};
@@ -2063,6 +2065,8 @@ using relation_direction = json::literal<"outgoing", "incoming", "both">;
 
 struct symbol_relations
     : tool<"symbol_relations", "Find references or follow relations such as calls, aliases, overrides, binds and emits.", &read_only_annotations> {
+    // Stays out of tools/list until stage 5 replaces it with symbol, usages and impact.
+    static constexpr bool listed = false;
     struct input {
         injected<supplied::project> project{};
         injected<supplied::handle> handle{};
@@ -2088,6 +2092,8 @@ struct symbol_relations
 
 struct symbol_check
     : tool<"symbol_check", "Read diagnostics or compare the impact of declaration and body changes between source revisions.", &read_only_annotations> {
+    // Stays out of tools/list until stage 5 replaces it with symbol, usages and impact.
+    static constexpr bool listed = false;
     struct input {
         injected<supplied::project> project{};
         injected<supplied::handle> handle{};

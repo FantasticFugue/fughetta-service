@@ -34,7 +34,7 @@ template <class Input, meta::fixed_string Name, meta::fixed_string Description, 
     using definition = tools::tool<Name, Description, Annotations>;
     return {.name = std::string{definition::name},
             .description = std::string{definition::description},
-            .inputSchema = json::schema<Input, json::strict>(),
+            .inputSchema = json::schema<Input, json::strict, json::compact>(),
             .annotations = definition::annotations};
 }
 

@@ -161,8 +161,9 @@ static constexpr auto cases = [] {
             << "the console's source view is main: " << source_view.body;
 
         auto listed = test::request(http_port, http::method::POST, "/mcp", R"({"jsonrpc":"2.0","id":1,"method":"tools/list"})");
-        for (auto name : {"symbol_inspect", "execute", "project_info", "history"})
+        for (auto name : {"execute", "project_info", "read"})
             expect(listed.body.contains(std::format(R"("name":"{}")", name))) << name;
+        expect(!listed.body.contains(R"("name":"symbol_inspect")"));
         auto offered = test::request(http_port, http::method::GET, "/api/v1/templates");
         expect(offered.status == 200 && offered.body.contains("cpp-class") && !offered.body.contains("console")) << offered.body;
 

@@ -139,15 +139,15 @@ static constexpr auto meta_suite = [] {
             visit(tool.inputSchema);
         };
         const tools::standard::bound standard{g.services};
-        for (const auto& tool : standard.list())
+        for (const auto& tool : standard.declared())
             check(tool);
         for (const auto& tool : settings::catalog())
             check(tool);
     };
-    "the tool list carries the twenty surface tools with their specified arguments"_test = [] {
+    "the twenty surface tools are declared with their specified arguments"_test = [] {
         gateway_parts g;
         tools::standard::bound standard{g.services};
-        const auto& catalog = standard.list();
+        const auto& catalog = standard.declared();
         struct specified {
             std::string_view name;
             std::vector<std::string_view> required, optional;
@@ -218,6 +218,10 @@ static constexpr auto meta_suite = [] {
         const worlds::actor someone{.issuer = "token", .user = "tester", .caller = "test-suite", .role = "owner"};
         const auto pending = *cores::run(context, standard.call("configurations", json::object{}, drop, someone));
         expect(pending.error && pending.text.starts_with("error not_implemented:") && pending.text.contains("project_info")) << pending.text;
+        // Only tools that answer are listed, so a client pays no context for the others.
+        const auto& listed = standard.list();
+        expect(std::ranges::none_of(listed, [](const mcp::tool& tool) { return tool.name == "configurations"; }));
+        expect(std::ranges::any_of(listed, [](const mcp::tool& tool) { return tool.name == "read"; }));
         // A misspelled argument is refused instead of writing an empty file.
         const auto misspelled = *cores::run(context, standard.call("write", json::object{{"path", "notes.txt"}, {"new_text", "kept"}}, drop, someone));
         expect(misspelled.error && misspelled.text.contains("new_text")) << misspelled.text;
@@ -257,15 +261,16 @@ static constexpr auto meta_suite = [] {
         mcp::notifier keep{stream};
         const worlds::actor someone{.issuer = "token", .user = "tester", .caller = "test-suite", .role = "owner"};
 
-        auto plain =
-            request(R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tick","arguments":{},"_meta":{"fughetta/client_sync_seconds":0.25}}})");
+        auto plain = request(
+            R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tick","arguments":{},"_meta":{"fughetta/structured":true,"fughetta/client_sync_seconds":0.25}}})");
         auto r = *cores::run(context, server.handle(plain, keep, someone));
         expect(notifications(stream).empty()) << "no token, no progress";
         expect(!r->error.get().has_value());
         auto result = json::from_value<mcp::tool_result>(*r->result.get()).value();
         expect(json::from_value<tick::output>(*result.structuredContent)->client_sync_seconds == 0.25);
 
-        auto asked = request(R"({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"tick","arguments":{},"_meta":{"progressToken":"t-7"}}})");
+        auto asked = request(
+            R"({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"tick","arguments":{},"_meta":{"fughetta/structured":true,"progressToken":"t-7"}}})");
         auto next = *cores::run(context, server.handle(asked, keep, someone));
         auto next_result = json::from_value<mcp::tool_result>(*next->result.get()).value();
         expect(!json::from_value<tick::output>(*next_result.structuredContent)->client_sync_seconds.has_value());
@@ -275,21 +280,27 @@ static constexpr auto meta_suite = [] {
         expect(params.get("progressToken").value().to_string().value() == "t-7");
         expect(params.get("progress").value().to_int().value() == 2);
 
-        auto excessive =
-            request(R"({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"tick","arguments":{},"_meta":{"fughetta/client_sync_seconds":86401}}})");
+        auto excessive = request(
+            R"({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"tick","arguments":{},"_meta":{"fughetta/structured":true,"fughetta/client_sync_seconds":86401}}})");
         auto ignored = *cores::run(context, server.handle(excessive, keep, someone));
         auto ignored_result = json::from_value<mcp::tool_result>(*ignored->result.get()).value();
         expect(!json::from_value<tick::output>(*ignored_result.structuredContent)->client_sync_seconds.has_value());
 
+        // A model client that does not ask for the structured value gets the text block alone.
+        auto model = request(R"({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"tick","arguments":{}}})");
+        auto text_only = json::from_value<mcp::tool_result>(*(*cores::run(context, server.handle(model, keep, someone)))->result.get()).value();
+        expect(!text_only.structuredContent.has_value() && text_only.content.size() == 1u);
+
         // A client without the plugin is one agent per connection; an agent the plugin names takes its place.
         auto agent_of = [&](std::string_view meta, std::string connection) {
-            auto call =
-                request(std::format(R"({{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{{"name":"tick","arguments":{{}},"_meta":{{{}}}}}}})", meta));
+            auto call = request(std::format(
+                R"({{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{{"name":"tick","arguments":{{}},"_meta":{{"fughetta/structured":true{}}}}}}})",
+                meta));
             auto answer = *cores::run(context, server.handle(call, keep, someone, {.connection = std::move(connection)}));
             return json::from_value<tick::output>(*json::from_value<mcp::tool_result>(*answer->result.get())->structuredContent)->agent;
         };
         expect(agent_of("", "c1") == "connection:c1" && agent_of("", "c2") == "connection:c2");
-        expect(agent_of(R"("fughetta/agent":"helper")", "c1") == "helper");
+        expect(agent_of(R"(,"fughetta/agent":"helper")", "c1") == "helper");
         expect(agent_of("", "").empty());
 
         auto hello = request(R"({"jsonrpc":"2.0","id":3,"method":"initialize","params":{"protocolVersion":"2025-03-26"}})");

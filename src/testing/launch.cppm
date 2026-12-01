@@ -231,7 +231,7 @@ template <class In> auto args(const In& input) -> std::string {
     return json::write(value);
 }
 auto plugin_meta(std::string& args) -> json::object {
-    json::object meta;
+    json::object meta{{"fughetta/structured", true}};
     auto value = decode<json::value>(args);
     auto* fields = std::get_if<json::object>(&value.get());
     if (!fields)
@@ -266,11 +266,11 @@ auto tool(std::uint16_t port, std::string name, std::string args, bool error = f
         std::optional<payload> result;
     };
     // The configuration endpoint names its project in the arguments; only project tools take it from the plugin.
-    auto meta = endpoint == std::string_view{"/mcp"} ? plugin_meta(args) : json::object{};
+    auto meta = endpoint == std::string_view{"/mcp"} ? plugin_meta(args) : json::object{{"fughetta/structured", true}};
     for (;;) {
         auto response = request(port, http::method::POST, endpoint,
-                                std::format(R"({{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"{}","arguments":{},"_meta":{}}}}})", name, args,
-                                            json::write(meta)),
+                                std::format(R"({{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"{}","arguments":{},"_meta":{}}}}})", name,
+                                            args, json::write(meta)),
                                 credential, timeout);
         require(response.status == 200, response.body);
         auto parsed = decode<reply>(response.body);

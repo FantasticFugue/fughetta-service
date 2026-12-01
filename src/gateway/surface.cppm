@@ -15,9 +15,9 @@ import syntax;
 import difference;
 import mnemonic;
 
-// The tool surface every agent sees: twenty tools with flat, strict arguments. A tool that the service does not answer yet refuses
-// with not_implemented and names the tool that answers in the meantime; each one is connected, and its interim tool removed, by the
-// stage that replaces it.
+// The tool surface every agent sees: twenty tools with flat, strict arguments. A tool that the service does not answer yet stays out
+// of the tool list, and a call to it refuses with not_implemented and names the tool that answers in the meantime; each one is
+// connected, and its interim tool removed, by the stage that replaces it.
 export namespace tools::surface {
 inline constexpr mcp::tool_annotations execution_annotations{
     .readOnlyHint = false, .destructiveHint = true, .idempotentHint = false, .openWorldHint = true, .title = "Run project code"};
@@ -32,6 +32,7 @@ struct pending : tool<Name, Description, Annotations> {
     using input = Input;
     struct output {};
     static constexpr bool main_agent_only = Callers == callers::main_agent;
+    static constexpr bool listed = false;
     static auto run(services&, mcp::call_context, input, mcp::notifier&, const worlds::actor&) -> coroutine::task<output> {
         throw tool_error("not_implemented", std::format("{} is not connected yet. {}", Name.view(), Interim.view()));
         co_return {};

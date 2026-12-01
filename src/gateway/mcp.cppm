@@ -120,6 +120,9 @@ struct call_context {
     // The client's Mcp-Session-Id. A call whose agent the plugin does not name uses the connection's default handle.
     std::string connection{};
     bool bounded_execution = false;
+    // Programs that read the reply's structured value ask for it with _meta fughetta/structured. Model clients get the text block
+    // alone, because several of them render structuredContent into the model's context next to the text.
+    bool structured = false;
 };
 
 // Where a call's notifications go: the event stream its client reads, tagged with the progress token the client chose. One without a
@@ -280,15 +283,17 @@ public:
                                 co_return fail(*req.id, code::invalid_params, std::format("_meta {} exceeds 256 characters", key));
                             context.*field = std::string{*text};
                         }
+                if (auto value = meta->get("fughetta/structured"))
+                    context.structured = value->to_bool().value_or(false);
             }
         }
         if (context.agent.empty() && !context.connection.empty())
             context.agent = "connection:" + context.connection;
         try {
             auto outcome = co_await tools.call(params->name, params->arguments.value_or(json::object{}), progress, who, context);
-            co_return reply(*req.id,
-                            json::to_value(tool_result{
-                                .content = {block{.text = std::move(outcome.text)}}, .isError = outcome.error, .structuredContent = std::move(outcome.data)}));
+            co_return reply(*req.id, json::to_value(tool_result{.content = {block{.text = std::move(outcome.text)}},
+                                                                .isError = outcome.error,
+                                                                .structuredContent = context.structured ? std::move(outcome.data) : std::nullopt}));
         } catch (const std::exception& e) {
             co_return fail(*req.id, code::internal_error, std::format("tool '{}' failed: {}", params->name, e.what()));
         }

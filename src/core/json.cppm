@@ -66,6 +66,7 @@ template <class... Options> struct policy {
     static constexpr bool defaults = (std::same_as<Options, json::defaults> || ...);
     static constexpr bool strict = (std::same_as<Options, json::strict> || ...);
     static constexpr bool camel = (std::same_as<Options, camel_case> || ...);
+    static constexpr bool compact = (std::same_as<Options, json::compact> || ...);
 };
 
 template <std::size_t N> struct field_key {
@@ -895,7 +896,11 @@ template <class T, class Policy> auto describe_object(definitions& out) -> json:
                 mandatory.emplace_back(name);
         },
         std::make_index_sequence<std::tuple_size_v<member_tuple<T>>>{});
-    return {{"type", "object"}, {"properties", std::move(properties)}, {"required", std::move(mandatory)}, {"additionalProperties", !Policy::strict}};
+    json::object described{{"type", "object"}, {"properties", std::move(properties)}};
+    if (!Policy::compact || !mandatory.empty())
+        described.insert("required", std::move(mandatory));
+    described.insert("additionalProperties", !Policy::strict);
+    return described;
 }
 
 template <class T, class Policy, std::size_t... I> auto describe_tuple(definitions& out, std::index_sequence<I...>) -> json::array {
@@ -942,7 +947,10 @@ template <class T, class Policy> auto describe(definitions& out, bool root) -> j
         return {{"type", "string"}, {"enum", std::move(choices)}};
     } else if constexpr (nullable<T>) {
         using type = bare<decltype(*std::declval<const T&>())>;
-        return {{"anyOf", json::array{describe<type, Policy>(out), typed("null")}}};
+        if constexpr (Policy::compact)
+            return describe<type, Policy>(out);
+        else
+            return {{"anyOf", json::array{describe<type, Policy>(out), typed("null")}}};
     } else if constexpr (several<T>) {
         using item = typename T::element_type;
         return {{"anyOf", json::array{describe<item, Policy>(out), describe<std::vector<item>, Policy>(out)}}};
@@ -994,7 +1002,10 @@ template <class T, class Policy> auto describe(definitions& out, bool root) -> j
 export namespace json {
 template <class T, class... Options> auto schema() -> value {
     detail::definitions defs;
-    json::object document{{"$schema", "https://json-schema.org/draft/2020-12/schema"}};
+    // MCP reads a schema without $schema as draft 2020-12, so a compact schema leaves it out.
+    json::object document;
+    if constexpr (!detail::policy<Options...>::compact)
+        document.insert("$schema", "https://json-schema.org/draft/2020-12/schema");
     auto root = detail::describe<T, detail::policy<Options...>>(defs, true);
     for (auto& [name, entry] : root)
         document.insert(std::move(name), std::move(entry));
