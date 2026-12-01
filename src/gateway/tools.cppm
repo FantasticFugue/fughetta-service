@@ -513,7 +513,7 @@ struct start_run : tool<"run",
             jobs.push_back(std::move(job));
             co_return co_await execute_all(frozen, context, project, target, cacheable, false, std::move(jobs), progress, line, version, actor, false);
         };
-        output out{.revision = revision_name(head.labels.get().revision_name, head.version), .target = target};
+        output out{.revision = revision_name(head.labels.get().revision_name, head.version), .target = target, .job = {}};
         if (!context.bounded_execution || !s.queue) {
             auto done = co_await perform(s, note);
             co_return concluded(std::move(out), done);

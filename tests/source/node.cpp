@@ -1256,10 +1256,10 @@ const auto cases = [] {
         nodes::node_request stale{.action = "apply",
                                   .session = write.session,
                                   .operation = op("both-stale"),
-                                  .operation_input = op("both-stale-input"),
                                   .caller_operation = "both-stale",
                                   .expected = published.frontier,
-                                  .edits = {{.kind = nodes::edit_kind::edit, .path = "math.cpp", .text = "5", .offset = digit, .count = 1}}};
+                                  .edits = {{.kind = nodes::edit_kind::edit, .path = "math.cpp", .text = "5", .offset = digit, .count = 1}},
+                                  .operation_input = op("both-stale-input")};
         auto refused = attempt(node, stale);
         expect(refused.code == "stale_scope") << refused.reason;
         const auto& conflict = refused.coordination.get().conflict_source;

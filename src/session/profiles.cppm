@@ -224,7 +224,7 @@ using project_input = builds::project_reference;
 using input = std::variant<build_input, reference, project_input>;
 // One analysis task of a configuration, with its build inputs named by that configuration.
 struct stage {
-    provider server;
+    provider server{};
     std::string build_configuration{};
     std::map<std::string, std::vector<language::input>, std::less<>> inputs{};
     std::vector<std::string> after{};
@@ -269,17 +269,17 @@ struct task {
 // One build dependency graph: tasks are its nodes, their inputs and `after` its edges, and builders say how each node is evaluated.
 // Analysis tasks are nodes of the same graph whose outputs are semantic facts.
 struct configuration {
-    std::map<std::string, builder, std::less<>> builders;
-    std::map<std::string, task, std::less<>> tasks;
-    std::map<std::string, builds::operation, std::less<>> operations;
-    std::map<std::string, json::some<builds::reference>, std::less<>> outputs;
-    std::map<std::string, builds::run, std::less<>> runs;
-    json::named<"requires", builds::requirements> needs;
-    builds::environment env;
+    std::map<std::string, builder, std::less<>> builders{};
+    std::map<std::string, task, std::less<>> tasks{};
+    std::map<std::string, builds::operation, std::less<>> operations{};
+    std::map<std::string, json::some<builds::reference>, std::less<>> outputs{};
+    std::map<std::string, builds::run, std::less<>> runs{};
+    json::named<"requires", builds::requirements> needs{};
+    builds::environment env{};
     bool enabled = true;
-    builds::limits limits;
+    builds::limits limits{};
     // Only build directories whose contents can be moved to a different checkout.
-    std::vector<std::string> relocatable_build_dirs;
+    std::vector<std::string> relocatable_build_dirs{};
 };
 
 // Whether `task` of `c` analyzes the source; refuses a task that is not configured or names no configured builder.
@@ -300,17 +300,17 @@ using kind = json::literal<"cpp-cmake", "cpp-cmake-vcpkg", "cpp-cmake-conan", "c
                            "python-cpp-pybind", "python-meson-native", "custom-command">;
 
 struct preset {
-    std::optional<kind> recipe;
-    std::optional<std::string> source_dir, build_dir, cmake_preset, toolchain_file, native_source_dir, native_artifact;
-    std::optional<std::string> python_module, python_distribution, python_declarations;
-    std::optional<std::string> compilation_database, compilation_database_root;
-    std::optional<std::vector<std::string>> extra_cmake_args, targets, test_command, command, projects, python_trace_imports;
-    std::optional<std::vector<std::string>> conan_generators;
-    std::optional<bool> conan_cmake_layout;
-    std::optional<bool> export_compile_commands;
-    std::optional<builds::environment> env;
+    std::optional<kind> recipe{};
+    std::optional<std::string> source_dir{}, build_dir{}, cmake_preset{}, toolchain_file{}, native_source_dir{}, native_artifact{};
+    std::optional<std::string> python_module{}, python_distribution{}, python_declarations{};
+    std::optional<std::string> compilation_database{}, compilation_database_root{};
+    std::optional<std::vector<std::string>> extra_cmake_args{}, targets{}, test_command{}, command{}, projects{}, python_trace_imports{};
+    std::optional<std::vector<std::string>> conan_generators{};
+    std::optional<bool> conan_cmake_layout{};
+    std::optional<bool> export_compile_commands{};
+    std::optional<builds::environment> env{};
     // Merged into the expanded configuration, field by field.
-    std::optional<json::object> overrides;
+    std::optional<json::object> overrides{};
 };
 
 using presets = std::map<std::string, preset, std::less<>>;

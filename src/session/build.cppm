@@ -90,17 +90,17 @@ struct run {
     std::optional<std::string> working_dir{};
 };
 struct configuration {
-    std::map<std::string, builder, std::less<>> builders;
-    std::map<std::string, task, std::less<>> tasks;
-    std::map<std::string, operation, std::less<>> operations;
-    std::map<std::string, reference, std::less<>> outputs;
-    std::map<std::string, run, std::less<>> runs;
-    json::named<"requires", requirements> needs;
-    environment env;
+    std::map<std::string, builder, std::less<>> builders{};
+    std::map<std::string, task, std::less<>> tasks{};
+    std::map<std::string, operation, std::less<>> operations{};
+    std::map<std::string, reference, std::less<>> outputs{};
+    std::map<std::string, run, std::less<>> runs{};
+    json::named<"requires", requirements> needs{};
+    environment env{};
     bool enabled = true;
-    builds::limits limits;
+    builds::limits limits{};
     // Only build directories whose contents can be moved to a different checkout.
-    std::vector<std::string> relocatable_build_dirs;
+    std::vector<std::string> relocatable_build_dirs{};
 };
 // Two definitions of one configuration share a name; builders, tasks, operations and run configurations have one
 // name space.

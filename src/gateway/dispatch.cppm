@@ -80,11 +80,11 @@ struct analysis_result {
 
 struct results {
     bool ok = false;
-    std::string snapshot;
+    std::string snapshot{};
     std::vector<config_result> results{};
-    std::string worldline;
-    std::string revision;
-    std::optional<analysis_result> analysis;
+    std::string worldline{};
+    std::string revision{};
+    std::optional<analysis_result> analysis{};
     json::skip<bool> validation_deferred{};
     json::skip<std::string> revision_label{};
 

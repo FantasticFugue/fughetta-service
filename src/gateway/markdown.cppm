@@ -162,7 +162,7 @@ auto guidance(std::string_view code) -> std::string_view {
     if (code == "outcome_unknown")
         return "Retry with the same operation_id to recover its result.";
     if (code == "scope_conflict")
-        return "Coordinate with the listed session or edit outside the held scope.";
+        return "Edit outside the held scope, or wait for the listed handle to release it.";
     if (code == "stale_scope" || code == "observation_required" || code == "source_conflict" || code == "text_not_found")
         return "Read the affected source at the reported revision before retrying.";
     if (code == "ambiguous_edit" || code == "ambiguous_observation")
@@ -191,7 +191,7 @@ void scope_locations(std::string& out, const json::value& value) {
             out += std::format(":{}-{}", start, number(location, "end_line", start));
         field(out, text(location, "version"));
         field(out, text(location, "scope"));
-        field(out, text(location, "session"), "session ");
+        field(out, text(location, "session"), "handle ");
         field(out, text(location, "intent"));
         field(out, text(location, "type"));
         field(out, text(location, "contribution"));

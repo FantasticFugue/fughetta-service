@@ -218,14 +218,14 @@ struct effective_config {
 };
 
 struct effective {
-    std::string project;
-    std::vector<std::string> ignore;
-    std::map<std::string, std::string, std::less<>> env;
+    std::string project{};
+    std::vector<std::string> ignore{};
+    std::map<std::string, std::string, std::less<>> env{};
     std::map<std::string, effective_config, std::less<>> configs{};
     std::vector<std::string> default_configurations{};
-    effective_limits limits;
+    effective_limits limits{};
     // The analysis tasks of each configuration that has them, by configuration name.
-    std::map<std::string, language::analysis, std::less<>> analysis;
+    std::map<std::string, language::analysis, std::less<>> analysis{};
     // What a semantic query reads when it names no configuration: the first default configuration that analyzes the source,
     // or the only configuration that does.
     std::optional<std::string> default_analysis{};

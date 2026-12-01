@@ -174,7 +174,7 @@ struct context {
     allocation::control* runtime = nullptr;
     enrollment::store* identities = nullptr;
     bool remote_listener = false;
-    std::optional<config::auth> paired_auth;
+    std::optional<config::auth> paired_auth{};
 };
 
 struct coded_error : std::runtime_error, util::retained_exception {

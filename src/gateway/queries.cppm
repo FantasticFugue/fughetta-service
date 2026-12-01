@@ -1398,16 +1398,14 @@ struct symbol_source {
     std::string worldline, revision;
 };
 
-auto symbol_source_of(services& s, language_query::input& query, const std::string& project, const worlds::actor& actor) -> coroutine::task<symbol_source> {
-    co_return symbol_source{"main", query.version.value().value_or("")};
-}
+auto symbol_source_of(const language_query::input& query) -> symbol_source { return symbol_source{"main", query.version.value().value_or("")}; }
 
 auto validate_symbol_paths(services& s, language_query::input& query, std::span<const std::string> paths, const worlds::actor& actor)
     -> coroutine::task<symbol_source> {
     const auto project = project_of(query);
     for (const auto& path : paths)
         content::checked_path(path);
-    auto pinned = co_await symbol_source_of(s, query, project, actor);
+    auto pinned = symbol_source_of(query);
     const auto source = co_await selected(s, project, pinned.worldline, pinned.revision, actor);
     for (const auto& path : paths) {
         if (std::ranges::contains(source.files, path, &nodes::file_view::path))
@@ -1505,7 +1503,7 @@ auto observed_comparison_base(services& s, language_query::input& query, const w
     if (!query.session.value() || !query.scope || !query.scope->files || query.scope->files->empty())
         co_return std::nullopt;
     const auto project = project_of(query);
-    const auto pin = co_await symbol_source_of(s, query, project, actor);
+    const auto pin = symbol_source_of(query);
     if (!query.session.value())
         co_return std::nullopt;
     const auto& files = *query.scope->files;

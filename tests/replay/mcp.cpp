@@ -277,6 +277,12 @@ struct trajectory {
     bool passed;
     std::optional<usage> baseline;
 };
+// Another agent's edit made before a live run: it keeps the scope of its write locked and closes its handle release_after seconds after the
+// run's first refused edit.
+struct holder {
+    std::string path, old_string, new_string;
+    std::uint32_t release_after;
+};
 struct task {
     std::string id;
     std::uint8_t phase;
@@ -287,6 +293,7 @@ struct task {
     struct arms arms;
     std::string project;
     std::optional<std::string> config;
+    std::optional<struct holder> holder;
     std::optional<std::vector<trajectory>> trajectories;
 };
 
@@ -1448,8 +1455,38 @@ int main(int argc, char** argv) try {
         if (spec.config)
             scenario.emplace_back("config", value{*spec.config});
         workspace service{value{std::move(scenario)}, directory};
+        std::jthread releaser;
+        if (spec.holder) {
+            const auto& held = *spec.holder;
+            const auto port = service.port();
+            test::tool(port, "read", json::write(object{{"project", "app"}, {"agent", "holder"}, {"path", held.path}}));
+            test::tool(port, "edit",
+                       json::write(object{{"project", "app"},
+                                          {"agent", "holder"},
+                                          {"operation_id", "holder-edit"},
+                                          {"path", held.path},
+                                          {"old_string", held.old_string},
+                                          {"new_string", held.new_string}}));
+            releaser = std::jthread{[&service, port, after = std::chrono::seconds{held.release_after}](std::stop_token stop) {
+                const std::string refused = R"(tool_calls_total{tool="edit",result="error"} )";
+                while (!stop.stop_requested()) {
+                    const auto text = service.metrics();
+                    if (const auto at = text.find(refused); at != std::string::npos && text.compare(at + refused.size(), 1, "0") != 0)
+                        break;
+                    std::this_thread::sleep_for(200ms);
+                }
+                for (auto until = std::chrono::steady_clock::now() + after; !stop.stop_requested() && std::chrono::steady_clock::now() < until;)
+                    std::this_thread::sleep_for(200ms);
+                if (!stop.stop_requested())
+                    test::request(port, http::method::POST, "/api/v1/projects/app/handles/close", R"({"agent":"holder"})");
+            }};
+        }
         std::cout << json::write(object{{"url", std::format("http://127.0.0.1:{}/mcp/p/app", service.port())}, {"token", "sk_test"}}) << '\n' << std::flush;
         for (std::string line; std::getline(std::cin, line);) {
+        }
+        if (releaser.joinable()) {
+            releaser.request_stop();
+            releaser.join();
         }
         service.stop();
         return 0;
