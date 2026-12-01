@@ -116,7 +116,10 @@ auto adapter<"cmake">::describe(const options& c) -> std::map<std::string, opera
                         .needs = tools({c.test.executable}),
                         .source_dirs = {c.source_dir},
                         .build_dirs = {c.build_dir}};
-    return {{"configure", std::move(configure)}, {"build", std::move(build)}, {"test", std::move(test)}};
+    operation_spec catalog{.needs = tools({c.executable, c.test.executable}), .source_dirs = {c.source_dir}, .build_dirs = {c.build_dir}};
+    operation_spec run{.parameters = {"targets", "args"}, .source_dirs = {c.source_dir}, .build_dirs = {c.build_dir}};
+    return {
+        {"configure", std::move(configure)}, {"build", std::move(build)}, {"test", std::move(test)}, {"catalog", std::move(catalog)}, {"run", std::move(run)}};
 }
 auto adapter<"cmake">::expand(const options& c, std::string_view operation, const parameters& p) -> std::vector<step> {
     step out{.name = std::string{operation}, .argv = {}, .preparation = operation == "configure"};
@@ -182,6 +185,29 @@ auto adapter<"cmake">::expand(const options& c, std::string_view operation, cons
         out.argv.push_back("--no-tests=" + t.no_tests_action);
         out.argv.insert(out.argv.end(), {"--output-junit", "${reports}/ctest.xml"});
         out.argv.insert(out.argv.end(), t.args.begin(), t.args.end());
+        out.argv.insert(out.argv.end(), p.args.begin(), p.args.end());
+    } else if (operation == "catalog") {
+        // The executables come from a File API codemodel reply, which CMake writes when it regenerates a build tree that
+        // holds the query, and the test suites from CTest's test list.
+        const auto api = path(c.build_dir) + "/.cmake/api/v1";
+        step query{.name = "query", .argv = {tool(c.executable), "-E", "make_directory", api + "/query/codemodel-v2"}};
+        step regenerate{.name = "regenerate", .argv = {tool(c.executable), "-S", path(c.source_dir), "-B", path(c.build_dir)}, .cwd = c.source_dir};
+        step codemodel{.name = "codemodel",
+                       .argv = {tool(c.executable), "-E", "copy_directory", api + "/reply", "${reports}/codemodel"},
+                       .cwd = c.build_dir,
+                       .reports = {{.protocol = "cmake_codemodel", .file = "codemodel", .directory = true}}};
+        step tests{.name = "tests",
+                   .argv = {tool(c.test.executable), "--test-dir", path(c.build_dir), "--show-only=json-v1"},
+                   .cwd = c.source_dir,
+                   .reports = {{"ctest", "tests.json"}},
+                   .standard_output = "tests.json"};
+        if (!c.configuration.empty())
+            tests.argv.insert(tests.argv.end(), {"-C", c.configuration});
+        return {std::move(query), std::move(regenerate), std::move(codemodel), std::move(tests)};
+    } else if (operation == "run") {
+        if (p.targets.size() != 1 || p.targets.front().empty())
+            throw std::invalid_argument("a CMake run starts one executable, named in targets");
+        out.argv = {path(p.targets.front())};
         out.argv.insert(out.argv.end(), p.args.begin(), p.args.end());
     } else
         throw std::invalid_argument("unknown CMake operation");

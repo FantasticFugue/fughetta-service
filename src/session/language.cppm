@@ -20,8 +20,6 @@ struct node {
 };
 struct graph {
     std::map<std::string, builds::requirements, std::less<>> directory_groups;
-    language::defaults defaults;
-    std::map<std::string, std::string, std::less<>> origins;
     std::vector<node> nodes;
     std::vector<std::string> stages;
     std::map<std::string, std::vector<reference>, std::less<>> outputs;
@@ -89,9 +87,7 @@ struct request {
     std::vector<semantic::view_id> project_views{};
 };
 
-auto expand(const configuration& c, const std::map<std::string, builds::configuration, std::less<>>& builds, const std::vector<std::string>& outputs = {},
-            const defaults& project = {}) -> graph;
-auto resolve(const stage& c, const defaults& defaults) -> stage;
+auto expand(const analysis& c, const std::map<std::string, builds::configuration, std::less<>>& builds, const std::vector<std::string>& outputs = {}) -> graph;
 auto provider_of(const provider& p) -> std::string_view;
 void validate(const stage& c);
 auto prepare(const stage& c, const std::map<std::string, builds::configuration, std::less<>>& builds) -> plan;

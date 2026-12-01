@@ -173,21 +173,13 @@ auto reanalysis_between(const indexed_view& before, const indexed_view& after) -
                 const auto stage = plan.profile.stages.find(next.key.stage);
                 if (stage == plan.profile.stages.end())
                     return;
-                std::set<std::string, std::less<>> configurations{stage->second.build_configuration};
-                for (const auto& [port, producers] : stage->second.inputs)
-                    for (const auto& producer : producers)
-                        if (const auto* build = std::get_if<language::build_input>(&producer))
-                            configurations.insert(build->configuration);
-                for (const auto& name : configurations)
-                    if (const auto build = plan.builds.find(name); build != plan.builds.end())
-                        for (const auto& [operation, value] : build->second.operations)
-                            if (operation == "build" || operation == "test")
-                                for (const auto& task : value.tasks)
-                                    if (!std::ranges::any_of(change.tasks, [&](const auto& previous) {
-                                            return previous.project == next.key.project && previous.configuration == name && previous.task == task &&
-                                                   previous.operation == operation;
-                                        }))
-                                        change.tasks.push_back({next.key.project, name, task, operation});
+                const auto& name = stage->second.build_configuration;
+                if (const auto build = plan.builds.find(name); build != plan.builds.end())
+                    for (const auto& [task, value] : build->second.tasks)
+                        if ((value.operation == "build" || value.operation == "test") && !std::ranges::any_of(change.tasks, [&](const auto& previous) {
+                                return previous.project == next.key.project && previous.configuration == name && previous.task == task;
+                            }))
+                            change.tasks.push_back({next.key.project, name, task, value.operation});
             };
             associate(*after.description.computation);
             for (const auto& [selection, dependency] : after.description.computation->dependencies)

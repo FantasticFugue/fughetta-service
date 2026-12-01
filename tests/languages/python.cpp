@@ -14,7 +14,6 @@ template <meta::fixed_string Name> auto options(builds::configuration& c, const 
 }
 void add(builds::configuration& c, const std::string& task, const std::string& builder, const std::string& operation, std::vector<std::string> after = {}) {
     c.tasks[task] = {.builder = builder, .operation = operation, .after = std::move(after)};
-    c.operations[task] = {.tasks = {task}};
 }
 auto has(const builds::step& s, std::string_view arg) -> bool { return std::ranges::contains(s.argv, std::string{arg}); }
 auto has_pair(const builds::step& s, std::string_view flag, std::string_view value) -> bool {
@@ -53,17 +52,17 @@ auto project() -> builds::configuration {
 static constexpr auto cases = [] {
     "uv gives each command only the flags it accepts"_test = [] {
         auto c = project();
-        auto sync = step_of(builds::prepare(c, {.operation = "sync"}), "sync");
+        auto sync = step_of(builds::prepare(c, {.target = "sync"}), "sync");
         expect(sync.preparation);
         expect(sync.argv.front() == "${tool:uv}" && sync.argv[1] == "sync" && has(sync, "--locked"));
         expect(has_pair(sync, "--group", "dev") && has_pair(sync, "--extra", "cli"));
         expect(sync.env.at("UV_PROJECT_ENVIRONMENT") == "${tree}/build/venv" && sync.env.at("UV_CACHE_DIR") == "${tree}/build/cache");
-        auto lock = step_of(builds::prepare(c, {.operation = "lock"}), "lock");
+        auto lock = step_of(builds::prepare(c, {.target = "lock"}), "lock");
         expect(lock.argv[1] == "lock" && has(lock, "--locked") && !has(lock, "--group") && !has(lock, "--extra"));
-        auto build = step_of(builds::prepare(c, {.operation = "build"}), "build");
+        auto build = step_of(builds::prepare(c, {.target = "build"}), "build");
         expect(!build.preparation);
         expect(has_pair(build, "--out-dir", "${tree}/build/dist") && !has(build, "--locked") && !has(build, "--group") && !has(build, "--extra"));
-        auto run = step_of(builds::prepare(c, {.operation = "run", .parameters = {.args = {"--port", "0"}}}), "run");
+        auto run = step_of(builds::prepare(c, {.target = "run", .parameters = {.args = {"--port", "0"}}}), "run");
         expect(run.argv[1] == "run" && has(run, "--no-sync") && !has(run, "--locked") && !has(run, "--group") && !has(run, "--"));
         expect((run.argv.size() >= 5u) >> fatal);
         expect(std::vector<std::string>(run.argv.end() - 5, run.argv.end()) == std::vector<std::string>{"python", "-m", "svc", "--port", "0"});
@@ -72,8 +71,8 @@ static constexpr auto cases = [] {
                local.env.at("UV_PROJECT_ENVIRONMENT") == ::test::absolute("/work/project/build/venv"));
         auto offline = project();
         options<"uv">(offline, "uv").offline = true;
-        expect(has(step_of(builds::prepare(offline, {.operation = "sync"}), "sync"), "--no-build"));
-        expect(!has(step_of(builds::prepare(offline, {.operation = "build"}), "build"), "--no-build"));
+        expect(has(step_of(builds::prepare(offline, {.target = "sync"}), "sync"), "--no-build"));
+        expect(!has(step_of(builds::prepare(offline, {.target = "build"}), "build"), "--no-build"));
     };
 
     "uv refuses what the configuration must name and what would overlap"_test = [] {
@@ -92,11 +91,11 @@ static constexpr auto cases = [] {
         reject([](auto& uv) { uv.run_command = {"--no-sync"}; });
         auto c = project();
         options<"uv">(c, "uv").run_command.clear();
-        expect(throws<std::invalid_argument>([&] { builds::prepare(c, {.operation = "run"}); })) << "a run starts a program";
+        expect(throws<std::invalid_argument>([&] { builds::prepare(c, {.target = "run"}); })) << "a run starts a program";
     };
 
     "ty and ruff read the environment uv synced and change no source"_test = [] {
-        auto plan = builds::prepare(project(), {.operation = "verify"});
+        auto plan = builds::prepare(project(), {.target = "verify"});
         auto& sync = step_of(plan, "sync");
         auto& types = step_of(plan, "types");
         expect(sync.env.at("UV_PROJECT_ENVIRONMENT") == "${tree}/build/venv");
@@ -123,8 +122,7 @@ static constexpr auto cases = [] {
         reject([](auto& c) { options<"ruff">(c, "ruff").select = {"E 501"}; });
         reject([](auto& c) { options<"ruff">(c, "ruff").line_length = 0; });
         auto filtered = project();
-        expect(throws<std::invalid_argument>([&] { builds::prepare(filtered, {.operation = "lint", .parameters = {.filter = "E501"}}); }))
-            << "ruff has no filter";
+        expect(throws<std::invalid_argument>([&] { builds::prepare(filtered, {.target = "lint", .parameters = {.filter = "E501"}}); })) << "ruff has no filter";
     };
 
     "the ty and ruff servers get their own settings as initializationOptions.settings"_test = [] {
@@ -132,11 +130,11 @@ static constexpr auto cases = [] {
         ty.server.diagnostic_mode = "workspace";
         ty.server.configuration["rules"] = json::read<json::value>(R"({"unresolved-import":"warn"})").value();
         auto environments = project();
-        environments.builders["other"] = builds::with<"uv">{.options = {.env_dir = "build/other", .build_dir = "build/other-dist"}};
-        environments.tasks["other"] = {.builder = "other", .operation = "sync"};
+        environments.builders["elsewhere"] = builds::with<"uv">{.options = {.env_dir = "build/other", .build_dir = "build/other-dist"}};
+        environments.tasks["other"] = {.builder = "elsewhere", .operation = "sync"};
         auto plan = language::prepare({.server = language::with<"ty">{.options = std::move(ty)},
                                        .build_configuration = "native",
-                                       .inputs = {{"python_environment", {language::build_input{"native", "sync", "python_environment"}}}}},
+                                       .inputs = {{"python_environment", {language::build_input{"sync", "python_environment"}}}}},
                                       {{"native", environments}});
         expect(plan.server.argv == std::vector<std::string>{"ty", "server"});
         expect(plan.build.steps.size() == 1u && plan.inputs.size() == 1u && plan.inputs.front().type == "python_environment");
@@ -174,7 +172,7 @@ static constexpr auto cases = [] {
     };
 
     "ty and ruff report in Code Quality JSON and pytest in JUnit"_test = [] {
-        auto plan = builds::prepare(project(), {.operation = "verify"});
+        auto plan = builds::prepare(project(), {.target = "verify"});
         auto& types = step_of(plan, "types");
         expect(has_pair(types, "--output-format", "gitlab") && types.standard_output == "ty.json");
         expect(types.reports == std::vector<builds::report>{{"codequality", "ty.json"}});
@@ -215,11 +213,11 @@ E       assert 3 == 4</failure><error message="failed on teardown with &quot;Run
         auto c = project();
         options<"uv">(c, "uv").run_command = {"pytest", "-q", "--junit-xml=${reports}/pytest.xml"};
         c.tasks["run"].reports = {{"junit", "pytest.xml"}};
-        auto run = step_of(builds::prepare(c, {.operation = "run"}), "run");
+        auto run = step_of(builds::prepare(c, {.target = "run"}), "run");
         expect(run.reports == std::vector<builds::report>{{"junit", "pytest.xml"}});
         expect(has(builds::locate(run, ::test::absolute("/work/project"), {}, 1, ::test::absolute("/work/reports")),
                    ("--junit-xml=" + ::test::absolute("/work/reports/pytest.xml"))));
-        expect(step_of(builds::prepare(c, {.operation = "sync"}), "sync").reports.empty());
+        expect(step_of(builds::prepare(c, {.target = "sync"}), "sync").reports.empty());
         options<"uv">(c, "uv").run_command = {"pytest", "${tree}/tests"};
         expect(throws<std::invalid_argument>([&] { builds::validate(c); })) << "${reports} is the one reference a program takes";
     };

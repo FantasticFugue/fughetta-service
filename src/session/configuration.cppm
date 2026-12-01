@@ -60,24 +60,12 @@ struct limits {
 using requirements = builds::requirements;
 using run_limits = builds::limits;
 
-struct run_configuration {
-    std::string operation = "run";
-    builds::parameters parameters{};
-    std::vector<std::string> configurations{};
-    builds::environment env{};
-    run_limits limits{};
-};
-
 struct settings {
     std::vector<std::string> ignore{};
     std::map<std::string, std::string, std::less<>> env{};
-    std::map<std::string, builds::configuration, std::less<>> build_configurations{};
-    std::map<std::string, run_configuration, std::less<>> run_configurations{};
+    std::map<std::string, pipeline::configuration, std::less<>> configurations{};
     std::vector<std::string> default_configurations{};
-    std::map<std::string, language::configuration, std::less<>> analysis{};
-    language::defaults analysis_defaults{};
     std::optional<recipes::presets> presets{};
-    std::optional<std::string> default_analysis_configuration{};
 };
 
 struct preset_settings {
@@ -229,23 +217,18 @@ struct effective_config {
     bool enabled = true;
 };
 
-struct effective_run {
-    std::string name;
-    run_configuration spec;
-    std::vector<std::string> configurations;
-};
-
 struct effective {
     std::string project;
     std::vector<std::string> ignore;
     std::map<std::string, std::string, std::less<>> env;
     std::map<std::string, effective_config, std::less<>> configs{};
-    std::map<std::string, effective_run, std::less<>> runs{};
     std::vector<std::string> default_configurations{};
     effective_limits limits;
-    std::map<std::string, language::configuration, std::less<>> analysis;
-    language::defaults analysis_defaults;
-    std::optional<std::string> default_analysis_configuration{};
+    // The analysis tasks of each configuration that has them, by configuration name.
+    std::map<std::string, language::analysis, std::less<>> analysis;
+    // What a semantic query reads when it names no configuration: the first default configuration that analyzes the source,
+    // or the only configuration that does.
+    std::optional<std::string> default_analysis{};
 
     static auto configured_names(const auto& configurations) -> std::string {
         std::string names;
@@ -265,7 +248,7 @@ struct effective {
         return it->second;
     }
 
-    auto pick(const std::vector<std::string>& names, std::string_view operation) const -> std::vector<std::reference_wrapper<const effective_config>> {
+    auto pick(const std::vector<std::string>& names, std::string_view target) const -> std::vector<std::reference_wrapper<const effective_config>> {
         std::vector<std::reference_wrapper<const effective_config>> out;
         std::set<std::string_view> selected;
         auto add = [&](const effective_config& c) {
@@ -274,7 +257,7 @@ struct effective {
         };
         if (std::ranges::contains(names, std::string{"*"})) {
             for (auto& [_, c] : configs)
-                if (c.enabled && c.build.operations.contains(operation))
+                if (c.enabled && builds::find(c.build, target))
                     add(c);
         } else if (!names.empty()) {
             for (auto& n : names)
@@ -289,13 +272,6 @@ struct effective {
             throw std::invalid_argument(
                 std::format("project '{}': name the configurations to use ({} configured, no default_configurations)", project, configs.size()));
         return out;
-    }
-
-    auto run(std::string_view name) const -> const effective_run& {
-        auto it = runs.find(name);
-        if (it == runs.end())
-            throw not_found(std::format("project '{}' has no run configuration '{}'. Available run configurations: {}", project, name, configured_names(runs)));
-        return it->second;
     }
 };
 
@@ -367,72 +343,43 @@ inline auto expand(const settings& saved) -> settings {
     result.presets.reset();
     for (const auto& [name, preset] : *saved.presets) {
         check_name("preset configuration", name);
-        if (result.build_configurations.contains(name))
-            throw std::invalid_argument(std::format("presets.{}: move build_configurations.{} to overrides.build", name, name));
-        recipes::expanded selected;
+        if (result.configurations.contains(name))
+            throw std::invalid_argument(std::format("presets.{}: move configurations.{} to overrides", name, name));
         try {
-            selected = recipes::expand(name, preset);
+            result.configurations.emplace(name, recipes::expand(name, preset));
+        } catch (const builds::name_conflict& e) {
+            throw builds::name_conflict(std::format("presets.{}: {}", name, e.what()));
         } catch (const std::invalid_argument& e) {
             throw std::invalid_argument(std::format("presets.{}: {}", name, e.what()));
         }
-        result.build_configurations.emplace(name, std::move(selected.build));
         if (saved.default_configurations.empty())
             result.default_configurations.push_back(name);
-        if (selected.analysis.stages.empty())
-            continue;
-        auto& main = result.analysis["main"];
-        for (auto& [id, stage] : selected.analysis.stages)
-            if (!main.stages.emplace(id, std::move(stage)).second)
-                throw std::invalid_argument(std::format("presets.{}: analysis stage '{}' is already configured", name, id));
-        for (auto& [port, references] : selected.analysis.outputs) {
-            auto& combined = main.outputs[port];
-            combined.insert(combined.end(), std::make_move_iterator(references.begin()), std::make_move_iterator(references.end()));
-        }
-        // A profile's defaults apply to every stage in it. Preset-specific defaults belong to that preset's stages.
-        if (selected.analysis.defaults.relation_depth || json::to_value(selected.analysis.defaults.execution) != json::to_value(language::execution{}))
-            throw std::invalid_argument(std::format("presets.{}: set defaults in analysis.main.defaults or on the individual stages", name));
     }
     return result;
 }
 
 inline auto resolve(const settings& s, std::string project, const effective_limits& limits) -> effective {
-    effective e{.project = std::move(project),
-                .ignore = s.ignore,
-                .env = s.env,
-                .limits = limits,
-                .analysis = s.analysis,
-                .analysis_defaults = s.analysis_defaults,
-                .default_analysis_configuration = s.default_analysis_configuration};
-    if (!e.default_analysis_configuration) {
-        if (e.analysis.contains("main"))
-            e.default_analysis_configuration = "main";
-        else if (e.analysis.size() == 1)
-            e.default_analysis_configuration = e.analysis.begin()->first;
-    }
+    effective e{.project = std::move(project), .ignore = s.ignore, .env = s.env, .limits = limits};
     auto where = e.project;
-    for (auto& [name, build] : s.build_configurations) {
-        effective_config c{.name = name, .build = build, .env = with(s.env, build.env), .enabled = build.enabled};
+    for (auto& [name, configuration] : s.configurations) {
+        effective_config c{.name = name, .build = pipeline::build_of(configuration), .env = with(s.env, configuration.env), .enabled = configuration.enabled};
         c.build.env = c.env;
-        apply(c.limits, build.limits);
+        apply(c.limits, configuration.limits);
         e.configs[name] = std::move(c);
+        if (auto analysis = pipeline::analysis_of(configuration, name); !analysis.stages.empty())
+            e.analysis.emplace(name, std::move(analysis));
     }
     e.default_configurations = s.default_configurations;
+    if (const auto first = std::ranges::find_if(e.default_configurations, [&](const std::string& n) { return e.analysis.contains(n); });
+        first != e.default_configurations.end())
+        e.default_analysis = *first;
+    else if (e.analysis.size() == 1)
+        e.default_analysis = e.analysis.begin()->first;
     for (auto& n : e.default_configurations) {
         if (!e.configs.contains(n))
             throw std::invalid_argument(std::format("{}: default configuration '{}' is not configured", where, n));
         if (!e.configs.at(n).enabled)
             throw std::invalid_argument(std::format("{}: default configuration '{}' is disabled", where, n));
-    }
-    for (auto& [name, r] : s.run_configurations) {
-        effective_run run{.name = name, .spec = r, .configurations = r.configurations.empty() ? e.default_configurations : r.configurations};
-        for (auto& n : run.configurations) {
-            if (!e.configs.contains(n))
-                throw std::invalid_argument(std::format("{}: run configuration '{}' uses '{}', which is not configured", where, name, n));
-            if (!e.configs.at(n).build.operations.contains(r.operation))
-                throw std::invalid_argument(
-                    std::format("{}: run configuration '{}' runs '{}', which configuration '{}' does not offer", where, name, r.operation, n));
-        }
-        e.runs[name] = std::move(run);
     }
     return e;
 }
@@ -467,26 +414,13 @@ inline void validate(const run_limits& l, std::string_view where) {
 
 inline void validate_expanded(const settings& s, std::string_view where) {
     builds::validate_environment(s.env);
-    if (s.default_analysis_configuration && !s.analysis.contains(*s.default_analysis_configuration))
-        throw std::invalid_argument(std::format("{} has no analysis configuration '{}'. Available analysis configurations: {}", where,
-                                                *s.default_analysis_configuration, effective::configured_names(s.analysis)));
-    for (auto& [name, a] : s.analysis) {
-        check_name("analysis", name);
-        language::expand(a, s.build_configurations, {}, s.analysis_defaults);
-    }
-    for (auto& [name, c] : s.build_configurations) {
-        check_name("build configuration", name);
-        builds::validate(c);
+    for (auto& [name, c] : s.configurations) {
+        check_name("configuration", name);
+        const auto build = pipeline::build_of(c);
+        builds::validate(build);
         validate(c.limits, where);
-    }
-    for (auto& [name, r] : s.run_configurations) {
-        check_name("run configuration", name);
-        if (r.operation.empty())
-            throw std::invalid_argument("run configuration has no operation");
-        if (r.parameters.parallel && !*r.parameters.parallel)
-            throw std::invalid_argument("run parallelism must be positive");
-        validate(r.limits, where);
-        builds::validate_environment(r.env);
+        if (auto analysis = pipeline::analysis_of(c, name); !analysis.stages.empty())
+            language::expand(analysis, {{name, build}});
     }
     for (auto& p : s.ignore)
         if (p.empty())
@@ -1071,32 +1005,34 @@ inline auto field_descriptions() -> const std::map<std::string, std::string, std
         {"role", "owner or member."},
         {"ignore", "Nonempty source ignore patterns. Example: [build, *.o]."},
         {"env", "Environment variable map; names and values must pass environment validation. Example: {CC: clang}."},
-        {"build_configurations", "Named build configurations; names use 1-64 letters, digits, dots, underscores or hyphens, starting with a letter or "
-                                 "digit. Example key: Debug."},
-        {"run_configurations", "Named run configurations selecting a build operation and configurations. Example key: app."},
-        {"default_configurations", "Existing enabled build configuration names used when no selection is supplied. Example: [Debug]."},
-        {"default_analysis_configuration", "Analysis configuration selected when a query or preparation omits its name."},
-        {"analysis", "Named language analysis configurations. Example key: Cpp."},
-        {"presets", "Named project configurations. Each recipe generates a build graph and, where supported, stages in analysis.main."},
-        {"recipe", "The recipe whose build and analysis graph this configuration uses."},
+        {"default_configurations", "Existing enabled configuration names used when no selection is supplied; a semantic query reads the first one "
+                                   "that analyzes the source. Example: [Debug]."},
+        {"presets", "Named project configurations. Each recipe expands to one configuration with its build and, where supported, analysis tasks."},
+        {"recipe", "The recipe whose build dependency graph this configuration uses."},
         {"extra_cmake_args", "Additional CMake configure arguments. Reserve export_compile_commands and toolchain_file for their dedicated fields."},
         {"test_command", "Executable and arguments for the test operation. Example: [dotnet, test, Tests.csproj]."},
-        {"overrides", "Sparse build and analysis objects. Named fields merge recursively and arrays replace existing arrays."},
-        {"configurations", "Existing build configuration names; empty uses project defaults. Example: [Debug]."},
+        {"overrides", "Sparse configuration object. Named fields merge recursively and arrays replace existing arrays."},
+        {"configurations", "Named build dependency graphs; names use 1-64 letters, digits, dots, underscores or hyphens, starting with a letter or digit. "
+                           "Example key: Debug."},
         {"operation", "Operation name provided by the selected build or adapter. Examples: build, run, prepare."},
         {"parameters", "Operation parameters; only parameters supported by the selected operation may be supplied."},
         {"limits", "Resource limits; omitted fields retain the configured default or parent value."},
-        {"builders", "Named adapter instances. Example key: main."},
+        {"builders", "Named builders: a build adapter or a language server provider with its options. Example key: main."},
         {"adapter", "Registered build adapter ID. Examples: command, cmake."},
         {"options", "Settings of the selected adapter or language server provider."},
         {"requires", "Required executable tools and operating system/architecture constraints."},
         {"tasks", "Named task graph or operation task names; dependencies must form an acyclic graph."},
         {"builder", "Existing builder name. Example: main."},
         {"after", "Existing task names to run before this task. Example: [configure]."},
-        {"inputs", "In a task, input names mapped to task output references, such as {binary_dir: {task: build, output: build_tree}}; in an analysis, the "
-                   "build outputs its language server reads, such as [compile_commands]."},
+        {"inputs", "Input names mapped to one output reference or an array of them, such as {binary_dir: {task: build, output: build_tree}}. An "
+                   "analysis task may also read another project's semantic output: {project, configuration, output}."},
         {"outputs", "Named output references. Example: {binary: {task: build, output: executable}}."},
         {"operations", "Named operations exposing graph tasks. Example: {build: {tasks: [build]}}."},
+        {"runs", "Named run configurations: a target run with its own parameters, env and limits. Builders, tasks, operations, outputs and "
+                 "runs of one configuration share one name space. Example: {app: {target: run, parameters: {targets: [build/app]}}}."},
+        {"target", "Operation, task or output this run configuration runs. Example: test."},
+        {"before", "Targets run before this run configuration's target. Example: [build]."},
+        {"working_dir", "Tree-relative directory the receiving task's steps start in. Example: build."},
         {"receiver", "Task receiving operation parameters; must be in the selected operation graph."},
         {"task", "Existing producer task name. Example: build."},
         {"output", "Producer output name. Example: build_tree."},
@@ -1116,7 +1052,6 @@ inline auto field_descriptions() -> const std::map<std::string, std::string, std
         {"parallel", "Requested parallel jobs; positive integer. Example: 2."},
         {"provider", "Language server provider ID. Example: clice."},
         {"cache_dir", "Project-relative directory for language server caches; omitted, a clice directory beside the first input. Example: build/clice."},
-        {"build", "Build graph producing language analysis inputs."},
         {"server", "Language server provider and its options, or gateway server settings, according to the enclosing object."},
         {"argv", "Executable and arguments. Example: [make, -j4]."},
         {"value", "Complete replacement section value; read the section and preserve fields that should remain."},

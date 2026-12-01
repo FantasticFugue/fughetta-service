@@ -236,7 +236,7 @@ static constexpr auto front_suite = [] {
             const auto model_text = json::write(model);
             const auto model_digest = content::hash_of(model_text);
             builds::exported_file model_file{
-                .name = "build/model", .path = "model.json", .digest = model_digest, .size = model_text.size(), .objects = {{digest, data.size()}}};
+                .name = "compile/model", .path = "model.json", .digest = model_digest, .size = model_text.size(), .objects = {{digest, data.size()}}};
             const std::string log = "complete compiler log";
             const auto log_digest = content::hash_of(log);
             int builds = 0, downloads = 0;
@@ -293,10 +293,14 @@ static constexpr auto front_suite = [] {
                 while (h.router.workers(0).describe(0).empty())
                     co_await execution::schedule_after(io, 1ms);
                 config::settings project;
-                project.build_configurations["native"] = fixture::commands({"true"});
-                fixture::options<"command">(project.build_configurations["native"].builders.at("main")).operations.at("build").outputs = {
+                project.configurations["native"] = fixture::graph(fixture::commands({"true"}));
+                fixture::options<"command">(project.configurations["native"].builders.at("main")).operations.at("build").outputs = {
                     {"model", {"project_model", "out/model.json"}}};
-                project.build_configurations["native"].operations["build"].exports = {{"binary", "out/app"}};
+                // Only an operation delivers exports, and it shares no name with a task: the task compiles, the operation `build` delivers.
+                auto& native = project.configurations["native"];
+                native.tasks["compile"] = native.tasks.at("build");
+                native.tasks.erase("build");
+                native.operations["build"] = {.tasks = {"compile"}, .exports = {{"binary", "out/app"}}};
                 project.default_configurations = {"native"};
                 for (auto name : {"app", "other"}) {
                     const auto saved = co_await h.save(io, std::string{"/api/v1/projects/"} + name, config::write(project));
@@ -476,7 +480,7 @@ static constexpr auto front_suite = [] {
                 children.spawn(h.queue.serve(io));
                 co_await h.save(io, "/api/v1/config/limits", R"({"concurrent_builds":1})");
                 config::settings project;
-                project.build_configurations["test"] = fixture::commands({"true"});
+                project.configurations["test"] = fixture::graph(fixture::commands({"true"}));
                 project.default_configurations = {"test"};
                 co_await h.save(io, "/api/v1/projects/app", config::write(project));
                 co_await h.ask(
@@ -576,7 +580,7 @@ static constexpr auto front_suite = [] {
                 };
                 children.spawn(run_child(h, listener, children));
                 config::settings project;
-                project.build_configurations["test"] = fixture::commands({"true"});
+                project.configurations["test"] = fixture::graph(fixture::commands({"true"}));
                 project.default_configurations = {"test"};
                 co_await h.save(io, "/api/v1/projects/app", config::write(project));
                 auto limited = co_await h.save(io, "/api/v1/config/limits", R"({"read_max_lines":1})");
@@ -1060,10 +1064,10 @@ static constexpr auto front_suite = [] {
         auto run_core = [&](ctx&, std::size_t) -> coroutine::task<> {
             co_await h.hub.edit(0, [](config::store& store) {
                 config::settings project;
-                project.build_configurations["Debug"] = fixture::commands({"python3", "-c", "print('built')"});
+                project.configurations["Debug"] = fixture::graph(fixture::commands({"python3", "-c", "print('built')"}));
                 language::stage analysis{.server = language::with<"clice">{},
                                          .build_configuration = "Analysis",
-                                         .inputs = {{"compilation_database", {language::build_input{"Analysis", "db", "db"}}}}};
+                                         .inputs = {{"compilation_database", {language::build_input{"db", "db"}}}}};
                 builds::configuration analysis_build;
                 builds::config<"command"> command;
                 command.operations["prepare"] = {.argv = {"python3", "-c",
@@ -1076,8 +1080,7 @@ static constexpr auto front_suite = [] {
                 analysis_build.tasks["db"] = {.builder = "main", .operation = "prepare"};
                 analysis_build.operations["prepare"] = {.tasks = {"db"}};
                 analysis_build.outputs["db"] = {.task = "db", .output = "db"};
-                project.build_configurations["Analysis"] = analysis_build;
-                project.analysis["Cpp"] = fixture::profile(analysis);
+                project.configurations["Analysis"] = fixture::graph(analysis_build, analysis);
                 store.put_project("app", project, 0);
             });
             const worlds::actor principal{.issuer = "token", .user = "tester", .caller = "tester", .role = "owner"};
@@ -1089,9 +1092,9 @@ static constexpr auto front_suite = [] {
             };
             auto adapters = co_await request("GET", "/api/v1/build-adapters");
             expect(adapters.head.status == 200 && adapters.body.contains("command"));
-            auto build = co_await request("POST", base + "/build-configurations/Debug/plan", R"({"operation":"build"})");
+            auto build = co_await request("POST", base + "/build-configurations/Debug/plan", R"({"target":"build"})");
             expect(build.head.status == 200 && build.body.contains("built")) << build.body;
-            auto missing = co_await request("POST", base + "/build-configurations/Missing/plan", R"({"operation":"build"})");
+            auto missing = co_await request("POST", base + "/build-configurations/Missing/plan", R"({"target":"build"})");
             expect(missing.head.status == 404);
             auto workers = co_await request("GET", "/api/v1/workers");
             expect(workers.head.status == 200 && workers.body == "[]");

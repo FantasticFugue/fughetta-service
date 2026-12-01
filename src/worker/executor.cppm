@@ -1120,7 +1120,8 @@ private:
     }
 
     // Drops the preparation tasks whose recipes match the tasks already run and returns the
-    // recipes the remaining tasks complete. A task is the same work when its steps and their environment are.
+    // recipes the remaining tasks complete. A task is the same work when its steps, their environment
+    // and the work of the tasks it runs after are.
     auto select_preparation_tasks(jobs::build_request& r, const std::vector<content::hash>& steps, const std::string& key,
                                   const std::optional<preparation>& previous, bool same_snapshot, preparation& prepared)
         -> coroutine::task<std::vector<std::pair<std::string, std::string>>> {
@@ -1139,12 +1140,16 @@ private:
             const std::span commands{r.steps.data() + covered, task.step_count};
             const std::span recipes{steps.data() + covered, task.step_count};
             covered += task.step_count;
-            if (std::ranges::any_of(recipes, &content::hash::empty)) {
+            std::vector<std::string> after;
+            for (const auto& dependency : task.dependencies)
+                if (const auto found = std::ranges::find(completing, dependency, &std::pair<std::string, std::string>::first); found != completing.end())
+                    after.push_back(found->second);
+            if (std::ranges::any_of(recipes, &content::hash::empty) || after.size() != task.dependencies.size()) {
                 prepared.tasks.erase(task.name);
                 pending.insert(pending.end(), commands.begin(), commands.end());
                 continue;
             }
-            completing.emplace_back(task.name, content::hash_of(json::write(recipes)).str());
+            completing.emplace_back(task.name, content::hash_of(json::write(std::tie(recipes, after))).str());
             if (const auto ran = retained.find(task.name); ran == retained.end() || ran->second != completing.back().second)
                 pending.insert(pending.end(), commands.begin(), commands.end());
         }
@@ -2177,6 +2182,7 @@ private:
             last.diagnostics = std::move(found.diagnostics);
             last.tests = std::move(found.tests);
             last.coverage = std::move(found.coverage);
+            last.runnables = std::move(found.runnables);
             if (last.exit_code != 0 || last.timed_out)
                 break;
             if (step.generation && !step.generation->manifest.empty())

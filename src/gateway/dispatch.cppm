@@ -313,10 +313,16 @@ struct planned_job {
 
 auto coverage_profile_of(const config::effective_config& config) -> std::optional<planned_job::coverage_profile> {
     const auto& build = config.build;
-    const auto operation = build.operations.find("test");
-    if (operation == build.operations.end() || operation->second.tasks.size() != 1)
+    const auto found = builds::find(build, "test");
+    if (!found)
         return std::nullopt;
-    const auto receiver = operation->second.receiver.value_or(operation->second.tasks.front());
+    std::string receiver;
+    if (const auto* task = std::get_if<builds::task_target>(&*found))
+        receiver = task->name;
+    else if (const auto* op = std::get_if<builds::operation_target>(&*found); op && build.operations.at(op->name).tasks.size() == 1)
+        receiver = build.operations.at(op->name).receiver.value_or(build.operations.at(op->name).tasks.front());
+    else
+        return std::nullopt;
     const auto& task = build.tasks.at(receiver);
     if (task.operation != "test" || builds::adapter_of(build.builders.at(task.builder)) != "cmake" ||
         std::ranges::none_of(task.reports, [](const auto& report) { return report.protocol == "lcov"; }))
@@ -327,19 +333,45 @@ auto coverage_profile_of(const config::effective_config& config) -> std::optiona
 auto operation(config::effective_config c, builds::request request, bool record_coverage = false) -> planned_job {
     if (!c.build.enabled)
         throw std::invalid_argument(std::format("build configuration '{}' is disabled", c.name));
-    if (!c.build.operations.contains(request.operation)) {
-        std::string names;
-        for (const auto& [op, _] : c.build.operations)
-            names += (names.empty() ? "" : ", ") + op;
-        if (names.empty())
-            names = "none";
-        throw std::invalid_argument("build configuration '" + c.name + "' offers no '" + request.operation + "' operation (it offers: " + names + ")");
-    }
     auto coverage = record_coverage ? coverage_profile_of(c) : std::nullopt;
     auto plan = builds::prepare(c.build, request);
+    config::detail::apply(c.limits, plan.limits);
     c.needs = plan.needs;
     c.env = std::move(plan.env);
     return {std::move(c), std::move(plan.steps), std::move(plan.build_dirs), std::move(coverage)};
+}
+
+// What a discovered run configuration is kept for: the builders and tasks of the configuration that found it.
+auto run_profile(const builds::configuration& build) -> std::string { return content::hash_of(json::write(std::tie(build.builders, build.tasks))).str(); }
+
+// The run configurations the steps of a successful build found, if any of its steps lists what the build can start.
+auto discovered_runs(const builds::configuration& build, const jobs::build_report& report) -> std::optional<usage::discovered_runs> {
+    std::optional<usage::discovered_runs> out;
+    for (const auto& step : report.steps) {
+        if (!step.runnables)
+            continue;
+        if (!out)
+            out.emplace(usage::discovered_runs{.profile = run_profile(build)});
+        // A step of a task with several steps is named `task/step`; task names hold no slash.
+        for (const auto& named : step.tasks)
+            for (auto& [name, run] : builds::runs_of(build, std::string_view{named}.substr(0, named.find('/')), *step.runnables))
+                if (run.parameters.filter || !out->runs.contains(name))
+                    out->runs.insert_or_assign(name, std::move(run));
+    }
+    return out;
+}
+
+// The project's configurations with the run configurations their builds found added where their names are free.
+auto with_discovered(services& s, config::effective e) -> coroutine::task<config::effective> {
+    auto found = co_await s.files.with_ledger(s.core, [&e](usage::ledger& ledger, const config::document&) {
+        std::map<std::string, std::map<std::string, builds::run, std::less<>>, std::less<>> out;
+        for (const auto& [name, c] : e.configs)
+            out.emplace(name, ledger.runs(e.project, name, run_profile(c.build)));
+        return out;
+    });
+    for (const auto& [name, runs] : found)
+        builds::adopt(e.configs.at(name).build, runs);
+    co_return e;
 }
 
 struct coverage_run {
@@ -866,6 +898,7 @@ auto dispatch(services& s, std::string project, config::effective_config config,
 
     held.executor->stamp(r);
     usage::test_coverage observed;
+    std::optional<usage::discovered_runs> discovered;
     if (done) {
         auto& [rep, sync] = *done;
         r.worker = rep.worker;
@@ -873,6 +906,8 @@ auto dispatch(services& s, std::string project, config::effective_config config,
         r.ok = rep.ok();
         if (coverage && r.ok)
             observed = detail::observed_coverage(rep, snapshot, coverage->profile.task);
+        if (r.ok)
+            discovered = detail::discovered_runs(config.build, rep);
         r.seconds = rep.seconds;
         r.timings.sync_seconds = sync.seconds;
         r.timings.worker_seconds = rep.seconds;
@@ -912,10 +947,13 @@ auto dispatch(services& s, std::string project, config::effective_config config,
                              .artifact_receipts = r.artifact_receipts};
     // Posted, not awaited: a cancellation arriving now must not leave the admission held.
     held.ended = true;
-    s.files.post(s.core, [id = *id, event, coverage = std::move(coverage), observed = std::move(observed)](usage::ledger& ledger) mutable {
+    s.files.post(s.core, [id = *id, event, coverage = std::move(coverage), observed = std::move(observed),
+                          discovered = std::move(discovered)](usage::ledger& ledger) mutable {
         ledger.record(id, event);
         if (coverage && !observed.empty())
             ledger.remember_coverage(event.project, event.target, coverage->profile.recipe, coverage->revision, std::move(observed));
+        if (discovered)
+            ledger.remember_runs(event.project, event.target, std::move(*discovered));
     });
     co_return r;
 }
@@ -1670,7 +1708,9 @@ auto execute(services& s, mcp::call_context context, std::string project, std::s
     for (const auto& step : steps)
         if (step.generation)
             request.generation_producers.insert(step.generation->producer);
-    request.exports = config.build.operations.at(operation).exports;
+    // Only an operation declares exports; a task or output target delivers none.
+    if (const auto selected = config.build.operations.find(operation); selected != config.build.operations.end())
+        request.exports = selected->second.exports;
     std::map<std::string, std::string, std::less<>> python_reports;
     if (operation == "test") {
         std::set<std::string, std::less<>> paths;

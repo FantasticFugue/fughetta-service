@@ -58,7 +58,7 @@ const auto cases = [] {
         c.operations["prepare"] = {.tasks = {"model"}};
         c.operations["build"] = {.tasks = {"compile"}};
         c.outputs = {{"model", {"model", "model"}}, {"jar", {"compile", "jar"}}};
-        auto model = builds::prepare(c, {.operation = "prepare"});
+        auto model = builds::prepare(c, {.target = "prepare"});
         expect(model.tasks.size() == 3_u && model.tasks.back().name == "model");
         expect(!model.contexts.empty() >> fatal);
         expect(model.contexts.back().type == "project_model");
@@ -68,7 +68,7 @@ const auto cases = [] {
         expect(step.argv.front() == ::test::absolute("/tools/gradle"));
         expect(std::ranges::contains(step.argv, ::test::absolute("/tools/model")));
         expect(std::ranges::contains(step.argv, ::test::absolute("/tools/gradle")));
-        expect(builds::prepare(c, {.operation = "build"}).contexts.back().type == "jvm_artifact");
+        expect(builds::prepare(c, {.target = "build"}).contexts.back().type == "jvm_artifact");
 
         auto missing = c;
         missing.tasks["model"].inputs.erase("sources");
@@ -85,7 +85,7 @@ const auto cases = [] {
         c.tasks["compile"] = {.builder = "dotnet", .operation = "compile", .inputs = {{"assets", {"restore", "assets"}}}};
         c.operations["prepare"] = {.tasks = {"model"}};
         c.outputs = {{"model", {"model", "model"}}};
-        model = builds::prepare(c, {.operation = "prepare"});
+        model = builds::prepare(c, {.target = "prepare"});
         expect(model.tasks.size() == 2_u && model.contexts.back().type == "project_model");
         const auto invocations = builds::invocations(model.steps);
         expect(invocations.size() == 1_u);

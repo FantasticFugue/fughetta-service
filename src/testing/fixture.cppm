@@ -10,7 +10,15 @@ export import json;
 export import configuration;
 
 export namespace fixture {
-auto profile(language::stage stage) -> language::configuration { return {.stages = {{"main", std::move(stage)}}, .outputs = {{"facts", {{"main", "facts"}}}}}; }
+auto profile(language::stage stage) -> language::analysis {
+    return {.stages = {{"analysis", std::move(stage)}}, .outputs = {{"facts", {{"analysis", "facts"}}}}};
+}
+// A configuration that only builds.
+auto graph(builds::configuration build) -> pipeline::configuration { return pipeline::compose(std::move(build), {}); }
+// A configuration that builds and analyzes with one task `analysis` producing output `facts`.
+auto graph(builds::configuration build, language::stage stage) -> pipeline::configuration {
+    return pipeline::compose(std::move(build), profile(std::move(stage)));
+}
 template <meta::fixed_string Name> auto options(builds::builder& b) -> builds::config<Name>& { return std::get<builds::with<Name>>(b.variant()).options; }
 template <meta::fixed_string Name> auto options(const builds::builder& b) -> const builds::config<Name>& {
     return std::get<builds::with<Name>>(b.variant()).options;
@@ -18,6 +26,11 @@ template <meta::fixed_string Name> auto options(const builds::builder& b) -> con
 auto needs(builds::builder& b) -> builds::requirements& {
     return b.visit([](auto& w) -> builds::requirements& { return w.needs.get(); });
 }
+template <meta::fixed_string Name> auto options(pipeline::builder& b) -> builds::config<Name>& { return options<Name>(std::get<builds::builder>(b)); }
+template <meta::fixed_string Name> auto options(const pipeline::builder& b) -> const builds::config<Name>& {
+    return options<Name>(std::get<builds::builder>(b));
+}
+auto needs(pipeline::builder& b) -> builds::requirements& { return needs(std::get<builds::builder>(b)); }
 auto env(builds::builder& b) -> builds::environment& {
     return b.visit([](auto& w) -> builds::environment& { return w.env; });
 }
@@ -34,22 +47,18 @@ auto commands(std::vector<std::string> build, std::vector<std::string> prepare =
     builds::configuration out;
     c.operations["build"] = {.argv = std::move(build), .working_dir = cwd};
     out.tasks["build"] = {.builder = "main", .operation = "build"};
-    out.operations["build"] = {.tasks = {"build"}};
     if (!prepare.empty()) {
         c.operations["prepare"] = {.argv = std::move(prepare), .working_dir = cwd};
         out.tasks["prepare"] = {.builder = "main", .operation = "prepare"};
         out.tasks["build"].after = {"prepare"};
-        out.operations["prepare"] = {.tasks = {"prepare"}};
     }
     if (!test.empty()) {
         c.operations["test"] = {.argv = std::move(test), .working_dir = cwd};
         out.tasks["test"] = {.builder = "main", .operation = "test", .after = {"build"}};
-        out.operations["test"] = {.tasks = {"test"}};
     }
     if (!run.empty()) {
         c.operations["run"] = {.argv = std::move(run), .working_dir = cwd, .append_args = true};
         out.tasks["run"] = {.builder = "main", .operation = "run", .after = {"build"}};
-        out.operations["run"] = {.tasks = {"run"}};
     }
     out.builders["main"] = builds::with<"command">{.options = std::move(c)};
     return out;
@@ -60,14 +69,13 @@ auto cmake(std::string dir, std::string compiler = "") -> builds::configuration 
     out.tasks = {{"configure", {.builder = "main", .operation = "configure"}},
                  {"build", {.builder = "main", .operation = "build", .after = {"configure"}}},
                  {"test", {.builder = "main", .operation = "test", .after = {"build"}}}};
-    out.operations = {{"prepare", {.tasks = {"configure"}}}, {"build", {.tasks = {"build"}}}, {"test", {.tasks = {"test"}}}};
+    out.operations = {{"prepare", {.tasks = {"configure"}}}};
     return out;
 }
 void launcher(builds::configuration& build, std::string executable) {
     build.builders["launcher"] = builds::with<"command">{
         .options = {.operations = {{"run", {.argv = {"${input:binary_dir}/" + executable}, .inputs = {{"binary_dir", "directory"}}, .append_args = true}}}}};
     build.tasks["run"] = {.builder = "launcher", .operation = "run", .inputs = {{"binary_dir", {"build", "build_tree"}}}};
-    build.operations["run"] = {.tasks = {"run"}};
 }
 // Plain inputs and outputs for the file helpers below. The helpers run the same node operations the retired
 // gateway file tools did, through tools::once and tools::main_apply, so operation IDs, limits and refusals

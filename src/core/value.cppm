@@ -142,6 +142,14 @@ template <class T> struct flatten : annotated<T> {
     static constexpr bool flattened = true;
 };
 
+// One value, or an array of them. Either reads; the values are held as a vector, and one value is written back without the array.
+template <class T> struct some : std::vector<T> {
+    using element_type = T;
+    using std::vector<T>::vector;
+    some(T item) { this->push_back(std::move(item)); }
+    some(std::vector<T> items) : std::vector<T>(std::move(items)) {}
+};
+
 template <meta::fixed_string... Names> class literal {
     std::size_t index_{};
 

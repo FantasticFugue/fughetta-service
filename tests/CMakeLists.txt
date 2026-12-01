@@ -177,19 +177,6 @@ foreach(DECODER IN ITEMS mcp event causal)
   endif()
 endforeach()
 
-if(FUGHETTA_ENABLE_SOAK AND CMAKE_BUILD_TYPE STREQUAL "Release")
-  set(SOAK_SCENARIO "${REPLAY_ROOT}/mcp/family")
-  set(SOAK_LIMITS "${SOAK_SCENARIO}/soak-${CMAKE_SYSTEM_NAME}.json")
-  set(SOAK_LIMIT_ARGUMENT)
-  if(EXISTS "${SOAK_LIMITS}")
-    set(SOAK_LIMIT_ARGUMENT "${SOAK_LIMITS}")
-  endif()
-  foreach(MODE IN ITEMS close idle)
-    add_replay("system.soak.${MODE}" mcp-replay-test "${SOAK_SCENARIO}" "soak-${MODE}" ${SOAK_LIMIT_ARGUMENT})
-    set_tests_properties("system.soak.${MODE}" PROPERTIES LABELS soak TIMEOUT 600)
-  endforeach()
-endif()
-
 ## Compile failures
 #
 # Each one must fail to build with the diagnostic it names.

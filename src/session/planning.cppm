@@ -32,8 +32,11 @@ auto needs_of(const builder& b) -> const requirements& {
 auto env_of(const builder& b) -> const environment& {
     return b.visit([](const auto& w) -> const environment& { return w.env; });
 }
+auto valid_name(std::string_view n) -> bool {
+    return !n.empty() && std::ranges::all_of(n, [](unsigned char c) { return std::isalnum(c) || c == '_' || c == '-' || c == '.'; });
+}
 void name(std::string_view n) {
-    if (n.empty() || !std::ranges::all_of(n, [](unsigned char c) { return std::isalnum(c) || c == '_' || c == '-' || c == '.'; }))
+    if (!valid_name(n))
         throw std::invalid_argument("invalid build graph name");
 }
 using descriptions = std::map<std::string, std::map<std::string, operation_spec, std::less<>>, std::less<>>;
@@ -132,17 +135,42 @@ void bind_inputs(std::string& value, const std::map<std::string, reference, std:
     if (value.find('\0') != std::string::npos)
         throw std::invalid_argument("build argument contains a null character");
 }
+void positive(const limits& l) {
+    if ((l.timeout_s && !*l.timeout_s) || (l.max_memory_bytes && !*l.max_memory_bytes) || (l.max_cpu_seconds && !*l.max_cpu_seconds))
+        throw std::invalid_argument("build limits must be positive");
+}
+// A report file is a plain name in ${reports}.
+void plain_report(const std::string& file, std::string_view task) {
+    if (file.empty() || file == "." || file == ".." || file.find_first_of("/\\:") != std::string::npos || file.contains('\0') || file.contains("${"))
+        throw std::invalid_argument(std::format("a report of task {} is a plain file name in ${{reports}}: {}", task, file));
+}
+// Reports are plain names in ${reports}, named once, each read by a known protocol.
+void report_list(const std::vector<report>& list, std::string_view task) {
+    for (std::size_t i = 0; i < list.size(); ++i) {
+        auto& r = list[i];
+        plain_report(r.file, task);
+        if (!report_protocols::known(r.protocol)) {
+            std::string names;
+            for (auto n : report_protocols::names)
+                names += (names.empty() ? "" : ", ") + std::string{n};
+            throw std::invalid_argument(std::format("unknown report protocol {} of task {} (protocols: {})", r.protocol, task, names));
+        }
+        for (std::size_t j = 0; j < i; ++j)
+            if (list[j].file == r.file)
+                throw std::invalid_argument(std::format("task {} names the report {} twice", task, r.file));
+    }
+}
 void check(const configuration& c, const descriptions& d) {
     validate(c.needs.get());
     validate_environment(c.env);
-    if ((c.limits.timeout_s && !*c.limits.timeout_s) || (c.limits.max_memory_bytes && !*c.limits.max_memory_bytes) ||
-        (c.limits.max_cpu_seconds && !*c.limits.max_cpu_seconds))
-        throw std::invalid_argument("build limits must be positive");
+    positive(c.limits);
+    distinct_names<"builder", "task", "operation", "run configuration">(c.builders, c.tasks, c.operations, c.runs);
     std::vector<std::string> all;
     for (auto& [id, task] : c.tasks) {
         name(id);
         auto& spec = spec_of(c, d, id);
         require(spec, task.parameters);
+        report_list(task.reports, id);
         for (auto& [port, type] : spec.inputs)
             if (!task.inputs.contains(port))
                 throw std::invalid_argument("required build input is unbound: " + id + "/" + port);
@@ -171,26 +199,17 @@ void check(const configuration& c, const descriptions& d) {
         name(id);
         output(c, d, ref);
     }
-}
-// A report file is a plain name in ${reports}, named once, read by a known protocol.
-void reports(const step& value, const std::string& task) {
-    auto plain = [&](const std::string& file) {
-        if (file.empty() || file == "." || file == ".." || file.find_first_of("/\\:") != std::string::npos || file.contains('\0') || file.contains("${"))
-            throw std::invalid_argument("a report of task " + task + " is a plain file name in ${reports}: " + file);
-    };
-    for (std::size_t i = 0; i < value.reports.size(); ++i) {
-        auto& r = value.reports[i];
-        plain(r.file);
-        if (!report_protocols::known(r.protocol)) {
-            std::string names;
-            for (auto n : report_protocols::names)
-                names += (names.empty() ? "" : ", ") + std::string{n};
-            throw std::invalid_argument("unknown report protocol " + r.protocol + " of task " + task + " (protocols: " + names + ")");
-        }
-        for (std::size_t j = 0; j < i; ++j)
-            if (value.reports[j].file == r.file)
-                throw std::invalid_argument("task " + task + " names the report " + r.file + " twice");
+    for (auto& [id, r] : c.runs) {
+        name(id);
+        validate_environment(r.env);
+        positive(r.limits);
+        if (r.working_dir)
+            relative(*r.working_dir, true);
     }
+}
+void reports(const step& value, const std::string& task) {
+    auto plain = [&](const std::string& file) { plain_report(file, task); };
+    report_list(value.reports, task);
     if (value.standard_output)
         plain(*value.standard_output);
     if (value.generation && !value.generation->manifest.empty()) {
@@ -199,21 +218,86 @@ void reports(const step& value, const std::string& task) {
             throw std::invalid_argument("generated manifest duplicates another report of task " + task);
     }
 }
-auto plan_of(const configuration& c, const descriptions& d, const request& request) -> plan {
-    auto op = c.operations.find(request.operation);
-    if (op == c.operations.end())
-        throw std::invalid_argument("configuration does not provide operation: " + request.operation);
-    auto tasks = order(c, op->second.tasks);
+// The tasks a target asks for, the one of them that takes the request's parameters, and the output it asks for; a run
+// configuration adds the tasks that run first, its own parameters, environment, limits and working directory.
+struct selection {
+    std::vector<std::string> roots;
+    std::optional<std::string> receiver{};
+    std::optional<reference> output{};
+    std::vector<std::string> before{};
+    builds::parameters parameters{};
+    environment env{};
+    builds::limits limits{};
+    std::optional<std::string> working_dir{};
+};
+// A name a run configuration starts or runs first: anything but another run configuration.
+auto runnable_target(const configuration& c, std::string_view run, std::string_view name) -> target {
+    auto found = find(c, name);
+    if (!found)
+        throw std::invalid_argument(std::format("run configuration {} names an unknown target {}", run, name));
+    if (std::holds_alternative<run_target>(*found))
+        throw std::invalid_argument(std::format("run configuration {} names another run configuration {}", run, name));
+    return *std::move(found);
+}
+auto select(const configuration& c, const target& chosen) -> selection {
+    return std::visit(
+        [&]<class Target>(const Target& selected) -> selection {
+            if constexpr (std::same_as<Target, operation_target>) {
+                const auto& op = c.operations.at(selected.name);
+                if (op.receiver)
+                    return {op.tasks, op.receiver};
+                if (op.tasks.size() == 1)
+                    return {op.tasks, op.tasks.front()};
+                return {op.tasks};
+            } else if constexpr (std::same_as<Target, task_target>)
+                return {{selected.name}, selected.name};
+            else if constexpr (std::same_as<Target, reference>)
+                return {{selected.task}, selected.task, selected};
+            else {
+                const auto& r = c.runs.at(selected.name);
+                auto out = select(c, runnable_target(c, selected.name, r.target));
+                for (const auto& first : r.before)
+                    for (auto& root : select(c, runnable_target(c, selected.name, first)).roots)
+                        if (!std::ranges::contains(out.before, root))
+                            out.before.push_back(std::move(root));
+                out.parameters = r.parameters;
+                out.env = r.env;
+                out.limits = r.limits;
+                out.working_dir = r.working_dir;
+                return out;
+            }
+        },
+        chosen);
+}
+// Parameters a request sets over the ones it starts from: targets replace, arguments add, the rest replace when set.
+void merge(builds::parameters& into, const builds::parameters& over) {
+    if (!over.targets.empty())
+        into.targets = over.targets;
+    into.args.insert(into.args.end(), over.args.begin(), over.args.end());
+    if (over.filter)
+        into.filter = over.filter;
+    if (over.labels)
+        into.labels = over.labels;
+    if (over.parallel)
+        into.parallel = over.parallel;
+}
+auto plan_of(const configuration& c, const descriptions& d, const selection& chosen, const parameters& requested_parameters) -> plan {
+    auto tasks = order(c, chosen.before);
+    const auto first = tasks.size();
+    for (auto& id : order(c, chosen.roots))
+        if (!std::ranges::contains(tasks, id))
+            tasks.push_back(std::move(id));
+    auto parameters = chosen.parameters;
+    merge(parameters, requested_parameters);
     std::optional<std::string> receiver;
-    if (!requested(request.parameters).empty()) {
-        if (op->second.receiver)
-            receiver = op->second.receiver;
-        else if (op->second.tasks.size() == 1)
-            receiver = op->second.tasks.front();
-        else
-            throw std::invalid_argument("operation " + request.operation + " has several final tasks; name the one that takes parameters as its receiver");
+    if (!requested(parameters).empty() || chosen.working_dir) {
+        if (!chosen.receiver)
+            throw std::invalid_argument("the target has several final tasks; name the one that takes parameters as the operation's receiver");
+        receiver = chosen.receiver;
     }
-    plan out{.needs = c.needs.get(), .env = c.env};
+    plan out{.needs = c.needs.get(), .env = c.env, .limits = chosen.limits};
+    for (const auto& [key, value] : chosen.env)
+        out.env[key] = value;
     auto add = [](auto& into, const auto& values) {
         for (auto& v : values)
             if (!std::ranges::contains(into, v))
@@ -224,24 +308,19 @@ auto plan_of(const configuration& c, const descriptions& d, const request& reque
         auto& b = c.builders.at(t.builder);
         auto& spec = spec_of(c, d, id);
         auto p = t.parameters;
-        if (receiver == id) {
-            auto& r = request.parameters;
-            if (!r.targets.empty())
-                p.targets = r.targets;
-            p.args.insert(p.args.end(), r.args.begin(), r.args.end());
-            if (r.filter)
-                p.filter = r.filter;
-            if (r.labels)
-                p.labels = r.labels;
-            if (r.parallel)
-                p.parallel = r.parallel;
-        }
+        if (receiver == id)
+            merge(p, parameters);
         require(spec, p);
         combine(out.needs, needs_of(b));
         combine(out.needs, spec.needs);
         add(out.source_dirs, spec.source_dirs);
         add(out.build_dirs, spec.build_dirs);
         task_plan task{.name = id, .dependencies = t.after, .first_step = out.steps.size()};
+        // A task the run configuration asks for waits for the ones it runs first.
+        if (out.tasks.size() >= first)
+            for (const auto& before : chosen.before)
+                if (!std::ranges::contains(task.dependencies, before))
+                    task.dependencies.push_back(before);
         for (auto& [_, input] : t.inputs)
             if (!std::ranges::contains(task.dependencies, input.task))
                 task.dependencies.push_back(input.task);
@@ -269,6 +348,8 @@ auto plan_of(const configuration& c, const descriptions& d, const request& reque
             reports(step, id);
             if (step.argv.empty() || step.argv.front().empty())
                 throw std::invalid_argument("build step has no executable");
+            if (receiver == id && chosen.working_dir)
+                step.cwd = *chosen.working_dir;
             relative(step.cwd, true);
             auto env = env_of(b);
             for (auto& [key, value] : step.env)
@@ -289,6 +370,12 @@ auto plan_of(const configuration& c, const descriptions& d, const request& reque
             auto& artifact = output(c, d, ref);
             out.contexts.push_back({id, artifact.type, artifact.path, artifact.kind});
         }
+    if (const auto& selected = chosen.output; selected && std::ranges::none_of(c.outputs, [&](const auto& named) {
+                                                  return named.second.task == selected->task && named.second.output == selected->output;
+                                              })) {
+        auto& artifact = output(c, d, *selected);
+        out.contexts.push_back({selected->task + "/" + selected->output, artifact.type, artifact.path, artifact.kind});
+    }
     return out;
 }
 void replace_all(std::string& text, std::string_view token, std::string_view with) {
@@ -305,12 +392,86 @@ void validate(const configuration& c) {
     auto d = describe(c);
     check(c, d);
     for (auto& [op, _] : c.operations)
-        plan_of(c, d, {.operation = op});
+        plan_of(c, d, select(c, operation_target{op}), {});
+    for (auto& [run, _] : c.runs)
+        plan_of(c, d, select(c, run_target{run}), {});
+}
+auto find(const configuration& c, std::string_view name) -> std::optional<target> {
+    if (c.operations.contains(name))
+        return operation_target{std::string{name}};
+    if (c.tasks.contains(name))
+        return task_target{std::string{name}};
+    if (const auto output = c.outputs.find(name); output != c.outputs.end())
+        return output->second;
+    if (c.runs.contains(name))
+        return run_target{std::string{name}};
+    if (const auto dot = name.rfind('.'); dot != std::string_view::npos)
+        if (const auto task = c.tasks.find(name.substr(0, dot)); task != c.tasks.end()) {
+            reference selected{task->first, std::string{name.substr(dot + 1)}};
+            if (spec_of(c, describe(c), selected.task).outputs.contains(selected.output))
+                return selected;
+        }
+    return std::nullopt;
+}
+auto resolve(const configuration& c, std::string_view name) -> target {
+    if (auto found = find(c, name))
+        return *std::move(found);
+    std::string names;
+    auto offer = [&](const auto& group) {
+        for (const auto& [offered, _] : group)
+            names += (names.empty() ? "" : ", ") + offered;
+    };
+    offer(c.operations);
+    offer(c.tasks);
+    offer(c.outputs);
+    offer(c.runs);
+    throw std::invalid_argument("unknown target " + std::string{name} + " (targets: " + (names.empty() ? "none" : names) + ")");
+}
+auto runs_of(const configuration& c, std::string_view task, const std::vector<runnable>& found) -> std::map<std::string, run, std::less<>> {
+    std::map<std::string, run, std::less<>> out;
+    const auto source = c.tasks.find(task);
+    if (source == c.tasks.end())
+        return out;
+    const auto task_for = [&](std::string_view operation) -> std::optional<std::string> {
+        const auto found_task = std::ranges::find_if(
+            c.tasks, [&](const auto& entry) { return entry.second.builder == source->second.builder && entry.second.operation == operation; });
+        return found_task == c.tasks.end() ? std::nullopt : std::optional{found_task->first};
+    };
+    const auto free = [&](const std::string& id) {
+        return valid_name(id) && !c.builders.contains(id) && !c.tasks.contains(id) && !c.operations.contains(id) && !c.outputs.contains(id) &&
+               !c.runs.contains(id);
+    };
+    // A test suite's name matched whole, as a regular expression the test runner reads.
+    const auto exactly = [](std::string_view name) {
+        std::string pattern{"^"};
+        for (const char ch : name) {
+            if (std::string_view{R"(\^$.|?*+()[]{})"}.contains(ch))
+                pattern += '\\';
+            pattern += ch;
+        }
+        return pattern + "$";
+    };
+    const auto test = task_for("test");
+    const auto start = task_for("run");
+    for (const auto& item : found) {
+        if (!free(item.name))
+            continue;
+        if (item.kind == runnable_kind::test_suite && test)
+            out.insert_or_assign(item.name, run{.target = *test, .parameters = {.filter = exactly(item.name)}});
+        else if (item.kind == runnable_kind::executable && start && !item.path.empty())
+            out.try_emplace(item.name, run{.target = *start, .parameters = {.targets = {item.path}}});
+    }
+    return out;
+}
+void adopt(configuration& c, const std::map<std::string, run, std::less<>>& discovered) {
+    for (const auto& [name, value] : discovered)
+        if (!c.builders.contains(name) && !c.tasks.contains(name) && !c.operations.contains(name) && !c.outputs.contains(name))
+            c.runs.try_emplace(name, value);
 }
 auto prepare(const configuration& c, const request& request) -> plan {
     auto d = describe(c);
     check(c, d);
-    return plan_of(c, d, request);
+    return plan_of(c, d, select(c, resolve(c, request.target)), request.parameters);
 }
 auto prepare_inputs(const configuration& c, const std::vector<input>& bindings) -> plan {
     auto descriptions = describe(c);
@@ -338,9 +499,7 @@ auto prepare_inputs(const configuration& c, const std::vector<input>& bindings) 
             roots.push_back(ref.task);
         inputs.push_back({id, artifact.type, artifact.path, artifact.kind});
     }
-    auto selected = c;
-    selected.operations["__analysis"] = {.tasks = std::move(roots)};
-    auto out = plan_of(selected, descriptions, {.operation = "__analysis"});
+    auto out = plan_of(c, descriptions, {.roots = std::move(roots)}, {});
     out.contexts = std::move(inputs);
     return out;
 }
@@ -446,6 +605,22 @@ auto collect(const step& bound, const std::filesystem::path& reports, const std:
             out.tests->skipped += found.tests->skipped;
             std::ranges::move(found.tests->failed_tests, std::back_inserter(out.tests->failed_tests));
             std::ranges::move(found.tests->skipped_tests, std::back_inserter(out.tests->skipped_tests));
+        }
+        if (found.runnables) {
+            if (!out.runnables)
+                out.runnables.emplace();
+            for (auto& found_runnable : *found.runnables) {
+                if (!found_runnable.path.empty()) {
+                    const std::filesystem::path path{found_runnable.path};
+                    const auto file = path.is_absolute() ? path : std::filesystem::path{bound.cwd} / path;
+                    const auto relative = file.lexically_normal().lexically_relative(root);
+                    if (relative.empty() || *relative.begin() == "..")
+                        continue;
+                    found_runnable.path = relative.generic_string();
+                }
+                if (!std::ranges::contains(*out.runnables, found_runnable))
+                    out.runnables->push_back(std::move(found_runnable));
+            }
         }
         for (const auto& [test, paths] : found.coverage) {
             auto& observed = out.coverage[test];

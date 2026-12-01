@@ -38,6 +38,19 @@ template <> struct protocol<"codequality"> {
     static auto read(std::string_view text) -> reading;
 };
 static_assert(parses<protocol<"codequality">>);
+
+// CTest's test list as JSON (--show-only=json-v1): every test it would run is a test suite a run configuration can start.
+template <> struct protocol<"ctest"> {
+    static auto read(std::string_view text) -> reading;
+};
+static_assert(parses<protocol<"ctest">>);
+
+// One file of a CMake File API reply (codemodel-v2): a target file of an executable names it and its artifact, relative to
+// the build directory; the index, the codemodel and the other targets list nothing.
+template <> struct protocol<"cmake_codemodel"> {
+    static auto read(std::string_view text) -> reading;
+};
+static_assert(parses<protocol<"cmake_codemodel">>);
 } // namespace builds
 
 namespace {
@@ -234,6 +247,43 @@ auto protocol<"libtest">::read(std::string_view text) -> reading {
         }
     }
     return result;
+}
+
+namespace {
+struct ctest_test {
+    std::string name;
+};
+struct ctest_info {
+    std::string kind;
+    std::vector<ctest_test> tests{};
+};
+struct cmake_artifact {
+    std::string path;
+};
+struct cmake_target {
+    std::string name, type;
+    std::vector<cmake_artifact> artifacts{};
+};
+} // namespace
+
+auto protocol<"ctest">::read(std::string_view text) -> reading {
+    auto info = json::read<ctest_info, json::defaults>(text);
+    if (!info)
+        throw std::runtime_error(info.error().what());
+    if (info->kind != "ctestInfo")
+        throw std::runtime_error("not a CTest test list");
+    reading out{.runnables = std::vector<runnable>{}};
+    for (auto& test : info->tests)
+        out.runnables->push_back({.kind = runnable_kind::test_suite, .name = std::move(test.name)});
+    return out;
+}
+
+auto protocol<"cmake_codemodel">::read(std::string_view text) -> reading {
+    reading out{.runnables = std::vector<runnable>{}};
+    auto target = json::read<cmake_target, json::defaults>(text);
+    if (target && target->type == "EXECUTABLE" && !target->name.empty() && !target->artifacts.empty())
+        out.runnables->push_back({.kind = runnable_kind::executable, .name = std::move(target->name), .path = std::move(target->artifacts.front().path)});
+    return out;
 }
 
 auto protocol<"codequality">::read(std::string_view text) -> reading {

@@ -203,6 +203,8 @@ struct language_query {
         if (in.scope && in.scope->contexts)
             in.scope->contexts = std::move(contexts);
     }
+    // Another project's analysis is read on its main line.
+    static constexpr std::string_view dependency_line = "main";
     static auto declared_dependencies(const config::document& document, const std::string& project, const std::string& configuration,
                                       const std::vector<std::string>& outputs = {}) -> std::vector<language::project_input> {
         std::vector<language::project_input> result;
@@ -218,7 +220,7 @@ struct language_query {
             std::map<std::string, builds::configuration, std::less<>> builds;
             for (const auto& [id, config] : settings.configs)
                 builds.emplace(id, config.build);
-            const auto graph = language::expand(found->second, builds, outputs, settings.analysis_defaults);
+            const auto graph = language::expand(found->second, builds, outputs);
             for (const auto& stage : graph.stages)
                 for (const auto& [port, producers] : found->second.stages.at(stage).inputs)
                     for (const auto& producer : producers)
@@ -235,8 +237,7 @@ struct language_query {
                            const std::vector<language::project_input>& declarations) -> worlds::actor {
         if (pin.project == project)
             return actor;
-        if (!std::ranges::any_of(declarations,
-                                 [&](const auto& dependency) { return dependency.project == pin.project && dependency.worldline == pin.worldline; }))
+        if (!std::ranges::any_of(declarations, [&](const auto& dependency) { return dependency.project == pin.project && pin.worldline == dependency_line; }))
             throw tool_error(nodes::code::permission_denied, "view contains an undeclared project dependency: " + pin.project);
         return actor;
     }
@@ -246,7 +247,7 @@ struct language_query {
         if (pin.project != project) {
             bool matches = false;
             for (const auto& dependency : declarations) {
-                if (dependency.project != pin.project || dependency.worldline != pin.worldline)
+                if (dependency.project != pin.project || pin.worldline != dependency_line)
                     continue;
                 if (!dependency.version || *dependency.version == pin.version) {
                     matches = true;
@@ -715,20 +716,20 @@ struct language_query {
                                                   ". Available analysis configurations: " + config::effective::configured_names(profiles));
             return name;
         }
-        if (settings.default_analysis_configuration)
-            return *settings.default_analysis_configuration;
+        if (settings.default_analysis)
+            return *settings.default_analysis;
         throw tool_error(nodes::code::invalid_record,
                          "name an analysis configuration. Available analysis configurations: " + config::effective::configured_names(profiles));
     }
 
-    static auto environment_of(const language::configuration& profile, const std::map<std::string, builds::configuration, std::less<>>& builds,
+    static auto environment_of(const language::analysis& profile, const std::map<std::string, builds::configuration, std::less<>>& builds,
                                const language::graph& graph) -> std::string {
         std::vector<std::pair<std::string, std::string>> fingerprints;
         for (const auto& id : graph.stages) {
-            const auto stage = language::resolve(profile.stages.at(id), graph.defaults);
+            const auto& stage = profile.stages.at(id);
             fingerprints.emplace_back(id, language::fingerprint(stage, builds).str());
         }
-        return content::hash_of(json::write(std::tuple{fingerprints, graph.outputs, graph.defaults})).str();
+        return content::hash_of(json::write(std::tuple{fingerprints, graph.outputs})).str();
     }
 
     struct expected_dependencies {
@@ -740,14 +741,14 @@ struct language_query {
                                  const worlds::actor& actor) -> coroutine::task<decltype(expected_dependencies::snapshots)> {
         decltype(expected_dependencies::snapshots) snapshots;
         snapshots.emplace(primary.project, primary);
-        std::set<std::tuple<std::string, std::string, std::optional<std::string>>> requested;
+        std::set<std::pair<std::string, std::optional<std::string>>> requested;
         for (const auto& dependency : declarations) {
-            if (!requested.emplace(dependency.project, dependency.worldline, dependency.version).second)
+            if (!requested.emplace(dependency.project, dependency.version).second)
                 continue;
             const auto source = co_await node_call(
-                s, dependency.project, {.action = "head", .worldline = dependency.worldline, .revision = dependency.version.value_or("")}, actor, true);
-            auto [selected, added] = snapshots.try_emplace(dependency.project, dependency.project, dependency.worldline, source.version, "");
-            if (!added && (selected->second.worldline != dependency.worldline || selected->second.version != source.version))
+                s, dependency.project, {.action = "head", .worldline = std::string{dependency_line}, .revision = dependency.version.value_or("")}, actor, true);
+            auto [selected, added] = snapshots.try_emplace(dependency.project, dependency.project, std::string{dependency_line}, source.version, "");
+            if (!added && (selected->second.worldline != dependency_line || selected->second.version != source.version))
                 throw tool_error(nodes::code::invalid_record, "a project has conflicting dependency selections: " + dependency.project);
         }
         co_return snapshots;
@@ -758,7 +759,7 @@ struct language_query {
         -> coroutine::task<expected_dependencies> {
         expected_dependencies expected{.snapshots = co_await pin_dependencies(s, primary, declarations, actor), .environments = {}};
         for (const auto& dependency : declarations) {
-            const auto key = json::write(std::tuple{dependency.project, dependency.worldline, dependency.configuration, dependency.output});
+            const auto key = json::write(std::tuple{dependency.project, dependency.configuration, dependency.output});
             if (expected.environments.contains(key))
                 continue;
             const auto settings = config::resolve(document, dependency.project);
@@ -766,7 +767,7 @@ struct language_query {
             std::map<std::string, builds::configuration, std::less<>> builds;
             for (const auto& [name, config] : settings.configs)
                 builds.emplace(name, config.build);
-            const auto graph = language::expand(profile, builds, {dependency.output}, settings.analysis_defaults);
+            const auto graph = language::expand(profile, builds, {dependency.output});
             expected.environments.emplace(key, environment_of(profile, builds, graph));
         }
         co_return expected;
@@ -809,7 +810,7 @@ struct language_query {
             const auto before = co_await selected(s, project, base_line, *from, actor);
             base.emplace(project, base_line, before.version, "");
         }
-        if (!action.is<"plan">() && !in.configuration.value() && !settings.default_analysis_configuration) {
+        if (!action.is<"plan">() && !in.configuration.value() && !settings.default_analysis) {
             if (settings.analysis.empty())
                 throw tool_error("analysis_configuration_required", "Configure analysis for this project to query semantic facts.");
             throw tool_error("analysis_configuration_required", "Choose an analysis configuration: " + config::effective::configured_names(settings.analysis));
@@ -820,7 +821,7 @@ struct language_query {
         for (const auto& [id, config] : settings.configs)
             builds.emplace(id, config.build);
         const auto outputs = in.outputs.value_or(std::vector<std::string>{});
-        const auto graph = language::expand(profile, builds, outputs, settings.analysis_defaults);
+        const auto graph = language::expand(profile, builds, outputs);
         if (action.is<"plan">())
             co_return output{.configuration = name, .worldline = line, .plan = graph};
 
@@ -1047,7 +1048,7 @@ struct language_query {
         auto& profile = computation.profile;
         language::graph graph;
         try {
-            graph = language::expand(profile, builds, in.outputs.value_or(std::vector<std::string>{}), settings.analysis_defaults);
+            graph = language::expand(profile, builds, in.outputs.value_or(std::vector<std::string>{}));
         } catch (const std::invalid_argument& error) {
             throw tool_error(nodes::code::invalid_record, error.what());
         }
@@ -1114,8 +1115,7 @@ struct language_query {
         }
         semantic::view selected_view{.snapshots = {{project, line, source.version, ""}},
                                      .configuration = name,
-                                     .effective_profile = {{semantic::input_kind::project_model, "analysis/configuration", *out.environment}},
-                                     .defaults = {.relation_depth = *graph.defaults.relation_depth}};
+                                     .effective_profile = {{semantic::input_kind::project_model, "analysis/configuration", *out.environment}}};
         std::set<std::string, std::less<>> exposed;
         for (const auto& [_, producers] : graph.outputs)
             for (const auto& producer : producers)
@@ -1133,7 +1133,7 @@ struct language_query {
         std::vector<language::request> requests;
         const auto file_scope = query.scope.files;
         for (const auto& id : graph.stages) {
-            const auto stage = language::resolve(profile.stages.at(id), graph.defaults);
+            const auto& stage = profile.stages.at(id);
             const auto descriptor = language::describe_provider(stage.server);
             auto facts = in.action.value() ? requested_facts : descriptor.facts;
             std::erase_if(facts, [&](const auto& fact) { return !std::ranges::contains(descriptor.facts, fact); });
@@ -1156,13 +1156,12 @@ struct language_query {
             for (const auto& [port, producers] : consumer.config.inputs)
                 for (const auto& producer : producers)
                     if (const auto* dependency = std::get_if<language::project_input>(&producer)) {
-                        const auto cache_key =
-                            json::write(std::tuple{dependency->project, dependency->worldline, dependency->configuration, dependency->output});
+                        const auto cache_key = json::write(std::tuple{dependency->project, dependency->configuration, dependency->output});
                         if (const auto pin = dependencies->pins.find(dependency->project); pin != dependencies->pins.end()) {
-                            if (pin->second.worldline != dependency->worldline)
+                            if (pin->second.worldline != dependency_line)
                                 throw tool_error(nodes::code::invalid_record, "a project has conflicting dependency selections: " + dependency->project);
                             if (dependency->version && *dependency->version != pin->second.version) {
-                                const auto requested = co_await selected(s, dependency->project, dependency->worldline, *dependency->version,
+                                const auto requested = co_await selected(s, dependency->project, std::string{dependency_line}, *dependency->version,
                                                                          read_actor(actor, project, pin->second, declarations));
                                 if (requested.version != pin->second.version)
                                     throw tool_error(nodes::code::invalid_record, "a project has conflicting dependency selections: " + dependency->project);
@@ -1176,7 +1175,7 @@ struct language_query {
                             upstream.version = dependency->version;
                             upstream.outputs = std::vector<std::string>{dependency->output};
                             auto fixed = dependencies->pins.find(dependency->project);
-                            semantic::snapshot pin{dependency->project, dependency->worldline,
+                            semantic::snapshot pin{dependency->project, std::string{dependency_line},
                                                    fixed == dependencies->pins.end() ? dependency->version.value_or("") : fixed->second.version, ""};
                             auto delegated = read_actor(actor, project, pin, declarations);
                             auto result = co_await prepare_view(s, context, std::move(upstream), note, std::move(delegated), dependencies);
@@ -1263,17 +1262,11 @@ struct language_query {
         if (action.is<"definitions">() || action.is<"references">())
             selected_view.coverage.requested.selector = query.selector;
         selected_view.preparation = std::move(prepared.preparation.value());
-        profile.defaults = graph.defaults;
         profile.outputs = graph.outputs;
         std::erase_if(profile.stages, [&](const auto& entry) { return !std::ranges::contains(graph.stages, entry.first); });
         std::set<std::string, std::less<>> used_builds;
-        for (const auto& [name, stage] : profile.stages) {
+        for (const auto& [name, stage] : profile.stages)
             used_builds.insert(stage.build_configuration);
-            for (const auto& [port, producers] : stage.inputs)
-                for (const auto& producer : producers)
-                    if (const auto* build = std::get_if<language::build_input>(&producer))
-                        used_builds.insert(build->configuration);
-        }
         std::erase_if(builds, [&](const auto& entry) { return !used_builds.contains(entry.first); });
         computation.toolchains = prepared.toolchains;
         auto units = std::move(prepared.stage_views);

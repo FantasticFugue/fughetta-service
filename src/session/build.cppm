@@ -59,7 +59,7 @@ template <meta::fixed_string... Names> struct protocols {
 };
 using adapters = catalog<"cmake", "bazel", "command", "vcpkg", "tsc", "bun", "uv", "ty", "ruff", "gradle", "msbuild", "cargo">;
 using artifacts = formats<"compilation_database", "project_model">;
-using report_protocols = protocols<"junit", "bep", "libtest", "codequality", "lcov">;
+using report_protocols = protocols<"junit", "bep", "libtest", "codequality", "lcov", "ctest", "cmake_codemodel">;
 using builder = adapters::builder;
 
 struct task {
@@ -79,11 +79,22 @@ struct operation {
     // Named files or directories, relative to the working tree, delivered after this operation.
     std::map<std::string, std::string, std::less<>> exports{};
 };
+// A run configuration: a target run with its own parameters, environment and limits, after the targets in `before`, its
+// receiving task's steps started in `working_dir` of the tree.
+struct run {
+    std::string target;
+    builds::parameters parameters{};
+    environment env{};
+    builds::limits limits{};
+    std::vector<std::string> before{};
+    std::optional<std::string> working_dir{};
+};
 struct configuration {
     std::map<std::string, builder, std::less<>> builders;
     std::map<std::string, task, std::less<>> tasks;
     std::map<std::string, operation, std::less<>> operations;
     std::map<std::string, reference, std::less<>> outputs;
+    std::map<std::string, run, std::less<>> runs;
     json::named<"requires", requirements> needs;
     environment env;
     bool enabled = true;
@@ -91,8 +102,38 @@ struct configuration {
     // Only build directories whose contents can be moved to a different checkout.
     std::vector<std::string> relocatable_build_dirs;
 };
+// Two definitions of one configuration share a name; builders, tasks, operations and run configurations have one
+// name space.
+struct name_conflict : std::invalid_argument {
+    using std::invalid_argument::invalid_argument;
+};
+// Refuses a name that two of `groups` share; `Kinds` name the groups in the refusal.
+template <meta::fixed_string... Kinds, class... Groups>
+    requires(sizeof...(Kinds) == sizeof...(Groups))
+void distinct_names(const Groups&... groups) {
+    std::map<std::string_view, std::string_view, std::less<>> seen;
+    auto add = [&](std::string_view kind, const auto& group) {
+        for (const auto& [name, _] : group)
+            if (const auto [taken, fresh] = seen.try_emplace(name, kind); !fresh)
+                throw name_conflict(std::format("{} {} has the name of a {}; one configuration names each definition once", kind, name, taken->second));
+    };
+    (add(Kinds.view(), groups), ...);
+}
+// The nodes a request evaluates: an operation's tasks, one task, the task producing one output, or a run configuration's
+// target after its `before` targets, each with its prerequisites.
+struct operation_target {
+    std::string name;
+};
+struct task_target {
+    std::string name;
+};
+struct run_target {
+    std::string name;
+};
+using target = std::variant<operation_target, task_target, reference, run_target>;
+// A request names its target as an operation, a task, a configuration output, a run configuration or `task.output`.
 struct request {
-    std::string operation;
+    std::string target;
     builds::parameters parameters{};
 };
 
@@ -100,6 +141,11 @@ auto adapter_of(const builder& b) -> std::string_view;
 // The option schema of every build system, by name.
 auto schemas() -> const std::map<std::string, json::value, std::less<>>&;
 void validate(const configuration& c);
+// What `name` selects in `c`, if anything.
+auto find(const configuration& c, std::string_view name) -> std::optional<target>;
+// What `name` selects in `c`; an unknown name is refused with the names `c` offers.
+auto resolve(const configuration& c, std::string_view name) -> target;
+// Expands the target's tasks and only their prerequisites.
 auto prepare(const configuration& c, const request& request) -> plan;
 // Expands the selected producers and their prerequisites, preserving consumer input order.
 auto prepare_inputs(const configuration& c, const std::vector<input>& inputs) -> plan;
@@ -111,4 +157,10 @@ auto locate(step value, const std::filesystem::path& tree, const toolset& tools,
 // and one that cannot be read says so as a diagnostic.
 auto collect(const step& bound, const std::filesystem::path& reports, const std::filesystem::path& tree) -> reading;
 auto inspect(const context& artifact, const std::filesystem::path& tree) -> artifact_result;
+// The run configurations what `task` of `c` found can start: a test suite runs the test task of the same builder filtered to
+// it, an executable the run task of the same builder; a name the configuration already defines, or one that is not a valid
+// name, is left out, and a test suite keeps a name an executable shares.
+auto runs_of(const configuration& c, std::string_view task, const std::vector<runnable>& found) -> std::map<std::string, run, std::less<>>;
+// Adds the discovered run configurations whose names `c` leaves free.
+void adopt(configuration& c, const std::map<std::string, run, std::less<>>& discovered);
 } // namespace builds

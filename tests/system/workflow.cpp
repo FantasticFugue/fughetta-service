@@ -13,7 +13,7 @@ static constexpr auto cases = [] {
         test::spit(file, json::write(doc));
         auto workflow = fixture::commands({"npm", "run", "build"}, {"npm", "ci"}, {"npm", "test"}, "app");
         config::settings settings;
-        settings.build_configurations["npm"] = workflow;
+        settings.configurations["npm"] = fixture::graph(workflow);
         settings.default_configurations = std::vector<std::string>{"npm"};
         auto start = [&] {
             std::vector<std::string> args;
@@ -35,8 +35,8 @@ static constexpr auto cases = [] {
                 std::uint64_t revision;
             };
             auto parsed = test::decode<section>(stored.body);
-            const auto& build = parsed.value.build_configurations.at("npm");
-            expect(json::write(build.builders.at("main")) == json::write(workflow.builders.at("main")));
+            const auto& build = parsed.value.configurations.at("npm");
+            expect(json::write(std::get<builds::builder>(build.builders.at("main"))) == json::write(workflow.builders.at("main")));
             expect(build.tasks.at("test").after == std::vector<std::string>{"build"});
             expect(build.tasks.at("build").after == std::vector<std::string>{"prepare"});
             auto effective = test::request(port, http::method::GET, std::string{test::project} + "/effective");
@@ -51,7 +51,7 @@ static constexpr auto cases = [] {
             auto& commands = fixture::options<"command">(current.builders.at("main"));
             expect(commands.operations.at("test").argv == std::vector<std::string>{"npm", "test"});
             expect(commands.operations.at("build").working_dir == "app");
-            auto plan = test::request(port, http::method::POST, std::string{test::project} + "/build-configurations/npm/plan", R"({"operation":"test"})");
+            auto plan = test::request(port, http::method::POST, std::string{test::project} + "/build-configurations/npm/plan", R"({"target":"test"})");
             test::require(plan.status == 200, plan.body);
             auto prepared = test::decode<builds::plan>(plan.body);
             expect(prepared.steps.size() == 3u);

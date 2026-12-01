@@ -37,10 +37,11 @@ struct project_info
         bool enabled = true;
         bool is_default = false;
     };
+    // A run configuration of one configuration, saved or found by a build of it.
     struct run_view {
         std::string name;
-        std::string operation;
-        std::vector<std::string> configurations;
+        std::string configuration;
+        std::string target;
     };
     struct settings_view {
         std::uint64_t revision;
@@ -59,7 +60,8 @@ struct project_info
         const auto settings = snapshot->projects.find(project);
         if (settings == snapshot->projects.end())
             throw config::not_found(std::format("unknown project '{}'", project));
-        output out{.settings = {config::revision_of(*snapshot, project), settings->second}, .effective = config::resolve(*snapshot, project)};
+        output out{.settings = {config::revision_of(*snapshot, project), settings->second},
+                   .effective = co_await detail::with_discovered(s, config::resolve(*snapshot, project))};
         const auto& e = out.effective;
         out.session_idle_seconds = e.limits.session_idle_seconds;
         for (auto& [name, c] : e.configs) {
@@ -69,10 +71,10 @@ struct project_info
                     v.adapters.emplace_back(adapter);
             for (auto& [op, _] : c.build.operations)
                 v.operations.push_back(op);
+            for (auto& [run, r] : c.build.runs)
+                out.run_configurations.push_back({run, name, r.target});
             out.configurations.push_back(std::move(v));
         }
-        for (auto& [name, r] : e.runs)
-            out.run_configurations.push_back({name, r.spec.operation, r.configurations});
         co_return out;
     }
 };
@@ -88,8 +90,10 @@ struct operation_call : tool<"execute", "Run an operation on a fixed project rev
 
     struct input {
         injected<supplied::project> project{};
-        json::described<"Operation to run, such as build or test; or name a saved run configuration in `run` instead", std::optional<std::string>> operation{};
-        json::described<"Saved run configuration: its operation, parameters, environment and limits", std::optional<std::string>> run{};
+        json::described<"What to run: an operation such as build or test, a task, an output, or a run configuration with its own parameters, "
+                        "environment and limits",
+                        std::optional<std::string>>
+            operation{};
         json::described<"Build configurations to run; omit to select the defaults", std::optional<std::vector<std::string>>> configurations{};
         json::described<"Targets, if the operation accepts them; configured targets if absent", std::optional<std::vector<std::string>>> targets{};
         json::described<"Test filter, if the operation accepts one", std::optional<std::string>> filter{};
@@ -115,10 +119,9 @@ struct operation_call : tool<"execute", "Run an operation on a fixed project rev
     static auto perform(services& s, mcp::call_context context, input in, mcp::notifier& note, const worlds::actor& actor,
                         std::shared_ptr<language_query::dependency_execution> dependencies = {}, bool replace_pending = false) -> coroutine::task<output> {
         auto project = project_of(in);
-        const auto& named = in.run.value();
         const auto& operation = in.operation.value();
-        if (named.has_value() == operation.has_value())
-            throw tool_error(nodes::code::invalid_record, "name either an operation or a run configuration");
+        if (!operation)
+            throw tool_error(nodes::code::invalid_record, "name an operation");
         if (operation == "prepare_analysis") {
             if (in.configurations.value() || in.targets.value() || in.filter.value() || in.labels.value() || in.fresh.value())
                 throw tool_error("invalid_argument", "Pass preparation parameters in analysis, including analysis.configuration.");
@@ -149,32 +152,16 @@ struct operation_call : tool<"execute", "Run an operation on a fixed project rev
         }
         if (in.analysis.value())
             throw tool_error(nodes::code::invalid_record, "analysis parameters require operation prepare_analysis");
-        auto e = config::resolve(*s.snapshot(), project);
+        const auto e = co_await detail::with_discovered(s, config::resolve(*s.snapshot(), project));
         std::vector<detail::planned_job> jobs;
-        std::string chosen;
-        if (named) {
-            if (in.targets.value() || in.filter.value() || in.labels.value())
-                throw tool_error(nodes::code::invalid_record, "a run configuration carries its own parameters");
-            auto& r = e.run(*named);
-            chosen = r.spec.operation;
-            for (const auto config : e.pick(in.configurations.value().value_or(r.configurations), chosen)) {
-                auto build = config.get();
-                for (auto& [key, value] : r.spec.env)
-                    build.build.env[key] = value;
-                config::detail::apply(build.limits, r.spec.limits);
-                jobs.push_back(detail::operation(std::move(build), {.operation = chosen, .parameters = r.spec.parameters}));
-            }
-        } else {
-            chosen = *operation;
-            const bool observe_tests = chosen == "test" && !in.filter.value() && !in.labels.value() && !in.targets.value();
-            for (const auto config : e.pick(in.configurations.value().value_or(std::vector<std::string>{}), chosen))
-                jobs.push_back(detail::operation(config.get(),
-                                                 {.operation = chosen,
-                                                  .parameters = {.targets = in.targets.value().value_or(std::vector<std::string>{}),
-                                                                 .filter = in.filter.value(),
-                                                                 .labels = in.labels.value()}},
-                                                 observe_tests));
-        }
+        const auto& chosen = *operation;
+        const bool observe_tests = chosen == "test" && !in.filter.value() && !in.labels.value() && !in.targets.value();
+        for (const auto config : e.pick(in.configurations.value().value_or(std::vector<std::string>{}), chosen))
+            jobs.push_back(detail::operation(
+                config.get(),
+                {.target = chosen,
+                 .parameters = {.targets = in.targets.value().value_or(std::vector<std::string>{}), .filter = in.filter.value(), .labels = in.labels.value()}},
+                observe_tests));
         const bool cacheable = chosen == "build";
         const auto view = in.version.value().value_or("");
         co_return co_await execute_all(s, context, project, chosen, cacheable, cacheable && in.fresh.value().value_or(false), std::move(jobs), note, "main",
@@ -197,8 +184,8 @@ struct operation_call : tool<"execute", "Run an operation on a fixed project rev
             throw tool_error("invalid_argument", "Cancel requires an execution job.");
         std::shared_ptr<backlog::execution_ticket> work;
         if (in.job.value()) {
-            if (in.operation.value() || in.run.value() || in.configurations.value() || in.targets.value() || in.filter.value() || in.labels.value() ||
-                in.fresh.value() || in.analysis.value())
+            if (in.operation.value() || in.configurations.value() || in.targets.value() || in.filter.value() || in.labels.value() || in.fresh.value() ||
+                in.analysis.value())
                 throw tool_error("invalid_argument", "Use job to read the fixed execution result.");
             work = co_await s.job_queue().running_execution(s.core, *in.job.value(), project, actor);
             if (in.version.value() && *in.version.value() != work->request.version)
@@ -206,8 +193,8 @@ struct operation_call : tool<"execute", "Run an operation on a fixed project rev
             if (in.cancel.value().value_or(false) && !work->done())
                 co_await s.job_queue().cancel(s.core, work->id, actor);
         } else {
-            if (in.operation.value().has_value() == in.run.value().has_value())
-                throw tool_error("invalid_argument", "Name either an operation or a run configuration.");
+            if (!in.operation.value())
+                throw tool_error("invalid_argument", "Name an operation.");
             auto settings = s.snapshot();
             services pinned{settings, s.workers, s.files, s.core, s.queue};
             const auto preparation = in.operation.value() == "prepare_analysis";

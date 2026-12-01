@@ -14,7 +14,6 @@ template <meta::fixed_string Name> auto options(builds::configuration& c, const 
 }
 void add(builds::configuration& c, const std::string& task, const std::string& builder, const std::string& operation) {
     c.tasks[task] = {.builder = builder, .operation = operation};
-    c.operations[task] = {.tasks = {task}};
 }
 auto has(const builds::step& s, std::string_view arg) -> bool { return std::ranges::contains(s.argv, std::string{arg}); }
 auto has_pair(const builds::step& s, std::string_view flag, std::string_view value) -> bool {
@@ -59,23 +58,23 @@ auto project() -> builds::configuration {
 static constexpr auto cases = [] {
     "tsc checks without emitting and builds into its declared directory"_test = [] {
         auto c = project();
-        auto check = step_of(builds::prepare(c, {.operation = "typecheck"}), "typecheck");
+        auto check = step_of(builds::prepare(c, {.target = "typecheck"}), "typecheck");
         expect(check.argv.front() == "${tool:tsc}" && has_pair(check, "--project", "${tree}/tsconfig.json"));
         expect(has(check, "--noEmit") && has_pair(check, "--incremental", "false") && !has(check, "--outDir") && !has(check, "--tsBuildInfoFile") &&
                has_pair(check, "--pretty", "false"));
         expect(has_pair(check, "--strict", "true") && has_pair(check, "--noUncheckedIndexedAccess", "true"));
-        auto compile = step_of(builds::prepare(c, {.operation = "compile"}), "compile");
+        auto compile = step_of(builds::prepare(c, {.target = "compile"}), "compile");
         expect(!has(compile, "--noEmit") && has_pair(compile, "--outDir", "${tree}/build/types"));
         expect(has_pair(compile, "--tsBuildInfoFile", "${tree}/build/info/app.tsbuildinfo"));
         expect(has_pair(compile, "--module", "nodenext") && has_pair(compile, "--declaration", "true"));
         auto local = builds::locate(compile, ::test::absolute("/work/project"), {{"tsc", ::test::absolute("/opt/node/bin/tsc")}}, 2);
         expect(local.argv.front() == ::test::absolute("/opt/node/bin/tsc") && has_pair(local, "--outDir", ::test::absolute("/work/project/build/types")));
-        expect(builds::prepare(c, {.operation = "compile"}).contexts.front().path == "build/types");
+        expect(builds::prepare(c, {.target = "compile"}).contexts.front().path == "build/types");
     };
 
     "Bun automatically installs without offering a command execution operation"_test = [] {
         auto c = project();
-        auto plan = builds::prepare(c, {.operation = "bundle"});
+        auto plan = builds::prepare(c, {.target = "bundle"});
         expect(plan.steps.size() == 2u);
         auto& install = step_of(plan, "bundle/install");
         auto& bundle = step_of(plan, "bundle/build");
@@ -89,11 +88,11 @@ static constexpr auto cases = [] {
         auto& bun = options<"bun">(c, "bun");
         auto operations = builds::adapter<"bun">::describe(bun);
         expect(!operations.contains("install") && !operations.contains("run"));
-        expect(throws<std::invalid_argument>([&] { builds::prepare(c, {.operation = "test", .parameters = {.args = {"sh", "-c", "id"}}}); }));
+        expect(throws<std::invalid_argument>([&] { builds::prepare(c, {.target = "test", .parameters = {.args = {"sh", "-c", "id"}}}); }));
     };
 
     "Bun tests select only tests and emit native JUnit"_test = [] {
-        auto plan = builds::prepare(project(), {.operation = "test", .parameters = {.targets = {"tests/api.test.ts"}, .filter = "creates.*project"}});
+        auto plan = builds::prepare(project(), {.target = "test", .parameters = {.targets = {"tests/api.test.ts"}, .filter = "creates.*project"}});
         expect(plan.steps.size() == 2u && step_of(plan, "test/install").argv[1] == "install");
         auto& test = step_of(plan, "test/test");
         expect(has(test, "--reporter-outfile=${reports}/bun.xml") && has(test, "--reporter=junit"));
@@ -121,7 +120,7 @@ static constexpr auto cases = [] {
         reject([](auto& c) { options<"bun">(c, "bun").bail = 0; });
         auto c = project();
         options<"bun">(c, "bun").entrypoints.clear();
-        expect(throws<std::invalid_argument>([&] { builds::prepare(c, {.operation = "bundle"}); }));
+        expect(throws<std::invalid_argument>([&] { builds::prepare(c, {.target = "bundle"}); }));
     };
 
     "the TypeScript language server gets typed initialization and mapped tools"_test = [] {

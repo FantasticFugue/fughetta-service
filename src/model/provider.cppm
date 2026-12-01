@@ -127,6 +127,12 @@ struct reference {
     std::string task;
     std::string output;
 };
+// A semantic output of another project's configuration, read on its main line. A call fixes the version before it prepares any
+// consumer, and a continuation keeps that selection.
+struct project_reference {
+    std::string project, configuration, output;
+    std::optional<std::string> version{};
+};
 struct input {
     reference producer;
     std::string type;
@@ -180,6 +186,8 @@ struct plan {
     std::vector<context> contexts{};
     requirements needs{};
     environment env{};
+    // What a run configuration sets over its configuration's limits.
+    limits limits{};
     std::vector<std::string> source_dirs{};
     std::vector<std::string> build_dirs{};
 };
@@ -222,10 +230,20 @@ struct tally {
     std::vector<std::string> skipped_tests{};
 };
 using test_coverage = std::map<std::string, std::set<std::string, std::less<>>, std::less<>>;
+// Something a run configuration can start: an executable the build makes, at `path`, or a test suite its runner knows.
+enum class runnable_kind { executable, test_suite };
+struct runnable {
+    runnable_kind kind;
+    std::string name;
+    std::string path{};
+    friend auto operator==(const runnable&, const runnable&) -> bool = default;
+};
 struct reading {
     std::vector<finding> diagnostics{};
     std::optional<tally> tests{};
     test_coverage coverage{};
+    // Set by a report that lists what the build can start, even when it lists nothing.
+    std::optional<std::vector<runnable>> runnables{};
 };
 
 // A report protocol: a format that a build system, test runner or checker writes by its own contract, read the same way

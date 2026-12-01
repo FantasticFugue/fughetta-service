@@ -1984,14 +1984,14 @@ static constexpr auto cases = [] {
     "dependency filling is described only for supported provider inputs"_test = [] {
         auto c = configured();
         auto& options = fixture::options<"vcpkg">(c.builders.at("deps"));
-        auto plan = builds::prepare(c, {.operation = "build"});
+        auto plan = builds::prepare(c, {.target = "build"});
         expect(plan.steps.front().dependencies.has_value());
         expect(plan.steps.front().dependencies->triplet == "x64-linux");
         options.overlay_ports = {"ports"};
-        expect(!builds::prepare(c, {.operation = "build"}).steps.front().dependencies);
+        expect(!builds::prepare(c, {.target = "build"}).steps.front().dependencies);
         options.overlay_ports.clear();
         options.extra = {"--dry-run"};
-        expect(!builds::prepare(c, {.operation = "build"}).steps.front().dependencies);
+        expect(!builds::prepare(c, {.target = "build"}).steps.front().dependencies);
     };
     "vcpkg installation feeds the CMake configuration on a worker"_test = [] {
         auto c = configured();
@@ -1999,7 +1999,7 @@ static constexpr auto cases = [] {
         v.features = {"tls"};
         v.default_features = false;
         v.buildtrees_dir = "build/trees";
-        auto plan = builds::prepare(c, {.operation = "build"});
+        auto plan = builds::prepare(c, {.target = "build"});
         expect(plan.steps.size() == 3u);
         auto install = builds::locate(plan.steps.front(), ::test::absolute("/work/project"), {{"vcpkg", ::test::absolute("/opt/tools/vcpkg")}}, 3, {},
                                       ::test::absolute("/shared/dependencies"));
@@ -2041,7 +2041,7 @@ static constexpr auto cases = [] {
         v.extra.clear();
         for (const auto* argument : {"--binarysource=clear", "@${tree}/options.rsp", "--BINARYSOURCE=clear", "--x-binarysource=clear"}) {
             c.tasks.at("dependencies").parameters.args = {argument};
-            expect(throws<std::invalid_argument>([&] { builds::prepare(c, {.operation = "build"}); }));
+            expect(throws<std::invalid_argument>([&] { builds::prepare(c, {.target = "build"}); }));
         }
         c.tasks.at("dependencies").parameters.args.clear();
         v.env["VCPKG_FEATURE_FLAGS"] = "-binarycaching";
@@ -2082,7 +2082,7 @@ static constexpr auto cases = [] {
     "clice initialization and executable mapping use the prepared project"_test = [] {
         language::stage c{.server = language::with<"clice">{.options = {.args = {"--mode", "pipe"}, .append = {"-std=c++23"}}},
                           .build_configuration = "native",
-                          .inputs = {{"compilation_database", {language::build_input{"native", "configure", "compilation_database"}}}}};
+                          .inputs = {{"compilation_database", {language::build_input{"configure", "compilation_database"}}}}};
         auto plan = language::prepare(c, {{"native", configured()}});
         auto json = json::write(plan.server.initialization);
         expect(json.contains("build/debug/compile_commands.json") && json.contains("-std=c++23"));

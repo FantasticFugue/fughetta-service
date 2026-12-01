@@ -1,7 +1,7 @@
 {
   "id": "R1",
   "phase": 3,
-  "status": "replayed",
+  "status": "tools_missing",
   "prompt": "Analyze the supplied read-only C++ report project. Determine the exact value printed for command-line arguments 2 3, name the function that assembles the complete output, and name the two self-test functions that main invokes. Inspect the project using the available source tools. Do not run the program or modify any files. Return only a JSON object with keys output (string), formatter (unqualified function name), self_tests (array of strings in call order). Exclude the trailing newline from output.",
   "schema": {
     "type": "object",

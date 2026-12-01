@@ -578,6 +578,7 @@ public:
     }
 
     auto root() const -> std::string { return root_.dir.string(); }
+    auto port() const -> std::uint16_t { return port_; }
 
     using notification = std::function<void(const value&)>;
     auto call(const value& request, std::string path, bool stream = false, const notification& notify = {}) const -> test::response {
@@ -1239,7 +1240,7 @@ void record(workspace& service, const value& scenario, std::istream& input) {
 } // namespace
 
 int main(int argc, char** argv) try {
-    test::require(argc >= 2, "usage: mcp-replay-test <scenario> [record|candidate|tokens|summary|prompt|soak-close|soak-idle]");
+    test::require(argc >= 2, "usage: mcp-replay-test <scenario> [record|candidate|tokens|summary|prompt|serve|soak-close|soak-idle]");
     const std::filesystem::path directory{argv[1]};
     auto mode = argc >= 3 ? std::string_view{argv[2]} : std::string_view{};
     const auto tokenizer_root = std::filesystem::path{REPLAY_ROOT} / "tokenizers";
@@ -1258,6 +1259,19 @@ int main(int argc, char** argv) try {
         replay_tokenizer tokenizer{tokenizer_root / "o200k_base.tiktoken"};
         for (const auto& row : rows(tokenizer_root / "o200k_base-samples.jsonl"))
             equal(field(row, "count"), static_cast<std::int64_t>(tokenizer.count(string(row, "text"))), "/count");
+        return 0;
+    }
+    if (mode == "serve") {
+        // A model client runs the task against this workspace over HTTP; the workspace stops when standard input closes.
+        const auto spec = read_file<task>(directory / "task.json");
+        object scenario{{"fixture", spec.project}, {"worker", true}};
+        if (spec.config)
+            scenario.emplace_back("config", value{*spec.config});
+        workspace service{value{std::move(scenario)}, directory};
+        std::cout << json::write(object{{"url", std::format("http://127.0.0.1:{}/mcp/p/app", service.port())}, {"token", "sk_test"}}) << '\n' << std::flush;
+        for (std::string line; std::getline(std::cin, line);) {
+        }
+        service.stop();
         return 0;
     }
     if (mode == "record") {

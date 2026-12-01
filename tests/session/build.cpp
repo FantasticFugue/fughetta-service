@@ -34,7 +34,7 @@ auto mixed() -> builds::configuration {
     c.tasks["generate"] = {.builder = "bazel", .operation = "generate"};
     c.tasks.at("configure").inputs = {{"header", {"generate", "header"}}};
     c.tasks["package"] = {.builder = "bazel", .operation = "package", .inputs = {{"binary", {"build", "binary"}}}};
-    c.operations["build"] = {.tasks = {"package"}};
+    c.operations["bundle"] = {.tasks = {"package"}};
     c.outputs = {{"database", {"configure", "compilation_database"}}, {"archive", {"package", "package"}}};
     return c;
 }
@@ -63,7 +63,7 @@ static constexpr auto cases = [] {
         request.configuration = "native";
         request.config = {.server = language::with<"clice">{},
                           .build_configuration = "native",
-                          .inputs = {{"compilation_database", {language::build_input{"native", "configure", "compilation_database"}}}}};
+                          .inputs = {{"compilation_database", {language::build_input{"configure", "compilation_database"}}}}};
         request.builds = {{"native", mixed()}};
         auto prepared = transport::decode<language::request>({.payload = transport::encode(request)});
         expect(language::prepare(prepared.config, prepared.builds).inputs.size() == 1u);
@@ -71,7 +71,7 @@ static constexpr auto cases = [] {
 
     "CMake and Bazel compose by typed inputs"_test = [] {
         auto c = mixed();
-        auto plan = builds::prepare(c, {.operation = "build"});
+        auto plan = builds::prepare(c, {.target = "bundle"});
         std::vector<std::string> order;
         for (auto& step : plan.steps)
             order.push_back(step.name);
@@ -85,11 +85,45 @@ static constexpr auto cases = [] {
         expect(plan.steps[0].argv[1] == "--batch");
         expect(plan.steps[0].argv[2] == "--output_base=${tree}/build/bazel");
         c.operations["prepare"] = {.tasks = {"configure", "build"}};
-        auto once = builds::prepare(c, {.operation = "prepare"});
+        auto once = builds::prepare(c, {.target = "prepare"});
         expect(once.steps.size() == 3u) << "shared dependencies expand once";
+        const auto tasks_of = [](const builds::plan& plan) {
+            std::vector<std::string> names;
+            for (const auto& task : plan.tasks)
+                names.push_back(task.name);
+            return names;
+        };
+        expect(std::holds_alternative<builds::operation_target>(builds::resolve(c, "bundle")));
+        expect(std::get<builds::task_target>(builds::resolve(c, "build")).name == "build");
+        expect(std::get<builds::task_target>(builds::resolve(c, "configure")).name == "configure");
+        const auto database = std::get<builds::reference>(builds::resolve(c, "database"));
+        expect(database.task == "configure" && database.output == "compilation_database");
+        const auto header = std::get<builds::reference>(builds::resolve(c, "generate.header"));
+        expect(header.task == "generate" && header.output == "header");
+        for (const std::string_view unknown : {"deploy", "generate.missing"})
+            try {
+                builds::resolve(c, unknown);
+                expect(false);
+            } catch (const std::invalid_argument& error) {
+                expect(std::string_view{error.what()}.contains(std::format("unknown target {}", unknown)) && std::string_view{error.what()}.contains("package"))
+                    << "an unknown target lists the names the configuration offers";
+            }
+        expect(!builds::find(c, "generate.missing") && builds::find(c, "generate.header"));
+        expect(tasks_of(builds::prepare(c, {.target = "configure"})) == std::vector<std::string>{"generate", "configure"})
+            << "a task expands with only its prerequisites";
+        const auto produced = builds::prepare(c, {.target = "database"});
+        expect(tasks_of(produced) == std::vector<std::string>{"generate", "configure"}) << "an output expands only its producer";
+        expect(produced.contexts.size() == 1u && produced.contexts.front().name == "database");
+        const auto generated = builds::prepare(c, {.target = "generate.header"});
+        expect(tasks_of(generated) == std::vector<std::string>{"generate"});
+        expect(generated.contexts.size() == 1u && generated.contexts.front().name == "generate/header" && generated.contexts.front().type == "cxx_header");
+        const auto preset = recipes::expand("app", {.recipe = recipes::kind::make<"cpp-cmake">()});
+        const auto analysis = pipeline::analysis_of(preset, "app");
+        const auto analyzed = language::prepare(analysis.stages.at("clice"), {{"app", pipeline::build_of(preset)}});
+        expect(tasks_of(analyzed.build) == std::vector<std::string>{"configure"}) << "a C++ analysis configures CMake and compiles nothing";
         auto prepared = language::prepare({.server = language::with<"clice">{},
                                            .build_configuration = "native",
-                                           .inputs = {{"compilation_database", {language::build_input{"native", "configure", "compilation_database"}}}}},
+                                           .inputs = {{"compilation_database", {language::build_input{"configure", "compilation_database"}}}}},
                                           {{"native", mixed()}});
         expect(prepared.build.steps.size() == 2u && prepared.inputs[0].type == "compilation_database");
         expect(prepared.server.provider == "clice" && prepared.server.argv == std::vector<std::string>{"clice", "serve"});
@@ -123,49 +157,45 @@ static constexpr auto cases = [] {
         configuration.builders["release"] = configuration.builders.at("main");
         fixture::options<"cmake">(configuration.builders.at("release")).build_dir = "build/release";
         configuration.tasks.at("another").builder = "release";
-        auto paired = language::prepare({.server = language::with<"clice">{},
-                                         .build_configuration = "native",
-                                         .inputs = {{"compilation_database",
-                                                     {language::build_input{"native", "another", "compilation_database"},
-                                                      language::build_input{"native", "configure", "compilation_database"}}}}},
-                                        {{"native", configuration}});
+        auto paired = language::prepare(
+            {.server = language::with<"clice">{},
+             .build_configuration = "native",
+             .inputs = {{"compilation_database",
+                         {language::build_input{"another", "compilation_database"}, language::build_input{"configure", "compilation_database"}}}}},
+            {{"native", configuration}});
         expect(paired.inputs.size() == 2u && paired.inputs[0].path == "build/release/compile_commands.json" &&
                paired.inputs[1].path == "build/cmake/compile_commands.json")
             << "multiple producers retain the input order";
-        expect(paired.build.tasks.size() == 3u && paired.build.tasks.front().name == "native/generate") << "shared prerequisites execute once";
+        expect(paired.build.tasks.size() == 3u && paired.build.tasks.front().name == "generate") << "shared prerequisites execute once";
     };
 
-    "analysis consumes selected configurations with their own environments and limits"_test = [] {
+    "analysis consumes its configuration's build with its environment and limits"_test = [] {
         auto native = fixture::cmake("build/native");
-        auto other = fixture::cmake("build/other");
         fixture::options<"cmake">(native.builders.at("main")).export_compile_commands = true;
-        fixture::options<"cmake">(other.builders.at("main")).export_compile_commands = true;
-        native.env = {{"PREPARE_OWNER", "native"}, {"NATIVE_ONLY", "yes"}};
-        other.env = {{"PREPARE_OWNER", "other"}};
-        native.limits.timeout_s = 120;
-        other.limits.timeout_s = 60;
-        std::map<std::string, builds::configuration, std::less<>> builds{{"native", native}, {"other", other}, {"unused", native}};
+        native.env = {{"PREPARE_OWNER", "native"}};
+        native.limits.timeout_s = 60;
+        std::map<std::string, builds::configuration, std::less<>> builds{{"native", native}, {"unused", native}};
         language::stage stage{.server = language::with<"clice">{},
                               .build_configuration = "native",
-                              .inputs = {{"compilation_database",
-                                          {language::build_input{"other", "configure", "compilation_database"},
-                                           language::build_input{"native", "configure", "compilation_database"}}}},
+                              .inputs = {{"compilation_database", {language::build_input{"configure", "compilation_database"}}}},
                               .execution = {.limits = {.timeout_s = 100}}};
         auto plan = language::prepare(stage, builds);
-        expect(plan.inputs.size() == 2u && plan.inputs.front().name == "other/configure/compilation_database" &&
-               plan.inputs.back().name == "native/configure/compilation_database");
-        expect(plan.build.tasks.size() == 2u && plan.build.tasks.front().name == "native/configure" && plan.build.tasks.back().name == "other/configure" &&
-               plan.build.tasks.back().first_step == 1u);
-        expect(plan.build.env.empty() && plan.build.steps.front().env.at("PREPARE_OWNER") == "native" &&
-               plan.build.steps.back().env.at("PREPARE_OWNER") == "other" && !plan.build.steps.back().env.contains("NATIVE_ONLY") &&
-               plan.server.env.at("NATIVE_ONLY") == "yes");
+        expect(plan.inputs.size() == 1u && plan.inputs.front().name == "configure/compilation_database");
+        expect(plan.build.tasks.size() == 1u && plan.build.tasks.front().name == "configure");
+        expect(plan.build.env.empty() && plan.build.steps.front().env.at("PREPARE_OWNER") == "native" && plan.server.env.at("PREPARE_OWNER") == "native");
         auto graph = language::expand({.stages = {{"main", stage}}, .outputs = {{"facts", {{"main", "facts"}}}}}, builds);
-        expect(graph.nodes.back().dependencies ==
-               std::vector<std::string>{"directory/native/build/other/configure", "directory/native/build/native/configure"});
-        expect(graph.nodes.back().execution->limits.timeout_s == 60u && graph.nodes.back().origins.at("limits.timeout_s") == "build/other");
+        expect(graph.nodes.back().dependencies == std::vector<std::string>{"directory/native/build/configure"});
+        expect(graph.nodes.back().execution->limits.timeout_s == 60u && graph.nodes.back().origins.at("limits.timeout_s") == "build/native");
         const auto identity = language::fingerprint(stage, builds);
         builds.at("unused").env["PREPARE_OWNER"] = "changed";
-        expect(language::fingerprint(stage, builds) == identity && language::select_builds(stage, builds).size() == 2u);
+        expect(language::fingerprint(stage, builds) == identity && language::select_builds(stage, builds).size() == 1u);
+        // Two configurations that share a directory and a build prepare the same tasks.
+        auto renamed = stage;
+        renamed.build_configuration = "unused";
+        renamed.execution.directory_group = "native";
+        builds.at("unused") = native;
+        const auto other = language::prepare(renamed, builds);
+        expect(json::write(other.build.steps) == json::write(plan.build.steps) && json::write(other.build.tasks) == json::write(plan.build.tasks));
 
         language::stage python{.server = language::with<"ty">{}, .build_configuration = "python"};
         builds::configuration python_build;
@@ -178,25 +208,25 @@ static constexpr auto cases = [] {
     "analysis profiles expand selected stages and shared preparation into one graph"_test = [] {
         language::stage cpp{.server = language::with<"clice">{},
                             .build_configuration = "native",
-                            .inputs = {{"compilation_database", {language::build_input{"native", "configure", "compilation_database"}}}}};
+                            .inputs = {{"compilation_database", {language::build_input{"configure", "compilation_database"}}}}};
         auto review = cpp;
         review.after = {"cpp"};
-        language::configuration profile{
+        language::analysis profile{
             .stages = {{"cpp", cpp}, {"review", review}, {"lint", {.server = language::with<"ruff">{}, .build_configuration = "native"}}},
             .outputs = {{"reviewed", {{"review", "facts"}}}, {"lint", {{"lint", "facts"}}}}};
         auto graph = language::expand(profile, {{"native", mixed()}}, {"reviewed"});
         expect(graph.stages == std::vector<std::string>{"cpp", "review"});
         expect(graph.nodes.size() == 4u && graph.outputs.size() == 1u);
-        expect(graph.nodes[0].id == "directory/native/build/native/generate" && graph.nodes[1].id == "directory/native/build/native/configure");
+        expect(graph.nodes[0].id == "directory/native/build/generate" && graph.nodes[1].id == "directory/native/build/configure");
         expect(graph.nodes[1].outputs.at("compilation_database") == "compilation_database");
-        expect(graph.nodes.back().dependencies == std::vector<std::string>{"stage/cpp", "directory/native/build/native/configure"});
+        expect(graph.nodes.back().dependencies == std::vector<std::string>{"stage/cpp", "directory/native/build/configure"});
         expect(graph.nodes.back().outputs.at("facts") == "semantic_shard" && graph.nodes.back().server->provider == "clice");
-        const auto saved = config::parse_as<language::configuration>(json::write(profile), "analysis");
+        const auto saved = config::parse_as<language::analysis>(json::write(profile), "analysis");
         const auto saved_graph = language::expand(saved, {{"native", mixed()}}, {"reviewed"});
-        expect(std::get<language::build_input>(saved_graph.nodes.back().inputs.at("compilation_database").front()).configuration == "native");
+        expect(std::get<language::build_input>(saved_graph.nodes.back().inputs.at("compilation_database").front()).task == "configure");
         auto linked = profile;
         linked.stages.at("review").inputs.at("compilation_database") = {language::reference{"cpp", "facts"}};
-        linked = config::parse_as<language::configuration>(json::write(linked), "analysis");
+        linked = config::parse_as<language::analysis>(json::write(linked), "analysis");
         expect(std::get<language::reference>(linked.stages.at("review").inputs.at("compilation_database").front()).stage == "cpp");
         try {
             language::expand(linked, {{"native", mixed()}}, {"reviewed"});
@@ -212,55 +242,76 @@ static constexpr auto cases = [] {
         artifact_profile.stages["artifact"] = {
             .server = language::with<"native-artifact">{.options = {.module = "app"}},
             .build_configuration = "native",
-            .inputs = {{"artifact", {language::build_input{"native", "build", "app"}}}, {"source_facts", {language::reference{"main", "facts"}}}}};
+            .inputs = {{"artifact", {language::build_input{"build", "app"}}}, {"source_facts", {language::reference{"analysis", "facts"}}}}};
         artifact_profile.outputs = {{"native", {{"artifact", "facts"}}}};
         const auto artifact_graph = language::expand(artifact_profile, {{"native", native}}, {"native"});
-        expect(artifact_graph.stages == std::vector<std::string>{"main", "artifact"});
-        expect(std::ranges::contains(artifact_graph.nodes.back().dependencies, "stage/main"));
+        expect(artifact_graph.stages == std::vector<std::string>{"analysis", "artifact"});
+        expect(std::ranges::contains(artifact_graph.nodes.back().dependencies, "stage/analysis"));
         expect(std::ranges::contains(artifact_graph.directory_groups.at("native").tools, "fughetta-llvm"));
         auto cross_project = artifact_profile;
-        cross_project.stages.at("artifact").inputs.at("source_facts") = {language::project_input{"library", "release", "cpp", "source", std::nullopt}};
-        const auto restored_cross = config::parse_as<language::configuration>(json::write(cross_project), "analysis");
+        cross_project.stages.at("artifact").inputs.at("source_facts") = {language::project_input{"library", "cpp", "source", std::nullopt}};
+        const auto restored_cross = config::parse_as<language::analysis>(json::write(cross_project), "analysis");
         const auto foreign_graph = language::expand(restored_cross, {{"native", native}}, {"native"});
         expect(foreign_graph.stages == std::vector<std::string>{"artifact"});
         const auto& foreign = std::get<language::project_input>(foreign_graph.nodes.back().inputs.at("source_facts").front());
-        expect(foreign.project == "library" && foreign.worldline == "release" && foreign.configuration == "cpp" && foreign.output == "source");
-        cross_project.stages.at("main").inputs.at("compilation_database") = {foreign};
+        expect(foreign.project == "library" && foreign.configuration == "cpp" && foreign.output == "source");
+        cross_project.stages.at("analysis").inputs.at("compilation_database") = {foreign};
         expect(throws<std::invalid_argument>([&] { language::expand(cross_project, {{"native", native}}, {"native"}); }))
             << "semantic project output cannot fill a compilation database input";
-        language::defaults project{.relation_depth = 3, .execution = {.limits = {.timeout_s = 90}, .budget = {.units = 8}, .directory_group = "project"}};
-        profile.defaults = {.execution = {.budget = {.units = 4}, .directory_group = "shared"}};
+        profile.stages.at("cpp").execution = {.budget = {.units = 4}, .directory_group = "shared"};
         profile.stages.at("review").execution = {
             .needs = builds::tools({"clang"}), .limits = {.timeout_s = 50}, .budget = {.units = 2}, .directory_group = "review"};
         auto build = mixed();
         build.limits.timeout_s = 60;
-        auto expanded = language::expand(profile, {{"native", build}}, {"reviewed"}, project);
+        auto expanded = language::expand(profile, {{"native", build}}, {"reviewed"});
         const auto& execution = *expanded.nodes.back().execution;
-        expect(expanded.defaults.relation_depth == 3u);
         expect(expanded.nodes.size() == 6u && expanded.directory_groups.size() == 2u);
         expect(expanded.nodes[2].execution->directory_group == "shared" && execution.directory_group == "review");
-        expect(expanded.nodes[2].origins.at("directory_group") == "profile" && expanded.nodes.back().origins.at("directory_group") == "stage");
+        expect(expanded.nodes[2].origins.at("directory_group") == "stage" && expanded.nodes.back().origins.at("directory_group") == "stage");
         expect(std::ranges::contains(expanded.directory_groups.at("review").tools, "clang"));
         expect(expanded.nodes[2].execution->limits.timeout_s == 60u && execution.limits.timeout_s == 50u);
         expect(execution.budget.units == 2u && std::ranges::contains(execution.needs.get().tools, "clang"));
-        expect(expanded.origins.at("relation_depth") == "project");
         expect(expanded.nodes[2].origins.at("limits.timeout_s") == "build/native" && expanded.nodes.back().origins.at("budget.units") == "stage");
         expect(semantic::tighten(execution.budget, {.units = 20}).units == 2u && semantic::tighten(execution.budget, {.units = 1}).units == 1u);
-        auto controlled = language::resolve(cpp, project);
+        auto controlled = cpp;
+        controlled.execution = {.limits = {.timeout_s = 90}, .budget = {.units = 8}, .directory_group = "project"};
         expect(language::fingerprint(controlled, {{"native", build}}) == language::fingerprint(cpp, {{"native", mixed()}}));
+        auto renamed = cpp;
+        renamed.build_configuration = "renamed";
+        expect(language::fingerprint(renamed, {{"renamed", mixed()}}) == language::fingerprint(cpp, {{"native", mixed()}}))
+            << "the name of the owning configuration does not change what a stage computes";
         auto merged = profile;
         merged.stages.at("review").execution.directory_group = "shared";
         merged.stages.at("review").build_configuration = "other";
-        std::get<language::build_input>(merged.stages.at("review").inputs.at("compilation_database").front()).configuration = "other";
-        expect(throws<std::invalid_argument>([&] { language::expand(merged, {{"native", build}, {"other", build}}, {"reviewed"}, project); }))
-            << "two configurations cannot overwrite each other's declared outputs in a shared directory";
+        expect(nothrow([&] { language::expand(merged, {{"native", build}, {"other", build}}, {"reviewed"}); }))
+            << "configurations with the same build share a directory's tasks";
+        const auto differs = [&](const builds::configuration& other) {
+            try {
+                language::expand(merged, {{"native", build}, {"other", other}}, {"reviewed"});
+                return false;
+            } catch (const std::invalid_argument& error) {
+                return std::string_view{error.what()}.contains("has different builds of task");
+            }
+        };
+        auto other_build = build;
+        other_build.env["BUILD_OWNER"] = "other";
+        expect(differs(other_build)) << "two different builds cannot share a directory's tasks";
+        auto generated_build = build;
+        builds::config<"command"> generation;
+        generation.operations["prelude"] = {.argv = {"true"}};
+        generated_build.builders["generator"] = builds::builder{builds::with<"command">{.options = generation}};
+        generated_build.tasks["prelude"] = {.builder = "generator", .operation = "prelude"};
+        generated_build.tasks.at("configure").after.push_back("prelude");
+        expect(differs(generated_build)) << "the same task after different tasks cannot share a directory";
+        auto ordered = fixture::graph(build, cpp);
+        ordered.tasks.at("analysis").after = {"configure"};
+        expect(throws<std::invalid_argument>([&] { pipeline::analysis_of(ordered, "native"); })) << "analysis orders after build tasks through its inputs";
         merged.stages.at("review").build_configuration = "native";
-        std::get<language::build_input>(merged.stages.at("review").inputs.at("compilation_database").front()).configuration = "native";
         auto group_build = build;
         fixture::needs(group_build.builders.at("main")).platform = {};
         merged.stages.at("cpp").execution.needs.get().platform.os = "linux";
         merged.stages.at("review").execution.needs.get().platform.os = "windows";
-        expect(throws<std::invalid_argument>([&] { language::expand(merged, {{"native", group_build}}, {"reviewed"}, project); }))
+        expect(throws<std::invalid_argument>([&] { language::expand(merged, {{"native", group_build}}, {"reviewed"}); }))
             << "a directory group needs one worker platform";
         profile.stages.at("cpp").after = {"review"};
         expect(throws<std::invalid_argument>([&] { language::expand(profile, {{"native", mixed()}}); }));
@@ -274,17 +325,15 @@ static constexpr auto cases = [] {
         c.operations["prepare"] = {.tasks = {"model"}};
         c.tasks["compile"] = {.builder = "gradle", .operation = "compile", .inputs = {{"dependencies", {"dependencies", "dependencies"}}}};
         c.tasks["test"] = {.builder = "gradle", .operation = "test"};
-        c.operations["compile"] = {.tasks = {"compile"}};
-        c.operations["test"] = {.tasks = {"test"}};
         builds::validate(c);
 
-        const auto plan = builds::prepare(c, {.operation = "prepare"});
+        const auto plan = builds::prepare(c, {.target = "prepare"});
         expect((plan.steps.size() == 2_u) >> fatal);
         expect(plan.steps.front().argv.back() == "fughettaPrepare" && plan.steps.back().argv.back() == "fughettaModel");
         expect(std::ranges::all_of(plan.steps, [](const auto& step) { return std::ranges::contains(step.argv, "-Dfughetta.android.variant=freeDebug"); }));
 
-        const auto compile = builds::prepare(c, {.operation = "compile"});
-        const auto test = builds::prepare(c, {.operation = "test"});
+        const auto compile = builds::prepare(c, {.target = "compile"});
+        const auto test = builds::prepare(c, {.target = "test"});
         expect(compile.steps.back().argv.back() == "fughettaAndroidVariant");
         expect(test.steps.front().argv.back() == "fughettaAndroidVariant");
         expect(test.steps.front().reports == std::vector<builds::report>{{"junit", "gradle-results", true}});
@@ -318,13 +367,12 @@ static constexpr auto cases = [] {
                                                                      .artifacts = {{"library", {"native-artifact", "build/fughetta/cargo/libffi.so"}}}}};
         for (const auto* operation : {"check", "build", "test"}) {
             config.tasks[operation] = {.builder = "cargo", .operation = operation};
-            config.operations[operation] = {.tasks = {operation}, .receiver = operation};
         }
         config.outputs["library"] = {"build", "library"};
         const auto parsed = config::parse_as<builds::configuration>(json::write(config), "Cargo build");
-        const auto check = builds::prepare(parsed, {.operation = "check"});
-        const auto build = builds::prepare(parsed, {.operation = "build"});
-        const auto test = builds::prepare(parsed, {.operation = "test", .parameters = {.targets = {"ffi", "interop"}, .filter = "round trip"}});
+        const auto check = builds::prepare(parsed, {.target = "check"});
+        const auto build = builds::prepare(parsed, {.target = "build"});
+        const auto test = builds::prepare(parsed, {.target = "test", .parameters = {.targets = {"ffi", "interop"}, .filter = "round trip"}});
         expect((check.steps.size() == 1_u && build.steps.size() == 1_u && test.steps.size() == 1_u) >> fatal);
         expect(check.steps.front().cargo && build.steps.front().cargo && test.steps.front().cargo);
         expect(check.source_dirs == std::vector<std::string>{"native"});
@@ -383,7 +431,7 @@ static constexpr auto cases = [] {
         options.cache_dir.reset();
         options.features = {"${tree}"};
         expect(throws<std::invalid_argument>([&] { builds::validate(invalid); }));
-        expect(throws<std::invalid_argument>([&] { builds::prepare(parsed, {.operation = "test", .parameters = {.targets = {"--doc"}}}); }));
+        expect(throws<std::invalid_argument>([&] { builds::prepare(parsed, {.target = "test", .parameters = {.targets = {"--doc"}}}); }));
     };
 
     "Rust provider advertises native linkage and configures rust-analyzer"_test = [] {
@@ -470,9 +518,9 @@ static constexpr auto cases = [] {
         build.builders["dotnet"] = builds::with<"msbuild">{.options = {.projects = {"app/App.csproj"}}};
         build.tasks["restore"] = {.builder = "dotnet", .operation = "restore"};
         build.tasks["model"] = {.builder = "dotnet", .operation = "model", .inputs = {{"assets", {"restore", "assets"}}}};
-        language::configuration profile;
+        language::analysis profile;
         profile.stages["csharp"] = {
-            .server = parsed, .build_configuration = "managed", .inputs = {{"project_model", {language::build_input{"managed", "model", "model"}}}}};
+            .server = parsed, .build_configuration = "managed", .inputs = {{"project_model", {language::build_input{"model", "model"}}}}};
         profile.outputs["source"] = {{"csharp", "facts"}};
         const auto graph = language::expand(profile, {{"managed", build}});
         expect((!graph.nodes.empty() && graph.nodes.back().server.has_value()) >> fatal);
@@ -494,7 +542,7 @@ static constexpr auto cases = [] {
         auto reject = [&](auto mutate) {
             auto c = baseline;
             mutate(c);
-            expect(throws<std::invalid_argument>([&] { builds::prepare(c, {.operation = "build"}); }));
+            expect(throws<std::invalid_argument>([&] { builds::prepare(c, {.target = "bundle"}); }));
         };
         reject([](auto& c) { c.tasks.at("configure").inputs.clear(); });
         reject([](auto& c) { c.tasks.at("configure").inputs.at("header").output = "missing"; });
@@ -504,12 +552,12 @@ static constexpr auto cases = [] {
         reject([](auto& c) { c.tasks.at("package").operation = "missing"; });
         reject([](auto& c) { fixture::needs(c.builders.at("bazel")).platform.os = "windows"; });
         reject([](auto& c) { c.outputs.at("archive").output = "missing"; });
-        expect(throws<std::invalid_argument>([&] { builds::prepare(baseline, {.operation = "prepare", .parameters = {.targets = {"app"}}}); }));
-        expect(throws<std::invalid_argument>([&] { builds::prepare(baseline, {.operation = "build", .parameters = {.labels = "unit"}}); }));
+        expect(throws<std::invalid_argument>([&] { builds::prepare(baseline, {.target = "prepare", .parameters = {.targets = {"app"}}}); }));
+        expect(throws<std::invalid_argument>([&] { builds::prepare(baseline, {.target = "bundle", .parameters = {.labels = "unit"}}); }));
         expect(throws<std::invalid_argument>([&] {
             language::prepare({.server = language::with<"clice">{},
                                .build_configuration = "native",
-                               .inputs = {{"compilation_database", {language::build_input{"native", "configure", "compilation_database"}}}}},
+                               .inputs = {{"compilation_database", {language::build_input{"configure", "compilation_database"}}}}},
                               {{"native", {}}});
         })) << "clice requires an artifact producer";
         expect(throws<std::invalid_argument>([&] { language::prepare({}, {{"native", baseline}}); })) << "analysis requires a build reference";
@@ -522,7 +570,7 @@ static constexpr auto cases = [] {
         auto c = mixed();
         c.env = {{"ROOT_ENV", "worker"}};
         fixture::env(c.builders.at("main")) = {{"NODE_ENV", "source"}};
-        auto plan = builds::prepare(c, {.operation = "prepare"});
+        auto plan = builds::prepare(c, {.target = "prepare"});
         auto local = builds::locate(plan.steps[1], tmp.dir / "tree with spaces", {{"cc", ::test::absolute("/opt/toolchain/bin/cc")}}, 1);
         expect(local.argv[0] == "cmake") << "an unmapped tool is found on PATH";
         expect(std::ranges::contains(local.argv, ("-DCMAKE_C_COMPILER=" + ::test::absolute("/opt/toolchain/bin/cc"))))
@@ -547,10 +595,10 @@ static constexpr auto cases = [] {
         auto c = mixed();
         c.operations["both"] = {.tasks = {"build", "generate"}};
         builds::validate(c);
-        expect(throws<std::invalid_argument>([&] { builds::prepare(c, {.operation = "both", .parameters = {.targets = {"app"}}}); }))
+        expect(throws<std::invalid_argument>([&] { builds::prepare(c, {.target = "both", .parameters = {.targets = {"app"}}}); }))
             << "several final tasks and no receiver";
         c.operations["both"].receiver = "build";
-        auto plan = builds::prepare(c, {.operation = "both", .parameters = {.targets = {"app"}}});
+        auto plan = builds::prepare(c, {.target = "both", .parameters = {.targets = {"app"}}});
         auto step = [&](std::string_view name) { return *std::ranges::find(plan.steps, name, &builds::step::name); };
         expect(std::ranges::contains(step("build").argv, "app"));
         expect(!std::ranges::contains(step("generate").argv, "app") && std::ranges::contains(step("generate").argv, "//:generate"));
@@ -562,11 +610,11 @@ static constexpr auto cases = [] {
         auto cmake = fixture::cmake("build/x", ::test::absolute("/usr/bin/cc"));
         expect(throws<std::invalid_argument>([&] { builds::validate(cmake); })) << "a host path";
         auto script = fixture::commands({"scripts/gen.sh", "--fast"});
-        auto plan = builds::prepare(script, {.operation = "build"});
+        auto plan = builds::prepare(script, {.target = "build"});
         expect(plan.needs.tools.empty()) << "a project file is no tool";
         expect(builds::locate(plan.steps[0], ::test::absolute("/tree"), {}, 1).argv[0] == ::test::absolute("/tree/scripts/gen.sh"));
         auto python = fixture::commands({"python", "-c", "pass"});
-        plan = builds::prepare(python, {.operation = "build"});
+        plan = builds::prepare(python, {.target = "build"});
         expect(plan.needs.tools == std::vector<std::string>{"python"} && plan.steps[0].argv[0] == "${tool:python}");
         expect(builds::locate(plan.steps[0], ::test::absolute("/tree"), {{"python", ::test::absolute("/opt/py/bin/python3")}}, 1).argv[0] ==
                ::test::absolute("/opt/py/bin/python3"));
@@ -578,7 +626,6 @@ static constexpr auto cases = [] {
         builds::configuration c;
         c.builders["main"] = builds::with<"command">{.options = std::move(wrong)};
         c.tasks["build"] = {.builder = "main", .operation = "build"};
-        c.operations["build"] = {.tasks = {"build"}};
         expect(throws<std::invalid_argument>([&] { builds::validate(c); })) << "a database is a file";
     };
 
@@ -592,7 +639,7 @@ static constexpr auto cases = [] {
         o.test.labels = "fast";
         o.test.exclude_labels = "network";
         o.test.timeout = 30;
-        auto p = builds::prepare(c, {.operation = "test", .parameters = {.filter = "^gateway", .parallel = 3}});
+        auto p = builds::prepare(c, {.target = "test", .parameters = {.filter = "^gateway", .parallel = 3}});
         auto& configure = p.steps.front().argv;
         expect(std::ranges::contains(configure, "--preset"));
         expect(std::ranges::contains(configure, ("-DCMAKE_TOOLCHAIN_FILE=" + ::test::absolute("/opt/vcpkg/scripts/buildsystems/vcpkg.cmake"))));
@@ -621,14 +668,14 @@ static constexpr auto cases = [] {
         }
         for (auto option : {"--no-tests=ignore", "-j4", "--tests-regex=skip", "--test-dir=elsewhere", "-N", "--output-junit=other.xml"}) {
             auto c = fixture::cmake("build/cmake");
-            expect(throws<std::invalid_argument>([&] { builds::prepare(c, {.operation = "test", .parameters = {.args = {option}}}); })) << option;
+            expect(throws<std::invalid_argument>([&] { builds::prepare(c, {.target = "test", .parameters = {.args = {option}}}); })) << option;
         }
         auto c = fixture::cmake("build/cmake");
         auto& o = fixture::options<"cmake">(c.builders.at("main"));
         o.test.no_tests_action = "ignore";
         o.build_options = {"--", "-k", "0"};
         builds::validate(c);
-        expect(std::ranges::contains(builds::prepare(c, {.operation = "test"}).steps.back().argv, "--no-tests=ignore"));
+        expect(std::ranges::contains(builds::prepare(c, {.target = "test"}).steps.back().argv, "--no-tests=ignore"));
         o.test.parallel = 0;
         expect(throws<std::invalid_argument>([&] { builds::validate(c); }));
     };
@@ -652,7 +699,7 @@ static constexpr auto cases = [] {
         expect(typed_report.tests && typed_report.tests->total == 2 && typed_report.tests->failed_tests == std::vector<std::string>{"a&b.x<y"});
 
         auto c = fixture::cmake("build/cmake");
-        auto p = builds::prepare(c, {.operation = "test"});
+        auto p = builds::prepare(c, {.target = "test"});
         expect(p.steps.front().reports.empty() && p.steps.back().reports.size() == 1u) << "only the test step writes a report";
 
         auto ctest = builds::report_protocols::read("junit", R"(<?xml version="1.0" encoding="UTF-8"?>
@@ -704,7 +751,7 @@ static constexpr auto cases = [] {
         auto c = fixture::cmake("build/cmake");
         auto& o = fixture::options<"cmake">(c.builders.at("main"));
         o.source_dir = "app";
-        auto p = builds::prepare(c, {.operation = "test"});
+        auto p = builds::prepare(c, {.target = "test"});
         auto step = p.steps.back();
         step.reports.push_back({"codequality", "lint.json"});
         step.reports.push_back({"junit", "gradle-results", true});
@@ -730,13 +777,82 @@ static constexpr auto cases = [] {
         found = builds::collect(local, tmp.dir / "reports", tmp.dir / "tree");
         expect(found.diagnostics.empty() && found.tests && found.tests->total == 2 && found.tests->skipped == 1);
     };
+    "a run configuration runs its target after its prerequisites with its own parameters"_test = [] {
+        auto c = fixture::cmake("build/cmake", "cc");
+        c.tasks["catalog"] = {.builder = "main", .operation = "catalog", .after = {"configure"}};
+        c.runs["unit"] = {.target = "test",
+                          .parameters = {.filter = "^unit$"},
+                          .env = {{"MODE", "unit"}},
+                          .limits = {.timeout_s = 20},
+                          .before = {"catalog"},
+                          .working_dir = "build/cmake"};
+        builds::validate(c);
+        const auto plan = builds::prepare(c, {.target = "unit"});
+        std::vector<std::string> order;
+        for (const auto& task : plan.tasks)
+            order.push_back(task.name);
+        expect(order == std::vector<std::string>{"configure", "catalog", "build", "test"}) << "the prerequisites come first";
+        expect(plan.limits.timeout_s == 20u);
+        const auto& test = plan.steps.back();
+        expect(std::ranges::contains(test.argv, "^unit$") && plan.env.at("MODE") == "unit" && test.cwd == "build/cmake");
+        const auto again = builds::prepare(c, {.target = "unit", .parameters = {.filter = "^other$"}});
+        expect(std::ranges::contains(again.steps.back().argv, "^other$")) << "a request's parameters replace the run configuration's";
+
+        auto clash = c;
+        clash.runs["build"] = {.target = "test"};
+        expect(throws<builds::name_conflict>([&] { builds::validate(clash); }));
+        auto outside = c;
+        outside.runs.at("unit").working_dir = "../elsewhere";
+        expect(throws<std::invalid_argument>([&] { builds::validate(outside); }));
+        auto nested = c;
+        nested.runs["again"] = {.target = "unit"};
+        expect(throws<std::invalid_argument>([&] { builds::validate(nested); })) << "a run configuration runs no other";
+    };
+
+    "CTest and the CMake code model list what a build can start"_test = [] {
+        const auto suites = builds::report_protocols::read("ctest", R"({"kind":"ctestInfo","version":{"major":1,"minor":0},
+            "tests":[{"name":"greets","command":["hello"]},{"name":"a.b","command":["hello","--fail"]}]})");
+        expect((suites.runnables.has_value() && suites.runnables->size() == 2u) >> fatal);
+        expect(suites.runnables->front() == builds::runnable{builds::runnable_kind::test_suite, "greets", ""});
+        const auto target =
+            builds::report_protocols::read("cmake_codemodel", R"({"name":"hello","type":"EXECUTABLE","artifacts":[{"path":"bin/hello"}],"sources":[]})");
+        expect((target.runnables && target.runnables->size() == 1u) >> fatal);
+        expect(target.runnables->front() == builds::runnable{builds::runnable_kind::executable, "hello", "bin/hello"});
+        const auto library = builds::report_protocols::read("cmake_codemodel", R"({"name":"core","type":"STATIC_LIBRARY","artifacts":[{"path":"libcore.a"}]})");
+        expect(!library.runnables || library.runnables->empty());
+
+        auto c = fixture::cmake("build/cmake", "cc");
+        c.tasks["run"] = {.builder = "main", .operation = "run", .after = {"build"}};
+        c.runs["kept"] = {.target = "build"};
+        const auto found = builds::runs_of(c, "catalog-missing", *suites.runnables);
+        expect(found.empty()) << "an unknown task finds nothing";
+        c.tasks["catalog"] = {.builder = "main", .operation = "catalog", .after = {"configure"}};
+        std::vector<builds::runnable> listed{*suites.runnables};
+        listed.push_back({builds::runnable_kind::executable, "hello", "build/cmake/hello"});
+        listed.push_back({builds::runnable_kind::executable, "a.b", "build/cmake/ab"});
+        listed.push_back({builds::runnable_kind::test_suite, "kept", ""});
+        listed.push_back({builds::runnable_kind::test_suite, "has space", ""});
+        const auto runs = builds::runs_of(c, "catalog", listed);
+        expect(runs.size() == 3u && !runs.contains("kept") && !runs.contains("has space"));
+        expect(runs.at("greets").target == "test" && runs.at("greets").parameters.filter == "^greets$");
+        expect(runs.at("a.b").target == "test" && runs.at("a.b").parameters.filter == "^a\\.b$") << "a test suite keeps a shared name";
+        expect(runs.at("hello").target == "run" && runs.at("hello").parameters.targets == std::vector<std::string>{"build/cmake/hello"});
+        builds::adopt(c, runs);
+        expect(c.runs.size() == 4u);
+        builds::validate(c);
+        const auto started = builds::prepare(c, {.target = "hello"});
+        expect(started.steps.back().argv.front() == "${tree}/build/cmake/hello");
+    };
+
     "a step's report is a plain file name of a known protocol"_test = [] {
-        for (const auto& r :
-             std::vector<builds::report>{{"junit", "../x.xml"}, {"junit", "a/b.xml"}, {"junit", ""}, {"tap", "t.tap"}, {"junit", "ctest.xml"}}) {
+        for (const auto& r : std::vector<builds::report>{{"junit", "../x.xml"}, {"junit", "a/b.xml"}, {"junit", ""}, {"tap", "t.tap"}}) {
             auto c = fixture::cmake("build/cmake");
             c.tasks.at("test").reports = {r};
             expect(throws<std::invalid_argument>([&] { builds::validate(c); })) << r.file;
         }
+        auto c = fixture::cmake("build/cmake");
+        c.tasks.at("test").reports = {{"junit", "ctest.xml"}};
+        expect(throws<std::invalid_argument>([&] { builds::prepare(c, {.target = "test"}); })) << "a report the adapter already writes";
     };
 };
 } // namespace

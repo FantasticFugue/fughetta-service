@@ -16,12 +16,12 @@ using scheduler = io::scheduler_of_t<native::context>;
 auto document() -> config::document {
     config::document d;
     d.limits = {.max_file_bytes = 1000, .max_projects = 5, .read_max_lines = 50};
-    d.projects["app"].build_configurations["Debug"] = fixture::cmake("build/debug");
-    fixture::options<"cmake">(d.projects["app"].build_configurations["Debug"].builders.at("main")).export_compile_commands = true;
-    d.projects["app"].analysis["Cpp"] =
-        fixture::profile({.server = fixture::clice("clice", {"--mode", "pipe"}),
-                          .build_configuration = "Debug",
-                          .inputs = {{"compilation_database", {language::build_input{"Debug", "configure", "compilation_database"}}}}});
+    auto debug = fixture::cmake("build/debug");
+    fixture::options<"cmake">(debug.builders.at("main")).export_compile_commands = true;
+    d.projects["app"].configurations["Debug"] =
+        fixture::graph(std::move(debug), {.server = fixture::clice("clice", {"--mode", "pipe"}),
+                                          .build_configuration = "Debug",
+                                          .inputs = {{"compilation_database", {language::build_input{"configure", "compilation_database"}}}}});
     return d;
 }
 static constexpr auto cases = [] {
@@ -64,7 +64,7 @@ static constexpr auto cases = [] {
         config::validate(d);
         auto e = config::resolve(d, "app");
         expect(e.limits.max_file_bytes == 1000u && e.limits.read_max_lines == 50u);
-        expect(language::provider_of(e.analysis.at("Cpp").stages.at("main").server) == "clice");
+        expect(language::provider_of(e.analysis.at("Debug").stages.at("analysis").server) == "clice");
     };
     "source configuration edits use revision preconditions and preserve conflicting drafts"_test = [] {
         test::scratch tmp{"source-config"};
@@ -76,7 +76,8 @@ static constexpr auto cases = [] {
         expect(throws<config::revision_conflict>([&] { s.put_project("app", settings, revision); }));
         auto restored = config::load(tmp.dir / "config.json");
         expect(restored.find("app")->ignore == std::vector<std::string>{"generated"});
-        auto& server = std::get<language::with<"clice">>(restored.find("app")->analysis.at("Cpp").stages.at("main").server.variant());
+        const auto restored_analysis = pipeline::analysis_of(restored.find("app")->configurations.at("Debug"), "Debug");
+        const auto& server = std::get<language::with<"clice">>(restored_analysis.stages.at("analysis").server.variant());
         expect(server.options.args == std::vector<std::string>{"--mode", "pipe"});
     };
     "language servers are known by name and keep their files inside the source"_test = [] {
@@ -96,17 +97,20 @@ auto sample() -> config::document {
     auto& app = d.projects["app"];
     app.ignore = {".git", "*.tmp"};
     app.env = {{"LANG", "C"}, {"CC", "clang"}};
-    app.build_configurations["Release-gcc"] = fixture::cmake("build/release", "gcc");
-    app.build_configurations["Debug-clang"] = fixture::cmake("build/clang", "clang");
-    app.build_configurations["Debug-clang"].env = {{"P", "1"}};
+    std::map<std::string, builds::configuration> builds;
+    builds["Release-gcc"] = fixture::cmake("build/release", "gcc");
+    builds["Debug-clang"] = fixture::cmake("build/clang", "clang");
+    builds["Debug-clang"].env = {{"P", "1"}};
     app.default_configurations = {"Debug-gcc", "Debug-clang"};
-    app.run_configurations["tests"] = {.operation = "test", .parameters = {.filter = "unit"}};
-    app.build_configurations["Debug-gcc"] = fixture::cmake("build/gcc14", "gcc-14");
-    fixture::needs(app.build_configurations["Debug-gcc"].builders.at("main")).tools = {"gcc-14"};
-    app.build_configurations["lint"] = fixture::commands({"make", "lint"});
-    app.build_configurations["lint"].needs.get() = {.tools = {"make"}, .platform = {.os = "linux"}};
-    app.build_configurations["lint"].limits.timeout_s = 60;
-    app.run_configurations["lint"] = {.operation = "build", .configurations = {"lint"}};
+    builds["Debug-clang"].runs["unit"] = {.target = "test", .parameters = {.filter = "unit"}, .env = {{"UNIT", "1"}}, .limits = {.timeout_s = 30}};
+    builds["Debug-gcc"] = fixture::cmake("build/gcc14", "gcc-14");
+    fixture::needs(builds["Debug-gcc"].builders.at("main")).tools = {"gcc-14"};
+    builds["lint"] = fixture::commands({"make", "lint"});
+    builds["lint"].needs.get() = {.tools = {"make"}, .platform = {.os = "linux"}};
+    builds["lint"].limits.timeout_s = 60;
+    builds["lint"].runs["check"] = {.target = "build", .working_dir = "src"};
+    for (auto& [name, build] : builds)
+        app.configurations[name] = fixture::graph(std::move(build));
     d.projects["lib"] = {};
     return d;
 }
@@ -124,31 +128,33 @@ static constexpr auto config_suite = [] {
         };
         expect(names(e.pick({"*"}, "test")) == std::vector<std::string>{"Debug-clang", "Debug-gcc", "Release-gcc"}) << "lint has no test";
         expect(names(e.pick({"*"}, "build")).size() == 4u);
+        expect(names(e.pick({"*"}, "configure")) == std::vector<std::string>{"Debug-clang", "Debug-gcc", "Release-gcc"})
+            << "a wildcard keeps every configuration offering the task";
         auto off = d;
-        off.projects.at("app").build_configurations.at("Debug-gcc").enabled = false;
+        off.projects.at("app").configurations.at("Debug-gcc").enabled = false;
         expect(throws<std::invalid_argument>([&] { config::resolve(off, "app"); })) << "a default that is disabled";
-        app.run_configurations["lint"] = {.operation = "test", .configurations = {"lint"}};
-        expect(throws<std::invalid_argument>([&] { config::resolve(d, "app"); })) << "a run its configuration does not offer";
+        app.configurations.at("lint").runs["check"].target = "test";
+        expect(throws<std::invalid_argument>([&] { config::validate(d); })) << "a run its configuration does not offer";
     };
 
     "independent named build configurations persist and resolve"_test = [] {
         test::scratch tmp{"command-config"};
         auto file = tmp.dir / "gateway.json";
         auto d = sample();
-        auto& cargo = d.projects.at("app").build_configurations["cargo"];
-        cargo = fixture::commands({"cargo", "build"}, {"cargo", "fetch"}, {"cargo", "test"}, "crate");
+        auto& cargo = d.projects.at("app").configurations["cargo"];
+        cargo = fixture::graph(fixture::commands({"cargo", "build"}, {"cargo", "fetch"}, {"cargo", "test"}, "crate"));
         cargo.enabled = false;
         config::store store{config::document{}, file};
         store.put_project("app", d.projects.at("app"), 0);
         auto recovered = config::resolve(config::load(file), "app");
         auto& c = recovered.config("cargo");
         expect(!c.enabled);
-        auto plan = builds::prepare(c.build, {.operation = "test"});
+        auto plan = builds::prepare(c.build, {.target = "test"});
         expect(plan.steps.size() == 3u && plan.steps[0].argv == std::vector<std::string>{"${tool:cargo}", "fetch"});
         expect(plan.steps.back().cwd == "crate");
         for (auto dir : {"../escape", "/outside", "C:\\outside", "a\\..\\b"}) {
             auto bad = d;
-            auto& build = bad.projects.at("app").build_configurations.at("cargo");
+            auto& build = bad.projects.at("app").configurations.at("cargo");
             auto& options = fixture::options<"command">(build.builders.at("main"));
             options.operations.at("build").working_dir = dir;
             expect(throws<std::invalid_argument>([&] { config::validate(bad); }));
@@ -165,16 +171,15 @@ static constexpr auto config_suite = [] {
         auto& gcc = app.config("Debug-gcc");
         auto& options = fixture::options<"cmake">(gcc.build.builders.at("main"));
         expect(options.c_compiler == "gcc-14" && options.build_dir == "build/gcc14");
-        auto plan = builds::prepare(gcc.build, {.operation = "build"});
+        auto plan = builds::prepare(gcc.build, {.target = "build"});
         expect(std::ranges::contains(plan.needs.tools, "gcc-14") && std::ranges::contains(plan.needs.tools, "cmake"));
         expect(app.config("Debug-clang").env.at("P") == "1");
         expect(app.config("lint").limits.timeout_s == 60u);
         expect(app.default_configurations == std::vector<std::string>{"Debug-gcc", "Debug-clang"});
         expect(app.pick({}, "build").size() == 2u && app.pick({"*"}, "build").size() == 4u);
-        expect(app.run("tests").configurations == app.default_configurations);
-        expect(app.run("lint").configurations == std::vector<std::string>{"lint"});
+        expect(app.config("Debug-clang").build.runs.at("unit").parameters.filter == "unit");
+        expect(app.config("lint").build.runs.at("check").working_dir == "src");
         expect(throws<config::not_found>([&] { app.config("arm"); }));
-        expect(throws<config::not_found>([&] { app.run("missing"); }));
         auto lib = config::resolve(d, "lib");
         expect(lib.configs.empty() && lib.env.empty() && lib.limits.builds_per_hour == 7u) << "nothing of app's is shared";
         expect(throws<config::not_found>([&] { config::resolve(d, "missing"); }));
@@ -190,15 +195,14 @@ static constexpr auto config_suite = [] {
         options.export_compile_commands = true;
         source_build.outputs["database"] = {"configure", "compilation_database"};
         source_build.env["OWNER"] = "source";
-        d.projects.at("app").build_configurations["Analysis"] = source_build;
-        d.projects.at("app").analysis["cpp"] =
-            fixture::profile({.server = fixture::clice("clice", {"--mode", "pipe"}),
-                              .build_configuration = "Analysis",
-                              .inputs = {{"compilation_database", {language::build_input{"Analysis", "configure", "compilation_database"}}}}});
+        d.projects.at("app").configurations["Analysis"] =
+            fixture::graph(source_build, {.server = fixture::clice("clice", {"--mode", "pipe"}),
+                                          .build_configuration = "Analysis",
+                                          .inputs = {{"compilation_database", {language::build_input{"configure", "compilation_database"}}}}});
         config::validate(d);
         auto e = config::resolve(d, "app");
         expect(e.config("Debug-gcc").build.env.contains("CC"));
-        auto& analysis = e.config(e.analysis.at("cpp").stages.at("main").build_configuration);
+        auto& analysis = e.config(e.analysis.at("Analysis").stages.at("analysis").build_configuration);
         expect(analysis.build.env.at("CC") == "clang" && analysis.build.env.at("OWNER") == "source");
         expect(fixture::options<"cmake">(analysis.build.builders.at("main")).build_dir == "build/source");
     };
@@ -211,8 +215,14 @@ static constexpr auto config_suite = [] {
         d.projects.at("app").default_configurations = {"missing"};
         expect(throws<std::invalid_argument>([&] { config::validate(d); }));
         d = sample();
-        d.projects.at("app").run_configurations.at("tests").configurations = {"missing"};
+        d.projects.at("app").configurations.at("Debug-clang").runs.at("unit").target = "missing";
         expect(throws<std::invalid_argument>([&] { config::validate(d); }));
+        d = sample();
+        d.projects.at("app").configurations.at("Debug-clang").runs["test"] = {.target = "build"};
+        expect(throws<builds::name_conflict>([&] { config::validate(d); })) << "a run configuration with a task's name";
+        d = sample();
+        d.projects.at("app").configurations.at("lint").runs.at("check").working_dir = "../out";
+        expect(throws<std::invalid_argument>([&] { config::validate(d); })) << "a working directory outside the tree";
     };
 
     "bearer tokens are validated before publication"_test = [] {
@@ -259,18 +269,12 @@ static constexpr auto config_suite = [] {
             server.source = std::string{address} + ":9091";
             expect(throws<std::invalid_argument>([&] { store.put_server(server, store.current()->revisions.server); }));
         }
-        for (auto json :
-             {R"({"build_configurations":{"p":{"limits":{"timeout_s":0}}}})", R"({"build_configurations":{"p":{"limits":{"max_memory_bytes":0}}}})",
-              R"({"run_configurations":{"r":{"limits":{"timeout_s":0}}}})", R"({"run_configurations":{"r":{"limits":{"max_memory_bytes":0}}}})",
-              R"({"run_configurations":{"r":{"limits":{"max_cpu_seconds":0}}}})", R"({"run_configurations":{"r":{"parameters":{"parallel":0}}}})"}) {
-            auto settings = config::parse_as<config::settings>(json, "test");
-            expect(throws<std::invalid_argument>([&] { store.put_project("app", settings, 0); }));
+        for (auto json : {R"({"configurations":{"p":{"limits":{"timeout_s":0}}}})", R"({"configurations":{"p":{"limits":{"max_memory_bytes":0}}}})",
+                          R"({"run_configurations":{"r":{"operation":"test"}}})"}) {
+            expect(throws<std::invalid_argument>([&] { store.put_project("app", config::parse_as<config::settings>(json, "test"), 0); }));
         }
         expect(store.current() == before && test::slurp(file) == saved) << "invalid edits never publish or overwrite the file";
-        expect(
-            config::parse(
-                R"({"server":{"http_bind":"0.0.0.0","worker_bind":"192.168.1.2"},"projects":{"app":{"run_configurations":{"r":{"limits":{"output_limit":0}}}}}})")
-                .server.http_bind == "0.0.0.0");
+        expect(config::parse(R"({"server":{"http_bind":"0.0.0.0","worker_bind":"192.168.1.2"},"projects":{"app":{}}})").server.http_bind == "0.0.0.0");
 
         for (auto invalid : {config::source{.bind = "localhost"}, config::source{.storage = ""}})
             expect(throws<std::invalid_argument>([&] { config::validate(invalid); }));
@@ -289,7 +293,7 @@ static constexpr auto config_suite = [] {
     "configuration readers reject misspelled fields"_test = [] {
         expect(throws<std::invalid_argument>([] { config::parse_as<config::worker>(R"({"max_infligth":4})", "worker"); }));
         expect(throws<std::invalid_argument>([] { config::parse(R"({"limits":{"max_projcts":1}})"); }));
-        expect(throws<std::invalid_argument>([] { config::parse(R"({"projects":{"app":{"build_configurations":{"x":{"operatons":{}}}}}})"); }));
+        expect(throws<std::invalid_argument>([] { config::parse(R"({"projects":{"app":{"configurations":{"x":{"operatons":{}}}}}})"); }));
         expect(throws<std::invalid_argument>(
             [] { config::parse_as<builds::builder>(R"({"adapter":"cmake","options":{"build_dir":"build/debug","generatr":"Ninja"}})", "builder"); }));
     };

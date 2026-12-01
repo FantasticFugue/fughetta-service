@@ -22,8 +22,8 @@ template <class T> struct save {
     T value;
 };
 // The value is checked when saved, and a refusal names the field; its schema stays out of the tool list, read with `schema`.
-using project_value = json::described<"Project settings as project_info returns them: presets, ignore, env, build_configurations, run_configurations, "
-                                      "default_configurations, analysis and default_analysis_configuration. Read schema for their fields.",
+using project_value = json::described<"Project settings as project_info returns them: presets, ignore, env, configurations and "
+                                      "default_configurations. Read schema for their fields.",
                                       std::map<std::string, json::value, std::less<>>>;
 struct project_input {
     settings::project project;

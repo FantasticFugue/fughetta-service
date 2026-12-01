@@ -53,6 +53,12 @@ struct coverage_index {
     std::map<std::string, covered_case, std::less<>> cases{};
 };
 
+// The run configurations a build of one configuration found, kept while its builders and tasks stay as they were.
+struct discovered_runs {
+    std::string profile;
+    std::map<std::string, builds::run, std::less<>> runs{};
+};
+
 struct tool_event {
     std::int64_t at = 0;
     std::string project;
@@ -208,7 +214,21 @@ public:
         }
         const auto encoded = json::write(index);
         if (encoded.size() <= constants::semantic_object_bytes)
-            durability::durable_write(coverage_path(project, configuration), encoded);
+            durability::durable_write(record_path("coverage", project, configuration), encoded);
+    }
+
+    void remember_runs(const std::string& project, const std::string& configuration, discovered_runs found) {
+        const auto encoded = json::write(found);
+        if (encoded.size() <= constants::semantic_object_bytes)
+            durability::durable_write(record_path("runs", project, configuration), encoded);
+    }
+
+    // The run configurations found for `profile`; none when the configuration changed since.
+    auto runs(const std::string& project, const std::string& configuration, std::string_view profile) const -> std::map<std::string, builds::run, std::less<>> {
+        auto found = read_record<discovered_runs>("runs", project, configuration);
+        if (!found || found->profile != profile)
+            return {};
+        return std::move(found->runs);
     }
 
     auto running() const -> std::uint32_t { return static_cast<std::uint32_t>(running_.size()); }
@@ -301,22 +321,28 @@ public:
     }
 
 private:
-    auto coverage_path(const std::string& project, const std::string& configuration) const -> std::filesystem::path {
+    // One record of a project's configuration, in a file named by its kind and a hash of both names.
+    auto record_path(std::string_view kind, const std::string& project, const std::string& configuration) const -> std::filesystem::path {
         const auto id = content::hash_of(json::write(std::tie(project, configuration)));
-        return dir_ / ("coverage-" + id.str() + ".json");
+        return dir_ / std::format("{}-{}.json", kind, id.str());
     }
 
-    auto read_coverage(const std::string& project, const std::string& configuration) const -> coverage_index {
-        const auto path = coverage_path(project, configuration);
+    template <class Record>
+    auto read_record(std::string_view kind, const std::string& project, const std::string& configuration) const -> std::optional<Record> {
+        const auto path = record_path(kind, project, configuration);
         if (!std::filesystem::exists(path))
-            return {};
+            return std::nullopt;
         std::string text;
         for (const auto part : durability::read_plain(path, constants::semantic_object_bytes))
             text.append(reinterpret_cast<const char*>(part.data()), part.size());
-        auto index = json::read<coverage_index>(text);
-        if (!index)
-            throw std::runtime_error("invalid recorded test coverage");
-        return std::move(*index);
+        auto record = json::read<Record>(text);
+        if (!record)
+            throw std::runtime_error(std::format("invalid recorded {}", kind));
+        return std::move(*record);
+    }
+
+    auto read_coverage(const std::string& project, const std::string& configuration) const -> coverage_index {
+        return read_record<coverage_index>("coverage", project, configuration).value_or(coverage_index{});
     }
 
     // Where each kept event starts in the log, in the order they were written; seq grows along it.

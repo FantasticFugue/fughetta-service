@@ -1240,10 +1240,22 @@ while True:
             expect((co_await channel.call(build))->ok());
             auto rebuilt = co_await analysis_call(channel, io, request, record_checks{.unit = receive});
             expect(rebuilt && rebuilt->steps.size() == 1u) << "an intervening build invalidates preparation receipts";
+            auto chained = request;
+            chained.preparation.steps = {{.name = "generate", .argv = {test::shell(), "-c", "printf one > generated"}},
+                                         {.name = "prepare", .argv = {test::shell(), "-c", "printf preparation-output"}}};
+            chained.preparation.preparation_tasks = {{.name = "generate", .first_step = 0, .step_count = 1},
+                                                     {.name = "prepare", .dependencies = {"generate"}, .first_step = 1, .step_count = 1}};
+            auto chained_first = co_await analysis_call(channel, io, chained, record_checks{.unit = receive});
+            expect(chained_first && chained_first->steps.size() == 2u);
+            auto chained_again = co_await analysis_call(channel, io, chained, record_checks{.unit = receive});
+            expect(chained_again && chained_again->steps.empty()) << "unchanged tasks reuse their preparation";
+            chained.preparation.steps.front().argv.back() = "printf two > generated";
+            auto regenerated = co_await analysis_call(channel, io, chained, record_checks{.unit = receive});
+            expect(regenerated && regenerated->steps.size() == 2u) << "a task runs again when a task it runs after changed";
             jobs::analysis_request direct{.project = "app",
                                           .tree = "hot-language",
                                           .snapshot = first.id(),
-                                          .inputs = rebuilt->inputs.value().id(),
+                                          .inputs = regenerated->inputs.value().id(),
                                           .timeout_ms = 5'000,
                                           .max_memory_bytes = request.preparation.max_memory_bytes,
                                           .analysis = request.analysis};

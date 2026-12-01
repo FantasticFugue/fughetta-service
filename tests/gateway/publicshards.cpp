@@ -130,7 +130,7 @@ auto run_core(const std::filesystem::path& root, const std::string& project, con
     doc.server.auth.workspace = project;
     auto& settings = doc.projects[project];
     const std::string build = publisher ? "publisher-local" : "local";
-    settings.build_configurations[build] = {};
+    builds::configuration build_graph;
     settings.default_configurations = {build};
     language::stage stage{.server = language::with<"jvm-artifact">{.options = {.module = "stdlib", .sdk = "fixture", .sdk_archive = "Object.class"}},
                           .build_configuration = build};
@@ -147,12 +147,12 @@ auto run_core(const std::filesystem::path& root, const std::string& project, con
         builder.operations["prepare"] = {
             .argv = {"python", "-c", "from pathlib import Path; Path('Object.class').write_bytes(bytes.fromhex(Path('class.txt').read_text()))"},
             .outputs = {{"class", {"jvm_artifact", "Object.class"}}}};
-        settings.build_configurations["local"].builders["command"] = builds::with<"command">{.options = std::move(builder)};
-        settings.build_configurations["local"].tasks["prepare"] = {.builder = "command", .operation = "prepare"};
+        build_graph.builders["command"] = builds::with<"command">{.options = std::move(builder)};
+        build_graph.tasks["prepare"] = {.builder = "command", .operation = "prepare"};
         stage.server = language::with<"jvm-artifact">{.options = {.module = "stdlib"}};
-        stage.inputs = {{"artifact", {language::build_input{"local", "prepare", "class"}}}};
+        stage.inputs = {{"artifact", {language::build_input{"prepare", "class"}}}};
     }
-    settings.analysis["stdlib"] = fixture::profile(std::move(stage));
+    settings.configurations[build] = fixture::graph(std::move(build_graph), std::move(stage));
     const content::receipt_key signing{seed, content::receipt_key::encoding::hex_seed};
     auto& public_settings = doc.public_shards.emplace();
     public_settings.endpoint = endpoint;
@@ -207,10 +207,10 @@ auto run_core(const std::filesystem::path& root, const std::string& project, con
                    json::write(tools::operation_call::input{
                        .project = project,
                        .operation = "prepare_analysis",
-                       .analysis = tools::language_query::preparation{.configuration = "stdlib", .action = semantic::query_action{"symbols"}}})));
-    auto response = test::tool(port, "symbol_inspect",
-                               json::write(tools::language_query::input{
-                                   .project = project, .version = prepared.revision, .configuration = "stdlib", .action = std::string{"symbols"}}));
+                       .analysis = tools::language_query::preparation{.configuration = build, .action = semantic::query_action{"symbols"}}})));
+    auto response = test::tool(
+        port, "symbol_inspect",
+        json::write(tools::language_query::input{.project = project, .version = prepared.revision, .configuration = build, .action = std::string{"symbols"}}));
     auto output = test::decode<tools::language_query::output>(response);
     test::require(output.version == prepared.revision && output.status == "complete" && !output.items.empty(), response);
     result summary{prepared.analysis->reused_units, {}};

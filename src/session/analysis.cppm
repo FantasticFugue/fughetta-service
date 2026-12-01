@@ -14,28 +14,22 @@ auto provider_of(const provider& p) -> std::string_view {
 }
 auto select_builds(const stage& c, const std::map<std::string, builds::configuration, std::less<>>& builds)
     -> std::map<std::string, builds::configuration, std::less<>> {
-    std::set<std::string, std::less<>> names{c.build_configuration};
-    for (const auto& [port, producers] : c.inputs)
-        for (const auto& producer : producers)
-            if (const auto* build = std::get_if<build_input>(&producer))
-                names.insert(build->configuration);
-    std::map<std::string, builds::configuration, std::less<>> selected;
-    for (const auto& name : names) {
-        auto found = builds.find(name);
-        if (name.empty() || found == builds.end())
-            throw std::invalid_argument("unknown analysis build configuration: " + name);
-        selected.emplace(name, found->second);
-    }
-    return selected;
+    const auto found = builds.find(c.build_configuration);
+    if (c.build_configuration.empty() || found == builds.end())
+        throw std::invalid_argument("unknown analysis build configuration: " + c.build_configuration);
+    return {{found->first, found->second}};
 }
 auto fingerprint(const stage& c, const std::map<std::string, builds::configuration, std::less<>>& builds) -> content::hash {
     auto semantic = c;
     semantic.after.clear();
     semantic.execution = {};
-    auto inputs = select_builds(c, builds);
-    for (auto& [name, build] : inputs) {
+    // The name of the configuration that owns the stage does not change what it computes.
+    semantic.build_configuration.clear();
+    std::vector<builds::configuration> inputs;
+    for (auto& [name, build] : select_builds(c, builds)) {
         build.limits = {};
         build.relocatable_build_dirs.clear();
+        inputs.push_back(std::move(build));
     }
     // A change in the provider's conventions changes how its shards are interpreted.
     const auto conventions = c.server.visit([](const auto& value) {
@@ -92,91 +86,45 @@ template <class T> void cap(std::optional<T>& value, const std::optional<T>& cei
         value = value ? std::min(*value, *ceiling) : *ceiling;
 }
 } // namespace
-auto resolve(const stage& c, const defaults& defaults) -> stage {
-    auto result = c;
-    result.execution = defaults.execution;
-    std::map<std::string, std::string, std::less<>> origins;
-    apply(result.execution, c.execution, origins, "stage");
-    return result;
-}
 auto prepare(const stage& c, const std::map<std::string, builds::configuration, std::less<>>& configurations) -> plan {
     validate(c);
     const auto selected = select_builds(c, configurations);
     const auto& bound = selected.at(c.build_configuration);
     const auto descriptor = describe_provider(c.server);
-    std::map<std::string, std::vector<builds::input>, std::less<>> bindings;
+    std::vector<builds::input> producers;
     for (const auto& port : descriptor.ports)
         if (port.direction == port_direction::input && port.type != "source_snapshot" && port.required &&
             (!c.inputs.contains(port.name) || c.inputs.at(port.name).empty()))
             throw std::invalid_argument("required analysis input is unbound: " + port.name);
-    for (const auto& [name, producers] : c.inputs) {
+    for (const auto& [name, bound_producers] : c.inputs) {
         const auto port =
             std::ranges::find_if(descriptor.ports, [&](const auto& value) { return value.direction == port_direction::input && value.name == name; });
         if (port == descriptor.ports.end())
             throw std::invalid_argument("unknown analysis input: " + name);
-        if (!port->multiple && producers.size() > 1)
+        if (!port->multiple && bound_producers.size() > 1)
             throw std::invalid_argument("analysis input takes one producer: " + name);
-        for (const auto& producer : producers)
+        for (const auto& producer : bound_producers)
             if (const auto* input = std::get_if<build_input>(&producer))
-                bindings[input->configuration].push_back({{input->task, input->output}, port->type});
+                producers.push_back({{input->task, input->output}, port->type});
     }
-    builds::plan build;
+    auto build = builds::prepare_inputs(bound, producers);
     builds::combine(build.needs, bound.needs.get());
-    std::map<std::string, std::string, std::less<>> produced;
-    auto add_paths = [](auto& into, const auto& from) {
-        for (const auto& path : from)
-            if (!std::ranges::contains(into, path))
-                into.push_back(path);
-    };
-    for (const auto& [configuration, producers] : bindings) {
-        auto prepared = builds::prepare_inputs(selected.at(configuration), producers);
-        const auto prefix = configuration + "/";
-        auto qualify = [&](auto& outputs) {
-            for (auto& output : outputs)
-                output.name = prefix + output.name;
-        };
-        for (auto& task : prepared.tasks) {
-            task.name = prefix + task.name;
-            for (auto& dependency : task.dependencies)
-                dependency = prefix + dependency;
-            task.first_step += build.steps.size();
-            qualify(task.outputs);
-            for (const auto& output : task.outputs) {
-                auto [owner, inserted] = produced.emplace(output.path, configuration);
-                if (!inserted && owner->second != configuration)
-                    throw std::invalid_argument("analysis producers write the same artifact: " + output.path);
-            }
-        }
-        for (auto& step : prepared.steps) {
-            step.name = prefix + step.name;
-            auto environment = prepared.env;
-            for (const auto& [key, value] : step.env)
-                environment[key] = value;
-            step.env = std::move(environment);
-            qualify(step.outputs);
-            if (step.generation) {
-                step.generation->producer = prefix + step.generation->producer;
-                qualify(step.generation->outputs);
-            }
-        }
-        qualify(prepared.contexts);
-        builds::combine(build.needs, prepared.needs);
-        add_paths(build.source_dirs, prepared.source_dirs);
-        add_paths(build.build_dirs, prepared.build_dirs);
-        std::ranges::move(prepared.tasks, std::back_inserter(build.tasks));
-        std::ranges::move(prepared.steps, std::back_inserter(build.steps));
-        std::ranges::move(prepared.contexts, std::back_inserter(build.contexts));
+    for (auto& step : build.steps) {
+        auto environment = build.env;
+        for (const auto& [key, value] : step.env)
+            environment[key] = value;
+        step.env = std::move(environment);
     }
+    // Each step carries the build's environment; the analysis server takes its own.
+    build.env.clear();
     std::vector<builds::context> inputs;
-    for (const auto& [port, producers] : c.inputs)
-        for (const auto& producer : producers) {
-            const auto* build_input = std::get_if<language::build_input>(&producer);
-            if (!build_input)
-                continue;
-            const auto name = build_input->configuration + "/" + build_input->task + "/" + build_input->output;
-            if (std::ranges::none_of(inputs, [&](const auto& input) { return input.name == name; }))
-                inputs.push_back(*std::ranges::find(build.contexts, name, &builds::context::name));
-        }
+    for (const auto& [port, bound_producers] : c.inputs)
+        for (const auto& producer : bound_producers)
+            if (const auto* input = std::get_if<build_input>(&producer)) {
+                const auto name = input->task + "/" + input->output;
+                if (std::ranges::none_of(inputs, [&](const auto& known) { return known.name == name; }))
+                    inputs.push_back(*std::ranges::find(build.contexts, name, &builds::context::name));
+            }
     build.contexts = inputs;
     auto server = c.server.visit([&](const auto& w) {
         using implementation = typename std::remove_cvref_t<decltype(w)>::implementation;
@@ -224,8 +172,8 @@ auto prepare(const stage& c, const std::map<std::string, builds::configuration, 
             .project_code = project_code,
             .model_code = descriptor.model_code};
 }
-auto expand(const configuration& c, const std::map<std::string, builds::configuration, std::less<>>& builds, const std::vector<std::string>& selected_outputs,
-            const defaults& project) -> graph {
+auto expand(const analysis& c, const std::map<std::string, builds::configuration, std::less<>>& builds, const std::vector<std::string>& selected_outputs)
+    -> graph {
     auto name = [](const std::string& value) {
         if (value.empty() || value == "." || value == ".." || value.find_first_of("/\\") != std::string::npos || value.contains('\0'))
             throw std::invalid_argument("invalid analysis node name: " + value);
@@ -243,13 +191,6 @@ auto expand(const configuration& c, const std::map<std::string, builds::configur
             }
         });
     graph result;
-    auto layer = [&](const defaults& values, const std::string& source) {
-        overlay(result.defaults.relation_depth, values.relation_depth, result.origins, "relation_depth", source);
-        apply(result.defaults.execution, values.execution, result.origins, source);
-    };
-    layer({.relation_depth = 1}, "service");
-    layer(project, "project");
-    layer(c.defaults, "profile");
     std::map<std::string, plan, std::less<>> plans;
     std::map<std::string, std::map<std::string, std::string, std::less<>>, std::less<>> produced;
     std::map<std::string, std::map<std::string, std::string, std::less<>>, std::less<>> output_types;
@@ -277,8 +218,6 @@ auto expand(const configuration& c, const std::map<std::string, builds::configur
                 if (const auto* dependency = std::get_if<project_input>(&producer)) {
                     for (const auto* value : {&dependency->project, &dependency->configuration, &dependency->output})
                         name(*value);
-                    if (dependency->worldline.empty())
-                        throw std::invalid_argument("project analysis input requires an explicit worldline");
                     if (target->type != "semantic_shard")
                         throw std::invalid_argument("project analysis inputs require a semantic_shard port: " + id + "/" + port);
                 }
@@ -324,7 +263,7 @@ auto expand(const configuration& c, const std::map<std::string, builds::configur
     for (const auto& [id, _] : c.stages)
         check_order(id);
     for (const auto& [id, stage] : c.stages)
-        plans.emplace(id, prepare(resolve(stage, result.defaults), builds));
+        plans.emplace(id, prepare(stage, builds));
     if (selected_outputs.empty())
         result.outputs = c.outputs;
     else
@@ -347,9 +286,8 @@ auto expand(const configuration& c, const std::map<std::string, builds::configur
                       .inputs = stage.inputs,
                       .outputs = output_types.at(id),
                       .server = plan.server,
-                      .execution = plan.execution,
-                      .origins = result.origins};
-        auto inherited = result.defaults.execution;
+                      .execution = plan.execution};
+        language::execution inherited;
         apply(inherited, stage.execution, analysis.origins, "stage");
         auto limited = [&](const auto& ceiling, const auto& actual, const auto& chosen, const std::string& field, const std::string& configuration) {
             if (ceiling && ceiling == actual && (!chosen || *ceiling <= *chosen))
@@ -387,11 +325,20 @@ auto expand(const configuration& c, const std::map<std::string, builds::configur
                 }
         const auto prefix = "directory/" + group + "/build/";
         for (const auto& task : plan.build.tasks) {
-            if (!included.insert(prefix + task.name).second)
+            const std::vector steps(plan.build.steps.begin() + task.first_step, plan.build.steps.begin() + task.first_step + task.step_count);
+            if (!included.insert(prefix + task.name).second) {
+                // Stages share a directory's task only when they run the same steps after the same tasks.
+                const auto& shared = *std::ranges::find(result.nodes, prefix + task.name, &node::id);
+                std::vector<std::string> dependencies;
+                for (const auto& dependency : task.dependencies)
+                    dependencies.push_back(prefix + dependency);
+                if (json::write(std::tie(shared.steps, shared.dependencies)) != json::write(std::tie(steps, dependencies)))
+                    throw std::invalid_argument("directory group " + group + " has different builds of task " + task.name);
                 continue;
+            }
             node build{.id = prefix + task.name,
                        .kind = std::string{"build"},
-                       .configuration = task.name.substr(0, task.name.find('/')),
+                       .configuration = stage.build_configuration,
                        .execution = execution{.directory_group = group}};
             for (const auto& dependency : task.dependencies)
                 build.dependencies.push_back(prefix + dependency);
@@ -401,14 +348,14 @@ auto expand(const configuration& c, const std::map<std::string, builds::configur
                     throw std::invalid_argument("directory group " + group + " has multiple producers for " + output.path);
                 build.outputs.emplace(output.name.substr(task.name.size() + 1), output.type);
             }
-            build.steps.assign(plan.build.steps.begin() + task.first_step, plan.build.steps.begin() + task.first_step + task.step_count);
+            build.steps = steps;
             result.nodes.push_back(std::move(build));
         }
         for (const auto& [_, producers] : stage.inputs)
             for (const auto& producer : producers)
                 if (const auto* build = std::get_if<build_input>(&producer))
-                    if (!std::ranges::contains(analysis.dependencies, prefix + build->configuration + "/" + build->task))
-                        analysis.dependencies.push_back(prefix + build->configuration + "/" + build->task);
+                    if (!std::ranges::contains(analysis.dependencies, prefix + build->task))
+                        analysis.dependencies.push_back(prefix + build->task);
         result.nodes.push_back(std::move(analysis));
         result.stages.push_back(id);
     };

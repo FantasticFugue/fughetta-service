@@ -26,6 +26,7 @@ struct result {
     // A batch shares one process outcome and elapsed time across these tasks.
     std::vector<std::string> tasks{};
     builds::test_coverage coverage{};
+    std::optional<std::vector<builds::runnable>> runnables{};
 };
 
 class tail {

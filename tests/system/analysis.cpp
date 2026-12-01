@@ -157,8 +157,7 @@ void managed_flow(bool kotlin) {
     auto source = start_source(tmp.dir, source_port);
     auto doc = test::document(tmp.dir, port, source_port);
     auto& settings = doc.projects.at("app");
-    settings.build_configurations.clear();
-    settings.analysis.clear();
+    settings.configurations.clear();
     const auto compiled = tmp.dir / "compiled";
     const auto configured = tmp.dir / "configured";
     const auto gradle_processes = tmp.dir / "gradle-processes";
@@ -191,13 +190,12 @@ void managed_flow(bool kotlin) {
     build.builders["commands"] = builds::with<"command">{.options = commands};
     build.tasks["native"] = {.builder = "commands", .operation = "native"};
     build.tasks["test"] = {.builder = kotlin ? "managed" : "commands", .operation = "test", .after = {"compile", "native"}};
-    build.operations = {{"build", {.tasks = {"compile", "native"}, .receiver = "compile"}}, {"test", {.tasks = {"test"}}}};
-    settings.build_configurations["managed"] = build;
+    build.operations = {{"build", {.tasks = {"compile", "native"}, .receiver = "compile"}}};
     settings.default_configurations = {"managed"};
-    language::configuration profile;
+    language::analysis profile;
     profile.stages["source"] = {.server = kotlin ? language::provider{language::with<"kotlin">{}} : language::provider{language::with<"fsharp">{}},
                                 .build_configuration = "managed",
-                                .inputs = {{"project_model", {language::build_input{"managed", "model", "model"}}}}};
+                                .inputs = {{"project_model", {language::build_input{"model", "model"}}}}};
     if (kotlin) {
         auto registration = language::describe_provider(profile.stages.at("source").server);
         registration.id = "configured-kotlin";
@@ -213,30 +211,28 @@ void managed_flow(bool kotlin) {
         .server = kotlin ? language::provider{language::with<"jvm-artifact">{.options = {.module = "managed"}}}
                          : language::provider{language::with<"clr-artifact">{.options = {.module = "managed", .env = {}}}},
         .build_configuration = "managed",
-        .inputs = {{"artifact", {language::build_input{"managed", "compile", "binary"}}}, {"source_facts", {language::reference{"source", "facts"}}}}};
+        .inputs = {{"artifact", {language::build_input{"compile", "binary"}}}, {"source_facts", {language::reference{"source", "facts"}}}}};
     if (!kotlin)
-        profile.stages["managed"].inputs["symbols"] = {language::build_input{"managed", "compile", "symbols"}};
+        profile.stages["managed"].inputs["symbols"] = {language::build_input{"compile", "symbols"}};
     profile.stages["binding"] = {.server = kotlin ? language::provider{language::with<"jni">{.options = {{{"managed", {"native"}}}}}}
                                                   : language::provider{language::with<"pinvoke">{.options = {{{"native", "native"}}}}},
                                  .build_configuration = "managed",
                                  .inputs = {{"managed", {language::reference{"managed", "facts"}}},
-                                            {"native", {language::project_input{"native-lib", "main", "native", "exports", std::nullopt}}}}};
-    profile.defaults.execution.directory_group = "managed";
+                                            {"native", {language::project_input{"native-lib", "native", "exports", std::nullopt}}}}};
     profile.outputs = {{"source", {{"source", "facts"}}}, {"linked", {{"source", "facts"}, {"managed", "facts"}, {"binding", "facts"}}}};
-    settings.analysis["managed"] = profile;
+    settings.configurations["managed"] = pipeline::compose(build, profile);
     builds::configuration native_build;
     builds::config<"command"> native_commands;
     native_commands.operations["build"] = commands.operations.at("native");
     native_build.builders["native"] = builds::with<"command">{.options = native_commands};
     native_build.tasks["build"] = {.builder = "native", .operation = "build"};
-    native_build.operations["build"] = {.tasks = {"build"}};
     config::settings native_settings;
-    native_settings.build_configurations["native"] = native_build;
     native_settings.default_configurations = {"native"};
-    native_settings.analysis["native"] = fixture::profile(language::stage{.server = language::with<"native-artifact">{.options = {.module = "native"}},
-                                                                          .build_configuration = "native",
-                                                                          .inputs = {{"artifact", {language::build_input{"native", "build", "binary"}}}}});
-    native_settings.analysis.at("native").outputs = {{"exports", {{"main", "facts"}}}};
+    auto native_profile = fixture::profile(language::stage{.server = language::with<"native-artifact">{.options = {.module = "native"}},
+                                                           .build_configuration = "native",
+                                                           .inputs = {{"artifact", {language::build_input{"build", "binary"}}}}});
+    native_profile.outputs = {{"exports", {{"analysis", "facts"}}}};
+    native_settings.configurations["native"] = pipeline::compose(native_build, native_profile);
     doc.projects["native-lib"] = std::move(native_settings);
     test::spit(tmp.dir / "config.json", json::write(doc));
     test::child gateway{test::gateway_command(SERVICE_EXECUTABLE, tmp.dir, {"config.json"})};
@@ -361,7 +357,7 @@ void managed_flow(bool kotlin) {
     const auto native_version = apply_changes(port, "native-lib", test::source_version(port, "native-lib"), "create-native-project",
                                               {{.kind = "create", .path = "native.cpp", .text = files.at("native.cpp")}})
                                     .version;
-    const auto analysis_timeout = std::chrono::seconds{language::timeout(profile.defaults.execution.limits)};
+    const auto analysis_timeout = std::chrono::seconds{language::timeout(builds::limits{})};
     semantic_flow analysis{port, analysis_timeout};
     auto agent = [&](const std::string& name, const std::string& args) { return test::tool(port, name, args, false, "sk_test", analysis_timeout); };
     auto query = [&](std::string output, std::optional<std::string> session = {}) {
@@ -806,12 +802,11 @@ static constexpr auto cases = [] {
         auto source = start_source(tmp.dir, source_port);
         auto doc = test::document(tmp.dir, port, source_port);
         auto& settings = doc.projects.at("app");
-        settings.build_configurations["native"] = fixture::cmake("build/native");
-        fixture::options<"cmake">(settings.build_configurations["native"].builders.at("main")).export_compile_commands = true;
-        settings.analysis["cpp"] =
-            fixture::profile({.server = language::with<"clice">{},
-                              .build_configuration = "native",
-                              .inputs = {{"compilation_database", {language::build_input{"native", "configure", "compilation_database"}}}}});
+        auto native = fixture::cmake("build/native");
+        fixture::options<"cmake">(native.builders.at("main")).export_compile_commands = true;
+        settings.configurations["cpp"] =
+            fixture::graph(std::move(native), {.server = language::with<"clice">{},
+                                               .inputs = {{"compilation_database", {language::build_input{"configure", "compilation_database"}}}}});
         test::spit(tmp.dir / "config.json", json::write(doc));
         test::child gateway{test::gateway_command(SERVICE_EXECUTABLE, tmp.dir, {"config.json"})};
         test::ready(gateway, port);
@@ -845,53 +840,55 @@ static constexpr auto cases = [] {
         auto doc = test::document(tmp.dir, port, source_port);
         doc.limits.builds_per_hour = 300;
         auto& settings = doc.projects.at("app");
-        settings.build_configurations["native"] = fixture::cmake("build/native");
-        auto& cmake = fixture::options<"cmake">(settings.build_configurations["native"].builders.at("main"));
+        auto native_build = fixture::cmake("build/native");
+        auto& cmake = fixture::options<"cmake">(native_build.builders.at("main"));
         cmake.export_compile_commands = true;
-        settings.analysis["cpp"] =
-            fixture::profile({.server = fixture::clice("clice"),
-                              .build_configuration = "native",
-                              .inputs = {{"compilation_database", {language::build_input{"native", "configure", "compilation_database"}}}}});
-        settings.build_configurations["alternate"] = fixture::cmake("build/alternate");
-        fixture::options<"cmake">(settings.build_configurations.at("alternate").builders.at("main")).export_compile_commands = true;
         cmake.outputs["app"] = {"native-artifact", "build/native/app"};
-        auto artifact_profile = settings.analysis.at("cpp");
+        // Every configuration analyzes the native build in the directory the native build uses.
+        const language::stage clice_stage{.server = fixture::clice("clice"),
+                                          .inputs = {{"compilation_database", {language::build_input{"configure", "compilation_database"}}}},
+                                          .execution = {.directory_group = "native"}};
+        settings.configurations["cpp"] = fixture::graph(native_build, clice_stage);
+        auto artifact_profile = fixture::profile(clice_stage);
         artifact_profile.stages["artifact"] = {
             .server = language::with<"native-artifact">{.options = {.module = "app"}},
-            .build_configuration = "native",
-            .inputs = {{"artifact", {language::build_input{"native", "build", "app"}}}, {"source_facts", {language::reference{"main", "facts"}}}}};
-        artifact_profile.stages.at("artifact").execution.directory_group = "artifacts";
+            .inputs = {{"artifact", {language::build_input{"build", "app"}}}, {"source_facts", {language::reference{"analysis", "facts"}}}},
+            .execution = {.directory_group = "artifacts"}};
         artifact_profile.outputs = {{"native", {{"artifact", "facts"}}}};
-        settings.analysis["artifact"] = artifact_profile;
-        auto batched = settings.analysis.at("cpp");
-        batched.stages.at("main").execution.budget.units = 1;
-        settings.analysis["cpp-batched"] = std::move(batched);
-        auto without_debug = settings.build_configurations.at("native");
+        settings.configurations["artifact"] = pipeline::compose(native_build, artifact_profile);
+        auto batched = clice_stage;
+        batched.execution.budget.units = 1;
+        settings.configurations["cpp-batched"] = fixture::graph(native_build, std::move(batched));
+        auto without_debug = native_build;
         auto& release = fixture::options<"cmake">(without_debug.builders.at("main"));
         release.build_dir = "build/without-debug";
         release.build_type = "Release";
         release.outputs.at("app").path = "build/without-debug/app";
-        settings.build_configurations["without-debug"] = std::move(without_debug);
-        auto& release_stage = artifact_profile.stages.at("artifact");
-        release_stage.build_configuration = "without-debug";
-        release_stage.inputs["artifact"] = {language::build_input{"without-debug", "build", "app"}};
-        settings.analysis["artifact-without-debug"] = std::move(artifact_profile);
-        auto paired = settings.analysis.at("cpp");
-        paired.stages["side"] = paired.stages.at("main");
-        std::get<language::build_input>(paired.stages.at("side").inputs.at("compilation_database").front()).configuration = "alternate";
-        paired.stages.at("side").after = {"main"};
-        paired.stages["mirror"] = paired.stages.at("main");
+        artifact_profile.stages.at("analysis").execution.directory_group = "without-debug";
+        settings.configurations["artifact-without-debug"] = pipeline::compose(std::move(without_debug), artifact_profile);
+        // Two builds of one source in one graph: `side` reads the alternate build's compilation database.
+        auto paired_build = native_build;
+        paired_build.builders["alternate"] = fixture::cmake("build/alternate").builders.at("main");
+        fixture::options<"cmake">(paired_build.builders.at("alternate")).export_compile_commands = true;
+        paired_build.tasks["alternate-configure"] = {.builder = "alternate", .operation = "configure"};
+        auto paired = fixture::profile(clice_stage);
+        paired.stages["side"] = clice_stage;
+        std::get<language::build_input>(paired.stages.at("side").inputs.at("compilation_database").front()).task = "alternate-configure";
+        paired.stages.at("side").after = {"analysis"};
+        paired.stages["mirror"] = clice_stage;
         paired.stages.at("mirror").after = {"side"};
-        paired.defaults = {.relation_depth = 2, .execution = {.budget = {.units = 1}, .directory_group = "workspace"}};
-        paired.outputs = {{"primary", {{"main", "facts"}}}, {"combined", {{"main", "facts"}, {"mirror", "facts"}}}};
-        settings.analysis["paired"] = paired;
+        for (auto& [id, stage] : paired.stages)
+            stage.execution = {.budget = {.units = 1}, .directory_group = "workspace"};
+        paired.outputs = {{"primary", {{"analysis", "facts"}}}, {"combined", {{"analysis", "facts"}, {"mirror", "facts"}}}};
+        settings.configurations["paired"] = pipeline::compose(paired_build, paired);
         auto isolated = paired;
-        isolated.defaults.execution.budget.units = 128;
+        for (auto& [id, stage] : isolated.stages)
+            stage.execution.budget.units = 128;
         isolated.stages.at("mirror").execution.directory_group = "review";
-        settings.analysis["isolated"] = isolated;
+        settings.configurations["isolated"] = pipeline::compose(paired_build, isolated);
+        native_build.operations["package"] = {.tasks = {"test"}, .exports = {{"app", "build/native/app"}}};
+        settings.configurations["native"] = fixture::graph(std::move(native_build));
         settings.default_configurations = {"native"};
-        settings.build_configurations["native"].operations.at("build").exports = {{"app", "build/native/app"}};
-        settings.build_configurations["native"].operations.at("test").exports = {{"app", "build/native/app"}};
         auto project_settings = settings;
         settings = {};
         test::spit(tmp.dir / "config.json", json::write(doc));
@@ -1143,7 +1140,7 @@ static constexpr auto cases = [] {
         expect(back.relations.size() == 1u && std::ranges::any_of(back.items, [](const auto& item) { return item.name == "twice"; }));
         auto plan =
             test::decode<tools::language_query::output>(analysis(R"({"project":"app","configuration":"paired","action":"plan","outputs":["primary"]})"));
-        expect(plan.plan && plan.plan->stages == std::vector<std::string>{"main"});
+        expect(plan.plan && plan.plan->stages == std::vector<std::string>{"analysis"});
         expect(plan.plan->directory_groups.size() == 1u && plan.plan->directory_groups.contains("workspace"));
         const auto before_preparation = test::slurp(preparations);
         const auto combined_request =
@@ -1649,7 +1646,7 @@ static constexpr auto cases = [] {
         };
         auto built = test::decode<execution>(agent("execute", pinned("build")));
         expect(built.ok && built.revision == *edited.version);
-        auto tested = test::decode<execution>(agent("execute", pinned("test")));
+        auto tested = test::decode<execution>(agent("execute", pinned("package")));
         expect(tested.ok && tested.revision == *edited.version) << config::write(tested);
         test::require(tested.ok && !tested.results.at(0).exports.empty(), "test produced no artifact");
         auto exported = tested.results.at(0).exports.at(0);
@@ -1816,13 +1813,17 @@ pathlib.Path(sys.argv[1]).write_text(json.dumps({"files": files}))
                     ",\"operation_id\":\"add-generator\",\"changes\":[{\"kind\":\"create\",\"path\":\"generate.py\",\"text\":" + json::write(generator) +
                     "},{\"kind\":\"create\",\"path\":\"choice.txt\",\"text\":\"yes\"},{\"kind\":\"edit\",\"path\":\"other.cpp\",\"offset\":" +
                     std::to_string(other_source.size()) + ",\"count\":0,\"text\":" + json::write(generated_include) + "}]}");
-        auto& generated_build = project_settings.build_configurations.at("native");
         builds::config<"command"> generation_options;
         generation_options.operations["generate"] = {.argv = {"python3", "generate.py", "${reports}/generated.json"},
                                                      .outputs = {{"headers", {"directory", "generated", "directory"}}}};
-        generated_build.builders["generate"] = builds::with<"command">{.options = std::move(generation_options)};
-        generated_build.tasks["generate"] = {.builder = "generate", .operation = "generate", .generated_manifest = "generated.json"};
-        generated_build.tasks.at("configure").after.push_back("generate");
+        // Every configuration on the native build directory generates before it configures.
+        const std::vector<std::string> native_directory{"native", "cpp", "cpp-batched", "artifact", "paired", "isolated"};
+        for (const auto& name : native_directory) {
+            auto& generated_build = project_settings.configurations.at(name);
+            generated_build.builders["generator"] = builds::builder{builds::with<"command">{.options = generation_options}};
+            generated_build.tasks["generate"] = {.builder = "generator", .operation = "generate", .generated_manifest = "generated.json"};
+            generated_build.tasks.at("configure").after.push_back("generate");
+        }
         auto latest_settings = test::tool(port, "project_info", R"({"project":"app"})");
         test::tool(port, "project_configure",
                    "{\"project\":\"app\",\"body\":{\"revision\":" + std::to_string(test::decode<project_configuration>(latest_settings).settings.revision) +
@@ -1851,7 +1852,8 @@ pathlib.Path(sys.argv[1]).write_text(json.dumps({"files": files}))
                 ",\"operation_id\":\"restore-generated\",\"changes\":[{\"kind\":\"edit\",\"path\":\"choice.txt\",\"offset\":0,\"count\":2,\"text\":\"yes\"}]}");
         generated = test::decode<tools::language_query::output>(analysis(generated_query));
         expect(generated.status == "complete" && !generated.items.empty());
-        std::erase(generated_build.tasks.at("configure").after, "generate");
+        for (const auto& name : native_directory)
+            std::erase(project_settings.configurations.at(name).tasks.at("configure").after, "generate");
         latest_settings = test::tool(port, "project_info", R"({"project":"app"})");
         test::tool(port, "project_configure",
                    "{\"project\":\"app\",\"body\":{\"revision\":" + std::to_string(test::decode<project_configuration>(latest_settings).settings.revision) +

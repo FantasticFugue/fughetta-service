@@ -236,6 +236,9 @@ template <class... Tools> struct toolbox {
             } catch (const config::not_found& e) {
                 error = e.what();
                 code = nodes::code::missing_objects;
+            } catch (const builds::name_conflict& e) {
+                error = e.what();
+                code = "name_conflict";
             } catch (const std::invalid_argument& e) {
                 error = e.what();
                 code = "invalid_argument";

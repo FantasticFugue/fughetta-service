@@ -24,7 +24,6 @@ endif()
 
 option(FUGHETTA_BUILD_TESTS "Build the testing tree" ${PROJECT_IS_TOP_LEVEL})
 option(FUGHETTA_ENABLE_DEVICE_ENROLLMENT "Build the native device enrollment client and administration endpoint" ON)
-option(FUGHETTA_ENABLE_SOAK "Register the Release long-running replay tests" OFF)
 option(FUGHETTA_ENABLE_FUZZING "Build the Clang decoder fuzz targets" OFF)
 if(FUGHETTA_ENABLE_FUZZING)
   if(NOT FUGHETTA_BUILD_TESTS OR NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang" OR CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")

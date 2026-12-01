@@ -48,6 +48,8 @@ struct outcome {
     tools::results both, broken, tested, filtered, ran;
     double both_seconds = 0;
     tools::results command_tested, command_failed, command_ran;
+    tools::results catalogued, discovered;
+    tools::project_info::output info;
     bool command_options_rejected = false;
     tools::config_result cached;
     bool slow_stopped = false;
@@ -99,11 +101,14 @@ struct harness {
             auto& projects = value.projects;
             auto& cm = projects["cm"];
             for (auto name : {"Debug-primary", "Debug-alternate"}) {
-                auto& build = cm.build_configurations[name];
-                build = fixture::cmake(std::string{"cmake-build-"} + (std::string_view{name} == "Debug-primary" ? "debug-primary" : "debug-alternate"), "cc");
+                auto build =
+                    fixture::cmake(std::string{"cmake-build-"} + (std::string_view{name} == "Debug-primary" ? "debug-primary" : "debug-alternate"), "cc");
                 fixture::launcher(build, std::string{"hello"} + TEST_EXECUTABLE_SUFFIX);
+                build.runs["hello"] = {.target = "run"};
+                build.tasks["catalog"] = {.builder = "main", .operation = "catalog", .after = {"configure"}};
+                cm.configurations[name] = fixture::graph(std::move(build));
             }
-            auto& primary = cm.build_configurations.at("Debug-primary");
+            auto& primary = cm.configurations.at("Debug-primary");
             auto& options = fixture::options<"cmake">(primary.builders.at("main"));
             options.variables["CMAKE_C_FLAGS"] = "-DPRIMARY_PROFILE";
             auto python = [](std::string code) {
@@ -112,28 +117,27 @@ struct harness {
                 return std::vector<std::string>{"python", "-c", std::move(code)};
             };
             projects["app"].env["GREETING"] = "hello from the config";
-            projects["app"].build_configurations["script"] =
-                fixture::commands(python("import os,sys; from pathlib import Path; sys.stdout.reconfigure(newline='\\n'); "
-                                         "print(Path('src/msg.txt').read_text(), end=''); print(os.environ['GREETING']); "
-                                         "print(Path('big.bin').stat().st_size if Path('big.bin').exists() else ''); "
-                                         "print(' '.join(p.name for p in Path('out').glob('*'))); "
-                                         "Path('out').mkdir(exist_ok=True); Path('out/stamp').write_text('built\\n')"));
-            projects["app"].build_configurations.at("script").limits.timeout_s = 30;
+            projects["app"].configurations["script"] =
+                fixture::graph(fixture::commands(python("import os,sys; from pathlib import Path; sys.stdout.reconfigure(newline='\\n'); "
+                                                        "print(Path('src/msg.txt').read_text(), end=''); print(os.environ['GREETING']); "
+                                                        "print(Path('big.bin').stat().st_size if Path('big.bin').exists() else ''); "
+                                                        "print(' '.join(p.name for p in Path('out').glob('*'))); "
+                                                        "Path('out').mkdir(exist_ok=True); Path('out/stamp').write_text('built\\n')")));
+            projects["app"].configurations.at("script").limits.timeout_s = 30;
             projects["app"].default_configurations = {"script"};
             auto& commands = projects["commands"];
-            commands.build_configurations["make"] = fixture::commands(
+            commands.configurations["make"] = fixture::graph(fixture::commands(
                 python("from pathlib import Path; Path('built').write_text('built\\n')"), python("from pathlib import Path; Path('prepared').touch()"),
                 python("from pathlib import Path; assert Path('prepared').exists() and Path('built').exists(); print('tests passed')"), "pkg",
-                python("import sys; from pathlib import Path; sys.stdout.reconfigure(newline='\\n'); print(Path('built').read_text(), end='')"));
-            commands.build_configurations["bad"] =
-                fixture::commands(python("from pathlib import Path; Path('built').touch()"), {}, python("raise SystemExit(1)"), "pkg");
+                python("import sys; from pathlib import Path; sys.stdout.reconfigure(newline='\\n'); print(Path('built').read_text(), end='')")));
+            commands.configurations["bad"] =
+                fixture::graph(fixture::commands(python("from pathlib import Path; Path('built').touch()"), {}, python("raise SystemExit(1)"), "pkg"));
             commands.default_configurations = {"make"};
-            commands.run_configurations["app"] = {.configurations = {"make"}};
-            projects["slow"].build_configurations["wait"] =
-                fixture::commands(python("import time; from pathlib import Path; time.sleep(3); Path('out').mkdir(exist_ok=True); Path('out/late').touch()"));
+            commands.configurations.at("make").runs["app"] = {.target = "run"};
+            projects["slow"].configurations["wait"] = fixture::graph(
+                fixture::commands(python("import time; from pathlib import Path; time.sleep(3); Path('out').mkdir(exist_ok=True); Path('out/late').touch()")));
             projects["slow"].default_configurations = {"wait"};
             cm.default_configurations = {"Debug-primary", "Debug-alternate"};
-            cm.run_configurations["hello"] = {};
             config::validate(value);
             return std::make_shared<const config::document>(std::move(value));
         }()};
@@ -269,7 +273,13 @@ struct harness {
                                                                 .filter = std::string{"greets"},
                                                                 .labels = std::nullopt},
                                                                note, tester);
-            out.ran = co_await tools::operation_call::run(s, call_context, {.project = "cm", .run = "hello", .configurations = std::nullopt}, note, tester);
+            out.ran =
+                co_await tools::operation_call::run(s, call_context, {.project = "cm", .operation = "hello", .configurations = std::nullopt}, note, tester);
+            out.catalogued = co_await tools::operation_call::run(
+                s, call_context, {.project = "cm", .operation = "catalog", .configurations = std::vector<std::string>{"Debug-primary"}}, note, tester);
+            out.info = co_await tools::project_info::run(s, call_context, {.project = "cm"}, note, tester);
+            out.discovered = co_await tools::operation_call::run(
+                s, call_context, {.project = "cm", .operation = "greets", .configurations = std::vector<std::string>{"Debug-primary"}}, note, tester);
 
             if (check_commands) {
                 co_await fixture::write_file(
@@ -289,8 +299,8 @@ struct harness {
                                                                           .filter = std::nullopt,
                                                                           .labels = std::nullopt},
                                                                          note, tester);
-                out.command_ran =
-                    co_await tools::operation_call::run(s, call_context, {.project = "commands", .run = "app", .configurations = std::nullopt}, note, tester);
+                out.command_ran = co_await tools::operation_call::run(
+                    s, call_context, {.project = "commands", .operation = "app", .configurations = std::nullopt}, note, tester);
                 try {
                     co_await tools::operation_call::run(
                         s, call_context,
@@ -330,7 +340,7 @@ void native_graph() {
     auto document = *h.config.current(0);
     document.projects.clear();
     document.projects["app"] = config::parse_as<config::settings>(
-        R"fixture({"build_configurations":{"worker":{"builders":{"cmake":{"adapter":"cmake","requires":{"tools":["bazel"]},"options":{"build_dir":"build/worker-cmake","c_compiler":"cc","export_compile_commands":true,"targets":["app","native_bazel"],"inputs":{"header":"cxx_header"},"variables":{"GENERATED_HEADER":"${input:header}","BAZEL":"${tool:bazel}","BAZEL_BASE":"${tree}/build/worker-bazel","NATIVE_PROOF":"${tree}/build/worker-cmake/native-proof"},"outputs":{"binary":{"type":"executable","path":"build/worker-cmake/app"},"native_proof":{"type":"marker","path":"build/worker-cmake/native-proof"}}}},"bazel":{"adapter":"bazel","requires":{"tools":["python3","cmake"]},"options":{"executable":"bazel","build_dir":"build/worker-bazel","startup_options":["--host_jvm_args=-Xmx512m"],"operations":{"generate":{"command":"run","targets":["//:bridge"],"options":["--jobs=2","--host_platform=//:local","--platforms=//:local"],"args":["generate","${tree}/build/worker-generated/generated.h"],"outputs":{"header":{"type":"cxx_header","path":"build/worker-generated/generated.h"}}},"package":{"command":"run","targets":["//:bridge"],"options":["--jobs=2","--host_platform=//:local","--platforms=//:local"],"inputs":{"binary":"executable"},"args":["package","${input:binary}","${tree}/build/worker-package.bin"],"outputs":{"package":{"type":"archive","path":"build/worker-package.bin"}}}}}}},"tasks":{"generate":{"builder":"bazel","operation":"generate"},"configure":{"builder":"cmake","operation":"configure","inputs":{"header":{"task":"generate","output":"header"}}},"compile":{"builder":"cmake","operation":"build","after":["configure"]},"package":{"builder":"bazel","operation":"package","inputs":{"binary":{"task":"compile","output":"binary"}}}},"operations":{"build":{"tasks":["package"]},"prepare":{"tasks":["configure"]}},"outputs":{"database":{"task":"configure","output":"compilation_database"},"package":{"task":"package","output":"package"}},"env":{"BUILD_OWNER":"worker"},"limits":{"timeout_s":180}}},"default_configurations":["worker"]})fixture", "native build configuration");
+        R"fixture({"configurations":{"worker":{"builders":{"cmake":{"adapter":"cmake","requires":{"tools":["bazel"]},"options":{"build_dir":"build/worker-cmake","c_compiler":"cc","export_compile_commands":true,"targets":["app","native_bazel"],"inputs":{"header":"cxx_header"},"variables":{"GENERATED_HEADER":"${input:header}","BAZEL":"${tool:bazel}","BAZEL_BASE":"${tree}/build/worker-bazel","NATIVE_PROOF":"${tree}/build/worker-cmake/native-proof"},"outputs":{"binary":{"type":"executable","path":"build/worker-cmake/app"},"native_proof":{"type":"marker","path":"build/worker-cmake/native-proof"}}}},"bazel":{"adapter":"bazel","requires":{"tools":["python3","cmake"]},"options":{"executable":"bazel","build_dir":"build/worker-bazel","startup_options":["--host_jvm_args=-Xmx512m"],"operations":{"generate":{"command":"run","targets":["//:bridge"],"options":["--jobs=2","--host_platform=//:local","--platforms=//:local"],"args":["generate","${tree}/build/worker-generated/generated.h"],"outputs":{"header":{"type":"cxx_header","path":"build/worker-generated/generated.h"}}},"package":{"command":"run","targets":["//:bridge"],"options":["--jobs=2","--host_platform=//:local","--platforms=//:local"],"inputs":{"binary":"executable"},"args":["package","${input:binary}","${tree}/build/worker-package.bin"],"outputs":{"package":{"type":"archive","path":"build/worker-package.bin"}}}}}}},"tasks":{"generate":{"builder":"bazel","operation":"generate"},"configure":{"builder":"cmake","operation":"configure","inputs":{"header":{"task":"generate","output":"header"}}},"compile":{"builder":"cmake","operation":"build","after":["configure"]},"package":{"builder":"bazel","operation":"package","inputs":{"binary":{"task":"compile","output":"binary"}}}},"operations":{"build":{"tasks":["package"]},"prepare":{"tasks":["configure"]}},"outputs":{"database":{"task":"configure","output":"compilation_database"},"package":{"task":"package","output":"package"}},"env":{"BUILD_OWNER":"worker"},"limits":{"timeout_s":180}}},"default_configurations":["worker"]})fixture", "native build configuration");
     config::validate(document);
     auto snapshot = std::make_shared<const config::document>(std::move(document));
     for (std::size_t c = 0; c < h.rt.size(); ++c)
@@ -497,7 +507,7 @@ struct dependency_harness {
                              build.tasks["deps"] = {.builder = "vcpkg", .operation = "install"};
                              build.operations["build"] = {.tasks = {"deps"}};
                              auto& project = value.projects["deps"];
-                             project.build_configurations["shared"] = std::move(build);
+                             project.configurations["shared"] = fixture::graph(std::move(build));
                              project.default_configurations = {"shared"};
                              project.env["PRIVATE_TOKEN"] = "consumer-secret";
                              config::validate(value);
@@ -677,11 +687,11 @@ static constexpr auto build_suite = [] {
 
     "command workflows reject unsupported options before dispatch"_test = [] {
         config::effective_config c{.name = "npm", .build = fixture::commands({"npm", "run", "build"})};
-        expect(throws<std::invalid_argument>([&] { tools::detail::operation(c, {.operation = "test"}); }));
-        expect(throws<std::invalid_argument>([&] { tools::detail::operation(c, {.operation = "build", .parameters = {.targets = {"all"}}}); }));
-        expect(nothrow([&] { tools::detail::operation(c, {.operation = "build"}); }));
+        expect(throws<std::invalid_argument>([&] { tools::detail::operation(c, {.target = "test"}); }));
+        expect(throws<std::invalid_argument>([&] { tools::detail::operation(c, {.target = "build", .parameters = {.targets = {"all"}}}); }));
+        expect(nothrow([&] { tools::detail::operation(c, {.target = "build"}); }));
         c.build.enabled = false;
-        expect(throws<std::invalid_argument>([&] { tools::detail::operation(c, {.operation = "build"}); }));
+        expect(throws<std::invalid_argument>([&] { tools::detail::operation(c, {.target = "build"}); }));
     };
 
     "the pinned vcpkg manifest is projected to the matching publisher before the private build"_test = [] {
@@ -890,6 +900,18 @@ static constexpr auto build_suite = [] {
         expect((filtered.results.size() == 1u) >> fatal);
         expect(filtered.ok && filtered.results[0].tests && filtered.results[0].tests->total == 1u)
             << filtered.results[0].error << filtered.results[0].steps.back().output;
+
+        expect(h.out.catalogued.ok) << config::write(h.out.catalogued);
+        const auto listed = [&](std::string_view name, std::string_view configuration) {
+            return std::ranges::find_if(h.out.info.run_configurations, [&](const auto& run) { return run.name == name && run.configuration == configuration; });
+        };
+        expect(listed("greets", "Debug-primary") != h.out.info.run_configurations.end() && listed("greets", "Debug-primary")->target == "test")
+            << "a catalog lists the CTest suites as run configurations";
+        expect(listed("fails", "Debug-primary") != h.out.info.run_configurations.end());
+        expect(listed("greets", "Debug-alternate") == h.out.info.run_configurations.end()) << "only the configuration that found them";
+        expect(listed("hello", "Debug-primary")->target == "run") << "a saved run configuration keeps its name";
+        expect((h.out.discovered.results.size() == 1u) >> fatal);
+        expect(h.out.discovered.ok && h.out.discovered.results[0].tests && h.out.discovered.results[0].tests->total == 1u) << config::write(h.out.discovered);
 
         auto& ran = h.out.ran;
         expect((ran.results.size() == 2u) >> fatal);

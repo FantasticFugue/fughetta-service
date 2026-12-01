@@ -24,12 +24,12 @@ static constexpr auto cases = [] {
     "business tools work on the main worldline and language preparation errors are explicit"_test = [] {
         test::scratch tmp{"source-tools"};
         config::document document;
-        document.projects["app"].build_configurations["native"] = fixture::cmake("build/native");
-        fixture::options<"cmake">(document.projects["app"].build_configurations["native"].builders.at("main")).export_compile_commands = true;
-        document.projects["app"].analysis["Cpp"] =
-            fixture::profile({.server = fixture::clice("clice"),
-                              .build_configuration = "native",
-                              .inputs = {{"compilation_database", {language::build_input{"native", "configure", "compilation_database"}}}}});
+        auto native = fixture::cmake("build/native");
+        fixture::options<"cmake">(native.builders.at("main")).export_compile_commands = true;
+        document.projects["app"].configurations["native"] =
+            fixture::graph(std::move(native), {.server = fixture::clice("clice"),
+                                               .build_configuration = "native",
+                                               .inputs = {{"compilation_database", {language::build_input{"configure", "compilation_database"}}}}});
         config::validate(document);
         config::slots config{1, std::make_shared<const config::document>(std::move(document))};
         cores::io_context<native::context> rt{1};
@@ -62,13 +62,13 @@ static constexpr auto cases = [] {
                 auto repeated = co_await fixture::edit_text(services, edit, note, tester);
                 expect(!first.replayed && repeated.replayed && repeated.replacements == 1u);
                 const auto cold = co_await tools::language_query::query(
-                    services, {.project = "app", .configuration = "Cpp", .action = semantic::tool_action::make<"diagnostics">()}, tester);
+                    services, {.project = "app", .configuration = "native", .action = semantic::tool_action::make<"diagnostics">()}, tester);
                 expect((cold.code == "analysis_pending" || cold.code == "analysis_in_progress") && cold.version == first.version && !cold.view.value());
                 bool failed = false;
                 try {
                     co_await tools::operation_call::run(
                         services, {},
-                        {.project = "app", .operation = "prepare_analysis", .analysis = tools::language_query::preparation{.configuration = "Cpp"}}, note,
+                        {.project = "app", .operation = "prepare_analysis", .analysis = tools::language_query::preparation{.configuration = "native"}}, note,
                         tester);
                 } catch (const tools::tool_error& error) {
                     failed = error.code == "no_worker";

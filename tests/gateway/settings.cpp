@@ -157,13 +157,14 @@ auto exercise(harness& h, ctx& io) -> coroutine::task<> {
     config::settings settings;
     settings.ignore = {"generated", "*.o"};
     settings.env = {{"CC", "clang"}};
-    settings.build_configurations["Debug"] = fixture::cmake("build/debug");
-    settings.run_configurations["tests"] = {.operation = "test", .configurations = {"Debug"}};
+    auto debug = fixture::cmake("build/debug");
+    debug.runs["tests"] = {.target = "test", .parameters = {.filter = "unit"}};
     settings.default_configurations = {"Debug"};
-    fixture::options<"cmake">(settings.build_configurations["Debug"].builders.at("main")).export_compile_commands = true;
-    settings.analysis["Cpp"] = fixture::profile({.server = fixture::clice("clice"),
-                                                 .build_configuration = "Debug",
-                                                 .inputs = {{"compilation_database", {language::build_input{"Debug", "configure", "compilation_database"}}}}});
+    fixture::options<"cmake">(debug.builders.at("main")).export_compile_commands = true;
+    settings.configurations["Debug"] =
+        fixture::graph(std::move(debug), {.server = fixture::clice("clice"),
+                                          .build_configuration = "Debug",
+                                          .inputs = {{"compilation_database", {language::build_input{"configure", "compilation_database"}}}}});
     std::uint64_t revision = 0;
     auto input = arguments("app", body(revision, settings));
     auto saved = result(co_await invoke(h, io, "project_configure", input, "sk_member"));
@@ -184,12 +185,19 @@ auto exercise(harness& h, ctx& io) -> coroutine::task<> {
     expect(saved.isError && failed.status == 409 && json::write(*saved.structuredContent) == failed.body);
 
     auto invalid = settings;
-    invalid.analysis.at("Cpp").stages.at("main").build_configuration = "missing";
+    std::get<builds::reference>(invalid.configurations.at("Debug").tasks.at("analysis").inputs.at("compilation_database").front()).task = "missing";
     auto payload = body(decoded.revision, invalid);
     auto rejected = result(co_await invoke(h, io, "project_configure", arguments("app", payload), "sk_member"));
     auto denied = co_await rest(h, io, PUT, project, json::write(payload), "sk_member");
     expect(rejected.isError && denied.status == 400 && json::write(*rejected.structuredContent) == denied.body);
-    expect(denied.body.contains("build_configuration"));
+    expect(denied.body.contains("missing"));
+    auto clashing = settings;
+    clashing.configurations.at("Debug").runs["configure"] = {.target = "test"};
+    payload = body(decoded.revision, clashing);
+    rejected = result(co_await invoke(h, io, "project_configure", arguments("app", payload), "sk_member"));
+    denied = co_await rest(h, io, PUT, project, json::write(payload), "sk_member");
+    expect(rejected.isError && denied.status == 409 && json::write(*rejected.structuredContent) == denied.body) << denied.body;
+    expect(denied.body.contains("name_conflict"));
 
     auto method = co_await h.ask(io, GET, "/mcp/config");
     expect(method.status == 405);
@@ -204,11 +212,11 @@ const auto cases = [] {
     "project preset overlays named build fields and replaces arrays before appending CMake arguments"_test = [] {
         auto document = config::parse(R"({"projects":{"app":{
             "presets":{"debug":{"recipe":"cpp-cmake","source_dir":"app","extra_cmake_args":["-DAPP_EXTRA=ON"],"targets":["old"],
-            "overrides":{"build":{"builders":{
+            "overrides":{"builders":{
             "main":{"options":{"configure_options":["-DAPP_MODE=dev"],"targets":["app"]}},
-            "commands":{"adapter":"command","options":{"operations":{"prepare":{"argv":["cmake","-E","true"],"working_dir":"app"}}}}},
-            "tasks":{"prepare":{"builder":"commands","operation":"prepare"},"configure":{"after":["prepare"]}}},
-            "analysis":{"stages":{"debug":{"execution":{"limits":{"timeout_s":45}}}}}}}},
+            "commands":{"adapter":"command","options":{"operations":{"prepare":{"argv":["cmake","-E","true"],"working_dir":"app"}}}},
+            "clice-server":{"limits":{"timeout_s":45}}},
+            "tasks":{"prepare":{"builder":"commands","operation":"prepare"},"configure":{"after":["prepare"]}}}}},
             "env":{"COMMON":"project"}}}})");
         auto& choice = document.projects.at("app").presets->at("debug");
         auto effective = config::resolve(document, "app");
@@ -217,17 +225,21 @@ const auto cases = [] {
         expect(cmake.source_dir == "app");
         expect(cmake.targets == std::vector<std::string>{"app"});
         expect(cmake.configure_options == std::vector<std::string>{"-DAPP_MODE=dev", "-DAPP_EXTRA=ON"});
-        expect(builds::prepare(build, {.operation = "build"}).steps.size() == 3u);
-        expect(effective.analysis.at("main").stages.at("debug").execution.limits.timeout_s == 45u);
+        expect(builds::prepare(build, {.target = "build"}).steps.size() == 3u);
+        expect(effective.analysis.at("debug").stages.at("clice").execution.limits.timeout_s == 45u);
         expect(effective.default_configurations == std::vector<std::string>{"debug"});
         expect(effective.config("debug").env.at("COMMON") == "project");
+        for (const std::string_view name : {"build", "configure", "test"}) {
+            auto named = config::parse(R"({"projects":{"app":{"presets":{")" + std::string{name} + R"(":{"recipe":"cpp-cmake"}}}}})");
+            expect(nothrow([&] { config::resolve(named, "app"); })) << "a configuration may share a name with one of its build tasks";
+        }
         choice.export_compile_commands = false;
         expect(throws<std::invalid_argument>([&] { config::resolve(document, "app"); }));
 
         choice.compilation_database = "compile_commands.json";
         choice.compilation_database_root = "/checkout";
         auto reused = config::resolve(document, "app");
-        auto selected = language::prepare(reused.analysis.at("main").stages.at("debug"), {{"debug", reused.config("debug").build}});
+        auto selected = language::prepare(reused.analysis.at("debug").stages.at("clice"), {{"debug", reused.config("debug").build}});
         expect(selected.build.steps.empty());
         expect(language::pinned_clice_database(selected.server.initialization)->path == "compile_commands.json");
     };

@@ -25,6 +25,8 @@ concept is_tagged = requires(const T& value) {
     typename T::alternatives;
     value.variant();
 };
+template <class T> inline constexpr bool several = false;
+template <class T> inline constexpr bool several<json::some<T>> = true;
 template <class T>
 concept mapping = requires {
     typename T::key_type;
@@ -128,6 +130,7 @@ auto signed_integer(const yyjson_val* item) -> std::optional<std::int64_t> {
 struct dom_input {
     yyjson_val* item;
     auto null() const -> bool;
+    auto is_array() const -> bool { return yyjson_is_arr(item); }
     template <class T> auto scalar() const -> result<T> {
         if constexpr (std::same_as<T, std::string> || std::same_as<T, std::string_view>) {
             if (const auto text = string())
@@ -297,6 +300,7 @@ auto parse_input(std::string_view text) -> result<dom_input> {
 struct value_input {
     const value& item;
     auto null() const -> bool { return std::holds_alternative<std::monostate>(item.data); }
+    auto is_array() const -> bool { return std::holds_alternative<json::array>(item.data); }
     template <class T> auto scalar() const -> result<T> {
         if constexpr (std::same_as<T, std::string> || std::same_as<T, std::string_view>) {
             if (const auto* text = std::get_if<std::string>(&item.data))
@@ -491,14 +495,24 @@ template <class T, class Policy, class Input> auto record(Input input) -> result
 template <class E> inline constexpr auto& names = meta::enum_names<E>;
 template <class E> auto enum_text(E item) -> std::string_view { return meta::name(item); }
 
-template <class T, class Policy, std::size_t I = 0, class Input> auto union_value(Input input) -> result<T> {
-    if constexpr (I == std::variant_size_v<T>) {
-        return json::unexpected("JSON value does not match any alternative");
-    } else {
-        if (auto decoded = decode<std::variant_alternative_t<I, T>, Policy>(input))
-            return T{std::in_place_index<I>, std::move(*decoded)};
-        return union_value<T, Policy, I + 1>(input);
-    }
+// The first alternative that reads; when none does, the error names why each one did not.
+template <class T, class Policy, class Input> auto union_value(Input input) -> result<T> {
+    std::optional<T> chosen;
+    std::string reasons;
+    const auto attempt = [&]<std::size_t I>(std::integral_constant<std::size_t, I>) {
+        auto decoded = decode<std::variant_alternative_t<I, T>, Policy>(input);
+        if (decoded)
+            chosen.emplace(std::in_place_index<I>, std::move(*decoded));
+        else
+            reasons += (reasons.empty() ? "" : "; ") + std::string{decoded.error().what()};
+        return chosen.has_value();
+    };
+    [&]<std::size_t... I>(std::index_sequence<I...>) {
+        (attempt(std::integral_constant<std::size_t, I>{}) || ...);
+    }(std::make_index_sequence<std::variant_size_v<T>>{});
+    if (chosen)
+        return std::move(*chosen);
+    return json::unexpected("JSON value does not match any alternative: " + reasons);
 }
 
 template <class Record, class Policy, class F, std::size_t... I> constexpr void describe_members(F&& visit, std::index_sequence<I...>) {
@@ -584,6 +598,11 @@ template <class T, class Policy, class Input> auto decode(Input input) -> result
         if (const auto decoded = T::from_name(*name))
             return *decoded;
         return json::unexpected("unknown JSON literal " + std::string{*name});
+    } else if constexpr (several<T>) {
+        using item = typename T::element_type;
+        if (input.is_array())
+            return decode<std::vector<item>, Policy>(input).transform([](std::vector<item>&& decoded) { return T{std::move(decoded)}; });
+        return decode<item, Policy>(input).transform([](item&& decoded) { return T{std::move(decoded)}; });
     } else if constexpr (is_tagged<T>) {
         const auto tag = input.at(T::discriminator.view());
         if (!tag)
@@ -790,6 +809,10 @@ template <class Policy, class Sink, class T> auto encode(Sink& sink, const T& it
         if (item)
             return encode<Policy>(sink, *item);
         return sink.scalar(nullptr);
+    } else if constexpr (several<T>) {
+        if (item.size() == 1)
+            return encode<Policy>(sink, item.front());
+        return encode<Policy>(sink, static_cast<const std::vector<typename T::element_type>&>(item));
     } else if constexpr (is_tagged<T>) {
         return item.visit([&](const auto& child) { return encode<Policy>(sink, child); });
     } else if constexpr (variant<T>) {
@@ -920,6 +943,9 @@ template <class T, class Policy> auto describe(definitions& out, bool root) -> j
     } else if constexpr (nullable<T>) {
         using type = bare<decltype(*std::declval<const T&>())>;
         return {{"anyOf", json::array{describe<type, Policy>(out), typed("null")}}};
+    } else if constexpr (several<T>) {
+        using item = typename T::element_type;
+        return {{"anyOf", json::array{describe<item, Policy>(out), describe<std::vector<item>, Policy>(out)}}};
     } else if constexpr (is_tagged<T>) {
         using choices = typename T::alternatives;
         return {{"anyOf", describe_tuple<choices, Policy>(out, std::make_index_sequence<std::tuple_size_v<choices>>{})}};

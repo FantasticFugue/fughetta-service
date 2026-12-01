@@ -674,7 +674,7 @@ auto published_calls(tools::services& services, mcp::notifier& note, const world
     for (const auto& [name, entry] : settings.configs)
         builds.emplace(name, entry.build);
     const auto& profile = settings.analysis.at(configuration);
-    const auto graph = language::expand(profile, builds, {}, settings.analysis_defaults);
+    const auto graph = language::expand(profile, builds);
     const auto environment = tools::language_query::environment_of(profile, builds, graph);
     const auto publish = [&](std::string source, std::string operation, std::string visibility, bool publish_partial) -> coroutine::task<std::string> {
         const auto saved =
@@ -815,9 +815,11 @@ static constexpr auto cases = [] {
         configuration.limits.wait_seconds = 1;
         auto& project = configuration.projects["app"];
         project.ignore = {".git"};
-        project.build_configurations["Dev"] = fixture::cmake("build/dev", "cc");
-        project.build_configurations["print"] =
-            fixture::commands({"python", "-c", "import sys; from pathlib import Path; sys.stdout.buffer.write(Path('src/message.txt').read_bytes())"});
+        project.configurations["Dev"] = fixture::graph(fixture::cmake("build/dev", "cc"));
+        project.configurations["print"] = fixture::graph(
+            fixture::commands({"python", "-c", "import sys; from pathlib import Path; sys.stdout.buffer.write(Path('src/message.txt').read_bytes())"}));
+        auto& print = project.configurations.at("print");
+        print.tasks["show"] = print.tasks.at("build");
         project.default_configurations = {"print"};
         configuration.projects["tiny"] = {};
         configuration.projects["surface"] = {};
@@ -827,7 +829,7 @@ static constexpr auto cases = [] {
             {"python", "-I", "runtime.py", "harvest", "sample", "--function", "convert", "--test-module", "suite", "--output", "observed.json"});
         fixture::options<"command">(observed.builders.at("main")).operations.at("test").outputs["observations"] = {.type = "python-runtime",
                                                                                                                    .path = "observed.json"};
-        configuration.projects["observe"].build_configurations["python"] = std::move(observed);
+        configuration.projects["observe"].configurations["python"] = fixture::graph(std::move(observed));
         configuration.projects["observe"].default_configurations = {"python"};
         config::validate(configuration);
         config::slots config{1, std::make_shared<const config::document>(std::move(configuration))};
@@ -917,6 +919,8 @@ static constexpr auto cases = [] {
                 auto first = co_await tools::operation_call::run(services, {}, {.project = "app", .operation = "build"}, note, tester);
                 expect(first.ok && first.results.at(0).steps.at(0).output == "hello source\n") << config::write(first);
                 expect(first.results.at(0).bytes_sent == 13u && first.worldline == "main");
+                auto task = co_await tools::operation_call::run(services, {}, {.project = "app", .operation = "show"}, note, tester);
+                expect(task.ok && task.results.at(0).steps.at(0).output == "hello source\n") << "a task runs as a target" << config::write(task);
                 auto cached = co_await tools::operation_call::run(services, {}, {.project = "app", .operation = "build"}, note, tester);
                 expect(cached.ok && cached.results.at(0).steps.at(0).output == "hello source\n" && cached.results.at(0).bytes_sent == 13u)
                     << "an equal build "
@@ -968,7 +972,7 @@ static constexpr auto cases = [] {
                 expect(!multipart.ok && multipart.results.at(0).bytes_sent == (9u << 20));
                 co_await fixture::remove_file(services, {.project = "app", .path = "big.bin", .operation_id = "remove-9"}, note, tester);
                 auto history = co_await registry.with_ledger(0, [](usage::ledger& ledger, const auto&) { return ledger.builds("app", 20); });
-                expect(history.size() == 4u && std::filesystem::exists(tmp.dir / "state/.source-usage/"
+                expect(history.size() == 5u && std::filesystem::exists(tmp.dir / "state/.source-usage/"
                                                                                  "events.jsonl"))
                     << "builds equal to "
                        "earlier ones ran "
@@ -1196,11 +1200,8 @@ static constexpr auto cases = [] {
                                              .build_configuration = "Analysis",
                                              .inputs = {{"compilation_"
                                                          "database",
-                                                         {language::build_input{"Analysi"
-                                                                                "s",
-                                                                                "db",
-                                                                                "d"
-                                                                                "b"}}}}};
+                                                         {language::build_input{"db", "d"
+                                                                                      "b"}}}}};
                     builds::configuration analysis_build;
                     builds::config<"command"> command;
                     command.operations["prepare"] = {.argv = {"python", "-c",
@@ -1224,16 +1225,15 @@ static constexpr auto cases = [] {
                     analysis_build.builders["main"] = builds::with<"command">{.options = command};
                     analysis_build.tasks["db"] = {.builder = "main", .operation = "prepare"};
                     analysis_build.operations["prepare"] = {.tasks = {"db"}};
-                    analysis_build.outputs["db"] = {.task = "db", .output = "db"};
-                    with_analysis.projects.at("app").build_configurations["Analysis"] = analysis_build;
+                    analysis_build.outputs["database"] = {.task = "db", .output = "db"};
                     // A server that exits at
                     // once: the survey fails,
                     // the preparation does
                     // not.
-                    with_analysis.projects.at("app").analysis["Db"] = fixture::profile(analysis);
+                    with_analysis.projects.at("app").configurations["Analysis"] = fixture::graph(analysis_build, analysis);
                     config.set(0, std::make_shared<const config::document>(std::move(with_analysis)));
                     language::request ask{.config = analysis, .builds = {{"Analysis", analysis_build}}};
-                    auto first = co_await tools::prepare(services, {}, "app", "Db", "main", "", std::vector{ask}, {"main"}, tester);
+                    auto first = co_await tools::prepare(services, {}, "app", "Analysis", "main", "", std::vector{ask}, {"main"}, tester);
                     expect(first.status == "prepared" && first.worker == "source-test-"
                                                                          "worker")
                         << config::write(first);
@@ -1244,17 +1244,11 @@ static constexpr auto cases = [] {
                     auto slow = analysis;
                     auto slow_build = analysis_build;
                     slow.build_configuration = "Slow";
-                    std::get<language::build_input>(slow.inputs
-                                                        .at("compilation_"
-                                                            "database")
-                                                        .front())
-                        .configuration = "Slow";
                     fixture::options<"command">(slow_build.builders["main"]).operations["prepare"].argv = {"python", "-c",
                                                                                                            "import time; "
                                                                                                            "time.sleep(5)"};
                     auto with_slow = *config.current(0);
-                    with_slow.projects.at("app").analysis["Slow"] = fixture::profile(slow);
-                    with_slow.projects.at("app").build_configurations["Slow"] = slow_build;
+                    with_slow.projects.at("app").configurations["Slow"] = fixture::graph(slow_build, slow);
                     config.set(0, std::make_shared<const config::document>(std::move(with_slow)));
                     language::request cancelling{.config = slow, .builds = {{"Slow", slow_build}}};
                     auto cancelled = co_await coroutine::deadline(
@@ -1266,11 +1260,6 @@ static constexpr auto cases = [] {
                     auto mutating = analysis;
                     auto mutating_build = analysis_build;
                     mutating.build_configuration = "Rewrite";
-                    std::get<language::build_input>(mutating.inputs
-                                                        .at("compilation_"
-                                                            "database")
-                                                        .front())
-                        .configuration = "Rewrite";
                     builds::config<"command"> rewrite;
                     rewrite.operations["prepare"] = {.argv = {"python", "-c",
                                                               "import json; "
@@ -1296,8 +1285,7 @@ static constexpr auto cases = [] {
                                                                    "json"}}}};
                     mutating_build.builders["main"] = builds::with<"command">{.options = rewrite};
                     auto with_mutation = *config.current(0);
-                    with_mutation.projects.at("app").analysis["Rewrite"] = fixture::profile(mutating);
-                    with_mutation.projects.at("app").build_configurations["Rewrite"] = mutating_build;
+                    with_mutation.projects.at("app").configurations["Rewrite"] = fixture::graph(mutating_build, mutating);
                     config.set(0, std::make_shared<const config::document>(std::move(with_mutation)));
                     language::request rewriting{.config = mutating, .builds = {{"Rewrite", mutating_build}}};
                     auto refused = co_await tools::prepare(services, {}, "app", "Rewrite", "main", "", std::vector{rewriting}, {"main"}, tester);
@@ -1316,11 +1304,6 @@ static constexpr auto cases = [] {
                     auto query_config = analysis;
                     auto query_build = analysis_build;
                     query_config.build_configuration = "Query";
-                    std::get<language::build_input>(query_config.inputs
-                                                        .at("compilation_"
-                                                            "database")
-                                                        .front())
-                        .configuration = "Query";
                     query_config.server = fixture::clice("python");
                     const std::string language_server =
                         R"python(import json, sys
@@ -1412,10 +1395,8 @@ while True:
                                                                                                               "print('warm "
                                                                                                               "build tree')"}};
                     query_build.tasks["build"] = {.builder = "main", .operation = "build"};
-                    query_build.operations["build"] = {.tasks = {"build"}};
                     auto with_query = *config.current(0);
-                    with_query.projects.at("app").analysis["Query"] = fixture::profile(query_config);
-                    with_query.projects.at("app").build_configurations["Query"] = query_build;
+                    with_query.projects.at("app").configurations["Query"] = fixture::graph(query_build, query_config);
                     config.set(0, std::make_shared<const config::document>(std::move(with_query)));
                     const auto cold =
                         co_await tools::language_query::query(services,
@@ -1514,7 +1495,7 @@ while True:
                     expect(warm.ok && warm.results.front().steps.front().output.contains("warm build "
                                                                                          "tree"));
                     auto changed_environment = *config.current(0);
-                    changed_environment.projects.at("app").build_configurations.at("Query").env["ANALYSIS_ENV"] = "changed";
+                    changed_environment.projects.at("app").configurations.at("Query").env["ANALYSIS_ENV"] = "changed";
                     config.set(0, std::make_shared<const config::document>(std::move(changed_environment)));
                     auto refreshed = co_await tools::language_query::prepare_view(services, {},
                                                                                   {.project = "app",
@@ -1623,7 +1604,7 @@ while True:
                     auto allowed = config.current(0);
                     auto denied = *allowed;
                     denied.limits.builds_per_hour = 0;
-                    denied.projects.at("app").build_configurations.at("Query").env["ANALYSIS_ENV"] = "quota probe";
+                    denied.projects.at("app").configurations.at("Query").env["ANALYSIS_ENV"] = "quota probe";
                     config.set(0, std::make_shared<const config::document>(std::move(denied)));
                     bool limited = false;
                     try {
@@ -1653,7 +1634,8 @@ while True:
                     with_batches.limits.search_max_matches = 1;
                     auto batched = query_config;
                     batched.execution.budget.units = 1;
-                    with_batches.projects.at("app").analysis["Batched"] = fixture::profile(std::move(batched));
+                    batched.build_configuration = "Batched";
+                    with_batches.projects.at("app").configurations["Batched"] = fixture::graph(query_build, std::move(batched));
                     config.set(0, std::make_shared<const config::document>(std::move(with_batches)));
                     tools::operation_call::input batch{.project = "app",
                                                        .operation = "prepare_analysis",

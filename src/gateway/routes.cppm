@@ -1021,6 +1021,8 @@ template <class... Endpoints> struct routes {
         } catch (const usage::quota_exceeded& e) {
             status = 429;
             why = e.what();
+        } catch (const builds::name_conflict& e) {
+            out.emplace(coded_reply(coded_error{http::status{409}, "name_conflict", e.what()}));
         } catch (const std::invalid_argument& e) {
             status = 400;
             why = e.what();

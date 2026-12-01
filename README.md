@@ -83,8 +83,6 @@ output. Save raw recordings in the build directory. The `candidate <output>`
 mode writes a candidate trace and its diff. Source properties take a seed count
 and optional starting seed, or a saved counterexample JSON file.
 
-The opt-in `FUGHETTA_ENABLE_SOAK` Release tests write per-round samples to
-`build/release/soak-close.jsonl` and `build/release/soak-idle.jsonl`.
 `FUGHETTA_ENABLE_FUZZING` builds `fuzz-mcp`, `fuzz-event`, and `fuzz-causal`
 with Clang. Their seed inputs are in `tests/fuzz/corpus`.
 

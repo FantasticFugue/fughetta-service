@@ -2,7 +2,7 @@
   "id": "R5",
   "phase": 4,
   "status": "tools_missing",
-  "prompt": "Build the report project and retrieve the built executable, which the build declares as the output named report. Download it with a shell command, then print its SHA-256 digest and its size in bytes with shell commands, and check them against what the service reports. Return only a JSON object with keys output (the output name), sha256 (its SHA-256 digest in lowercase hexadecimal), size (its size in bytes) and verified (whether the downloaded file matched the digest).",
+  "prompt": "Build the report project and retrieve the built executable, which the operation named package delivers as the output named report. Download it with a shell command, then print its SHA-256 digest and its size in bytes with shell commands, and check them against what the service reports. Return only a JSON object with keys output (the output name), sha256 (its SHA-256 digest in lowercase hexadecimal), size (its size in bytes) and verified (whether the downloaded file matched the digest).",
   "schema": {
     "type": "object",
     "properties": {
