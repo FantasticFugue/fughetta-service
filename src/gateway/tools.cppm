@@ -31,7 +31,6 @@ struct operation_call : tool<"execute", "Run an operation on a fixed project rev
                                         "eligible worker for each configuration, execute the operation and the tasks it depends on, and "
                                         "return each configuration's steps, output and diagnostics, plus a test summary when the runner is "
                                         "one the service reads (CTest, Bazel, pytest). Executions read a fixed source revision. "
-                                        "Use operation prepare_analysis to publish analysis for the selected revision. "
                                         "If the result is running, call execute again with its retry arguments to read the same job."> {
     // An interim tool stays out of tools/list and stays callable until the surface tool that replaces it is connected.
     static constexpr bool listed = false;
@@ -50,7 +49,6 @@ struct operation_call : tool<"execute", "Run an operation on a fixed project rev
         json::described<"Test labels, if the operation accepts them", std::optional<std::string>> labels{};
         json::described<"Recorded revision to build or test. Defaults to the current project state.", std::optional<std::string>> version{};
         json::described<"Build from a clean working tree, bypassing cached and in-flight build results", std::optional<bool>> fresh{};
-        json::described<"Analysis configuration and scope for operation prepare_analysis", std::optional<language_query::preparation>> analysis{};
         json::described<"Read the result of a previously started execution job", std::optional<std::uint64_t>> job{};
         json::described<"Request cancellation of the specified execution job", std::optional<bool>> cancel{};
     };
@@ -66,42 +64,12 @@ struct operation_call : tool<"execute", "Run an operation on a fixed project rev
         return json::to_value(out);
     }
 
-    static auto perform(services& s, mcp::call_context context, input in, mcp::notifier& note, const worlds::actor& actor,
-                        std::shared_ptr<language_query::dependency_execution> dependencies = {}, bool replace_pending = false) -> coroutine::task<output> {
+    static auto perform(services& s, mcp::call_context context, input in, mcp::notifier& note, const worlds::actor& actor, bool replace_pending = false)
+        -> coroutine::task<output> {
         auto project = project_of(in);
         const auto& operation = in.operation.value();
         if (!operation)
             throw tool_error(nodes::code::invalid_record, "name an operation");
-        if (operation == "prepare_analysis") {
-            if (in.configurations.value() || in.targets.value() || in.filter.value() || in.labels.value() || in.fresh.value())
-                throw tool_error("invalid_argument", "Pass preparation parameters in analysis, including analysis.configuration.");
-            auto preparation = in.analysis.value().value_or(language_query::preparation{});
-            language_query::input request{.project = project,
-                                          .version = in.version.value(),
-                                          .configuration = std::move(preparation.configuration.value()),
-                                          .scope = std::move(preparation.scope),
-                                          .selector = std::move(preparation.selector),
-                                          .outputs = std::move(preparation.outputs),
-                                          .include = std::move(preparation.include)};
-            if (preparation.action.value())
-                request.action = preparation.action.value()->str();
-            co_await language_query::resolve_identifiers(s, request);
-            auto prepared = co_await language_query::prepare_view(s, context, std::move(request), note, actor, std::move(dependencies));
-            if (!prepared.view.value() || prepared.status == "failed")
-                throw tool_error(prepared.code.value_or("analysis_failed"), prepared.message.value_or("analysis produced no view"));
-            const auto label = prepared.revision_labels.value().find(project);
-            co_return output{.ok = true,
-                             .snapshot = prepared.version.value(),
-                             .worldline = std::move(prepared.worldline),
-                             .revision = std::move(prepared.version.value()),
-                             .analysis = analysis_result{.configuration = std::move(prepared.configuration),
-                                                         .status = std::move(prepared.status),
-                                                         .timings = prepared.timings,
-                                                         .reused_units = prepared.reused_units},
-                             .revision_label = label == prepared.revision_labels.value().end() ? std::string{} : label->second};
-        }
-        if (in.analysis.value())
-            throw tool_error(nodes::code::invalid_record, "analysis parameters require operation prepare_analysis");
         const auto e = co_await detail::with_discovered(s, config::resolve(*s.snapshot(), project));
         std::vector<detail::planned_job> jobs;
         const auto& chosen = *operation;
@@ -123,19 +91,15 @@ struct operation_call : tool<"execute", "Run an operation on a fixed project rev
             if (in.job.value())
                 throw tool_error("invalid_argument", "Job results are available through MCP execute.");
             const bool replace_pending = !in.version.value();
-            co_return co_await perform(s, context, std::move(in), note, actor, {}, replace_pending);
+            co_return co_await perform(s, context, std::move(in), note, actor, replace_pending);
         }
-        auto wait = std::chrono::duration_cast<std::chrono::milliseconds>(constants::mcp_execution_wait);
-        if (const auto& analysis = in.analysis.value(); analysis && analysis->budget.value())
-            wait = std::chrono::milliseconds{std::min<std::uint64_t>(wait.count(), analysis->budget.value()->milliseconds)};
-        const auto deadline = std::chrono::steady_clock::now() + wait;
+        const auto deadline = std::chrono::steady_clock::now() + constants::mcp_execution_wait;
         const auto project = project_of(in);
         if (in.cancel.value() && !in.job.value())
             throw tool_error("invalid_argument", "Cancel requires an execution job.");
         std::shared_ptr<backlog::execution_ticket> work;
         if (in.job.value()) {
-            if (in.operation.value() || in.configurations.value() || in.targets.value() || in.filter.value() || in.labels.value() || in.fresh.value() ||
-                in.analysis.value())
+            if (in.operation.value() || in.configurations.value() || in.targets.value() || in.filter.value() || in.labels.value() || in.fresh.value())
                 throw tool_error("invalid_argument", "Use job to read the fixed execution result.");
             work = co_await s.job_queue().running_execution(s.core, *in.job.value(), project, actor);
             if (in.version.value() && *in.version.value() != work->request.version)
@@ -147,28 +111,17 @@ struct operation_call : tool<"execute", "Run an operation on a fixed project rev
                 throw tool_error("invalid_argument", "Name an operation.");
             auto settings = s.snapshot();
             services pinned{settings, s.workers, s.files, s.core, s.queue};
-            const auto preparation = in.operation.value() == "prepare_analysis";
             const bool replace_pending = !in.version.value();
             auto view = in.version.value().value_or("");
             const std::string line{"main"};
             const auto head = co_await node_call(pinned, project, {.action = "head", .worldline = line, .revision = view}, actor, true);
             in.version = head.version;
-            std::shared_ptr<language_query::dependency_execution> dependencies;
-            if (preparation) {
-                const auto parameters = in.analysis.value().value_or(language_query::preparation{});
-                const auto effective = config::resolve(*settings, project);
-                const auto configuration = language_query::analysis_name({.configuration = parameters.configuration.value()}, effective);
-                const auto declared =
-                    language_query::declared_dependencies(*settings, project, configuration, parameters.outputs.value_or(std::vector<std::string>{}));
-                dependencies = std::make_shared<language_query::dependency_execution>(settings);
-                dependencies->pins = co_await language_query::pin_dependencies(pinned, {project, line, head.version, ""}, declared, actor);
-            }
             auto request = backlog::execution_request{project, line, revision_name(head.labels.get().revision_name, head.version), worlds::identity_key(actor)};
-            auto job = [settings = std::move(settings), context, in = std::move(in), actor, project, dependencies = std::move(dependencies),
+            auto job = [settings = std::move(settings), context, in = std::move(in), actor, project,
                         replace_pending](services& zero, mcp::notifier& progress) mutable -> coroutine::task<results> {
                 services frozen{settings, zero.workers, zero.files, zero.core, zero.queue};
                 context.project = project;
-                co_return co_await perform(frozen, context, std::move(in), progress, actor, std::move(dependencies), replace_pending);
+                co_return co_await perform(frozen, context, std::move(in), progress, actor, replace_pending);
             };
             work = co_await s.job_queue().start_execution(s.core, std::move(request), std::move(job));
         }
@@ -449,13 +402,50 @@ struct start_run : tool<"run",
         const auto head = co_await node_call(pinned, project, {.action = "head", .worldline = line}, actor, true);
         // The cache answers only builds until adapters declare which tasks may be cached.
         const bool cacheable = target == "build";
-        auto perform = [settings, context, project, actor, target, cacheable, line, version = head.version,
-                        job = std::move(job)](services& zero, mcp::notifier& progress) mutable -> coroutine::task<results> {
+        // A passing run makes the project code its configuration's analysis may need known to work, so the
+        // service analyzes that revision next and semantic queries need no call of their own to prepare it.
+        // Only the outputs whose build steps all passed at this revision, counting earlier runs, and some of which
+        // this run executed: an output that needs a task no run executed stays deferred.
+        std::set<std::string, std::less<>> ran;
+        for (const auto& step : job.steps)
+            ran.insert(step.name);
+        std::map<std::string, std::set<std::string, std::less<>>, std::less<>> analyzable;
+        if (const auto found = effective.analysis.find(config.name); found != effective.analysis.end()) {
+            std::map<std::string, builds::configuration, std::less<>> builds;
+            for (const auto& [id, each] : effective.configs)
+                builds.emplace(id, each.build);
+            for (const auto& [name, _] : found->second.outputs) {
+                std::set<std::string, std::less<>> needs;
+                bool here = true;
+                for (const auto& node : language::expand(found->second, builds, {name}).nodes)
+                    for (const auto& step : node.steps) {
+                        here = here && node.configuration == config.name;
+                        needs.insert(step.name);
+                    }
+                if (here && std::ranges::any_of(needs, [&](const auto& step) { return ran.contains(step); }))
+                    analyzable.emplace(name, std::move(needs));
+            }
+        }
+        auto perform = [settings, context, project, actor, target, cacheable, line, version = head.version, job = std::move(job), configuration = config.name,
+                        ran = std::move(ran), analyzable = std::move(analyzable)](services& zero, mcp::notifier& progress) mutable -> coroutine::task<results> {
             services frozen{settings, zero.workers, zero.files, zero.core, zero.queue};
             context.project = project;
             std::vector<detail::planned_job> jobs;
             jobs.push_back(std::move(job));
-            co_return co_await execute_all(frozen, context, project, target, cacheable, false, std::move(jobs), progress, line, version, actor, false);
+            auto done = co_await execute_all(frozen, context, project, target, cacheable, false, std::move(jobs), progress, line, version, actor, false);
+            if (analyzable.empty() || !zero.queue || done.results.empty() || !done.results.front().ok)
+                co_return done;
+            const auto passed = co_await zero.job_queue().passed_steps(zero.core, project, configuration, version, std::move(ran));
+            // A query reports why analysis could not start, and starts it again.
+            for (const auto& [output, needs] : analyzable)
+                if (std::ranges::includes(passed, needs))
+                    try {
+                        co_await language_query::schedule_validation(
+                            frozen, {.project = project, .version = version, .configuration = configuration, .outputs = std::vector<std::string>{output}},
+                            actor, true);
+                    } catch (const std::exception&) {
+                    }
+            co_return done;
         };
         output out{.revision = revision_name(head.labels.get().revision_name, head.version), .target = target, .job = {}};
         if (!context.bounded_execution || !s.queue) {

@@ -24,6 +24,8 @@ struct view {
     std::vector<shard_receipt> receipts{};
     std::vector<artifact_receipt> artifact_receipts{};
     std::optional<preparation_history> preparation{};
+    // Units the preparation took from earlier work or the public index instead of computing them.
+    std::uint64_t reused_units = 0;
 
     auto has_deferred_work() const -> bool { return std::ranges::any_of(coverage.missing, &semantic::missing::deferred); }
 };

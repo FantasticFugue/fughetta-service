@@ -64,18 +64,6 @@ struct language_query {
         std::optional<bool> export_all{};
         std::optional<overview::bounds> range{};
     };
-    struct wait_budget {
-        std::uint64_t milliseconds;
-    };
-    struct preparation {
-        json::described<"Maximum milliseconds before returning the running job", std::optional<wait_budget>> budget{};
-        json::described<"Analysis configuration; omit to use the project default", std::optional<std::string>> configuration{};
-        std::optional<std::vector<std::string>> outputs{};
-        std::optional<scope_filter> scope{};
-        json::described<"Fact projection to prepare; omit to prepare all of the selected providers' facts", std::optional<semantic::query_action>> action{};
-        std::optional<semantic::selection> selector{};
-        std::optional<std::vector<std::string>> include{};
-    };
     struct source_comparison {
         std::string from, to;
     };
@@ -454,6 +442,7 @@ struct language_query {
             co_await locate_comparison(s, project, *out.comparison, declarations, actor);
         }
         out.revision_names = std::move(revisions);
+        out.reused_units = description.reused_units;
         if (in.execution_receipts.value().value_or(false)) {
             out.shard_receipts = std::move(description.receipts);
             out.artifact_receipts = std::move(description.artifact_receipts);
@@ -797,7 +786,9 @@ struct language_query {
         return true;
     }
 
-    static auto schedule_validation(services& s, input request, const worlds::actor& actor) -> coroutine::task<std::shared_ptr<backlog::execution_ticket>>;
+    // Analysis started by a query never runs project code; a run that passed allows it.
+    static auto schedule_validation(services& s, input request, const worlds::actor& actor, bool allow_project_code = false)
+        -> coroutine::task<std::shared_ptr<backlog::execution_ticket>>;
 
     static auto query_revision(services& s, const std::string& project, input in, const worlds::actor& actor) -> coroutine::task<output> {
         const auto action = in.action.value().value_or(semantic::tool_action::make<"diagnostics">());
@@ -1008,8 +999,15 @@ struct language_query {
         const bool missing = std::ranges::any_of(out.coverage.missing, [](const auto& range) { return range.phase == "analysis"; });
         if (!s.queue || !out.version || out.status != "partial" || (out.code != "analysis_pending" && !missing))
             co_return out;
+        const auto state = co_await s.job_queue().validations(s.core, project, *out.version, worlds::identity_key(actor));
+        if (state.running) {
+            out.code = "analysis_in_progress";
+            out.message = "Analysis is in progress.";
+            co_return out;
+        }
         auto job = co_await schedule_validation(
-            s, {.project = project, .version = out.version, .configuration = out.configuration, .scope = in.scope, .outputs = in.outputs}, actor);
+            s, {.project = project, .version = out.version, .configuration = out.configuration, .scope = in.scope, .outputs = in.outputs}, actor,
+            state.project_code);
         if (job && !job->done()) {
             out.code = "analysis_in_progress";
             out.message = "Analysis is in progress.";
@@ -1262,6 +1260,7 @@ struct language_query {
         if (action.is<"definitions">() || action.is<"references">())
             selected_view.coverage.requested.selector = query.selector;
         selected_view.preparation = std::move(prepared.preparation.value());
+        selected_view.reused_units = prepared.reused_units;
         profile.outputs = graph.outputs;
         std::erase_if(profile.stages, [&](const auto& entry) { return !std::ranges::contains(graph.stages, entry.first); });
         std::set<std::string, std::less<>> used_builds;
@@ -1330,18 +1329,19 @@ struct language_query {
         auto queried = co_await read_view(s, project, published, fixed, actor, declarations);
         queried.timings = prepared.timings;
         queried.analyzed = true;
-        queried.reused_units = prepared.reused_units;
         if (deferred && queried.status == "complete")
             queried.status = "partial";
         co_return queried;
     }
 };
 
-auto language_query::schedule_validation(services& s, input in, const worlds::actor& actor) -> coroutine::task<std::shared_ptr<backlog::execution_ticket>> {
+auto language_query::schedule_validation(services& s, input in, const worlds::actor& actor, bool allow_project_code)
+    -> coroutine::task<std::shared_ptr<backlog::execution_ticket>> {
     const auto project = project_of(in);
     const auto configuration = in.configuration.value().value();
     const auto revision = in.version.value().value();
     auto request = backlog::execution_request{project, "main", revision, worlds::identity_key(actor)};
+    request.project_code = allow_project_code;
     auto settings = s.snapshot();
     // A settings write bumps the counter and a dependency write moves its head; either makes an earlier job stale.
     const auto declared = declared_dependencies(*settings, project, configuration, in.outputs.value_or(std::vector<std::string>{}));
@@ -1349,12 +1349,12 @@ auto language_query::schedule_validation(services& s, input in, const worlds::ac
     for (const auto& [name, pinned] : co_await pin_dependencies(s, {project, "main", revision, ""}, declared, actor))
         if (name != project)
             dependency_heads.push_back(name + "@" + pinned.version);
-    auto key = json::write(std::tie(configuration, in.scope, in.outputs, settings->revisions.counter, dependency_heads));
-    auto run = [settings = std::move(settings), in = std::move(in), configuration, revision,
-                actor](services& zero, mcp::notifier& progress) mutable -> coroutine::task<results> {
+    auto key = json::write(std::tie(configuration, in.scope, in.outputs, settings->revisions.counter, dependency_heads, allow_project_code));
+    auto run = [settings = std::move(settings), in = std::move(in), configuration, revision, actor,
+                allow_project_code](services& zero, mcp::notifier& progress) mutable -> coroutine::task<results> {
         services frozen{settings, zero.workers, zero.files, zero.core, zero.queue};
         auto dependencies = std::make_shared<dependency_execution>(settings);
-        dependencies->allow_project_code = false;
+        dependencies->allow_project_code = allow_project_code;
         auto analyzed = co_await prepare_view(frozen, {}, std::move(in), progress, actor, std::move(dependencies));
         co_return results{
             .ok = analyzed.status != "failed",

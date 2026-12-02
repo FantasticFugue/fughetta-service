@@ -67,10 +67,7 @@ static constexpr auto cases = [] {
                 expect((cold.code == "analysis_pending" || cold.code == "analysis_in_progress") && cold.version == first.version && !cold.view.value());
                 bool failed = false;
                 try {
-                    co_await tools::operation_call::run(
-                        services, {},
-                        {.project = "app", .operation = "prepare_analysis", .analysis = tools::language_query::preparation{.configuration = "native"}}, note,
-                        tester);
+                    co_await tools::language_query::prepare_view(services, {}, {.project = "app", .configuration = "native"}, note, tester);
                 } catch (const tools::tool_error& error) {
                     failed = error.code == "no_worker";
                 }

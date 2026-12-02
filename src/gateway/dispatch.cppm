@@ -172,6 +172,8 @@ public:
         std::string project, worldline, version, actor;
         // The handle that started it and what it runs, for the surface tools that follow it.
         std::string handle{}, target{};
+        // An analysis that may run project code, as one started by a passing run.
+        bool project_code = false;
     };
     struct validation_request {
         std::string configuration;
@@ -219,6 +221,17 @@ public:
         -> coroutine::task<std::shared_ptr<execution_ticket>>;
     // The unfinished execution jobs a handle started in a project, oldest first.
     auto executions_of(std::size_t here, std::string project, std::string handle) -> coroutine::task<std::vector<std::shared_ptr<execution_ticket>>>;
+    struct validation_state {
+        // An analysis of this revision is running for the caller, whatever its configuration or scope.
+        bool running = false;
+        // An analysis that ran project code at this revision passed: later analyses of it may run project code too.
+        bool project_code = false;
+    };
+    auto validations(std::size_t here, std::string project, std::string version, std::string actor) -> coroutine::task<validation_state>;
+    // Adds the steps a passing run executed at `version` of a configuration and returns every step passed there so
+    // far; steps passed at an earlier revision are forgotten.
+    auto passed_steps(std::size_t here, std::string project, std::string configuration, std::string version, std::set<std::string, std::less<>> steps)
+        -> coroutine::task<std::set<std::string, std::less<>>>;
     struct activity {
         std::size_t queued = 0, running = 0;
     };
@@ -285,6 +298,8 @@ private:
     std::deque<std::uint64_t> completed_executions_;
     using validation_key = std::tuple<std::string, std::string, std::string, std::string>;
     std::map<validation_key, std::weak_ptr<execution_ticket>> validations_;
+    // By project and configuration: the revision and the steps passing runs executed there.
+    std::map<std::pair<std::string, std::string>, std::pair<std::string, std::set<std::string, std::less<>>>> passed_;
     std::size_t executing_ = 0;
 };
 

@@ -1554,20 +1554,15 @@ while True:
                                                                  "c" &&
                                    found.front().position->line == 1u && found.front().position->column == 5u && found.front().position->end_column == 10u);
                     }
-                    const auto prepared = co_await tools::operation_call::run(services, {},
-                                                                              {.project = "app",
-                                                                               .operation = "prepare_"
-                                                                                            "analysis",
-                                                                               .version = cold.version,
-                                                                               .analysis = tools::language_query::preparation{.configuration = "Query"}},
-                                                                              note, tester);
+                    auto prepared = co_await tools::language_query::prepare_view(
+                        services, {}, {.project = "app", .version = cold.version, .configuration = "Query"}, note, tester);
                     const tools::language_query::input fixed_source{.project = "app",
-                                                                    .version = prepared.revision,
+                                                                    .version = prepared.version,
                                                                     .configuration = "Query",
                                                                     .action = std::string{"symbol"
                                                                                           "s"}};
                     const auto fixed = co_await tools::language_query::query(services, fixed_source, tester);
-                    expect(prepared.ok && prepared.revision == cold.version && fixed.items.size() == 1u && !fixed.analyzed);
+                    expect(prepared.status == "complete" && prepared.version == cold.version && fixed.items.size() == 1u && !fixed.analyzed);
                     co_await registry.with_semantic(0, [view = *extended.view.value()](semantic::store& store) { store.make_current(view); });
                     const auto retained = co_await tools::language_query::query(services, fixed_source, tester);
                     expect(retained.view.value() && retained.environment == fixed.environment && retained.items.size() == 1u && !retained.analyzed);
@@ -1589,7 +1584,7 @@ while True:
                                                                           .new_string = "int probe(void)"},
                                                                          note, tester);
                     const auto locked = co_await tools::language_query::query(services, diagnostic_query, tester);
-                    expect(locked.version == prepared.revision && !before_lock.diagnostics.empty() &&
+                    expect(locked.version == prepared.version && !before_lock.diagnostics.empty() &&
                            locked.diagnostics.size() == before_lock.diagnostics.size() &&
                            std::ranges::equal(before_lock.diagnostics, locked.diagnostics, {}, &semantic::records::diagnostic::message,
                                               &semantic::records::diagnostic::message) &&
@@ -1598,7 +1593,7 @@ while True:
                                                    return diagnostic.location.lock && diagnostic.location.lock->session == handle &&
                                                           diagnostic.location.lock->path == "analysis.c";
                                                }))
-                        << json::write(std::tie(held, before_lock.diagnostics, locked.diagnostics, locked.version, prepared.revision));
+                        << json::write(std::tie(held, before_lock.diagnostics, locked.diagnostics, locked.version, prepared.version));
                     co_await services.files.node(services.core, "app", {.action = "session_close", .session = handle, .end_reason = "completed"}, tester,
                                                  false);
                     auto allowed = config.current(0);
@@ -1637,37 +1632,23 @@ while True:
                     batched.build_configuration = "Batched";
                     with_batches.projects.at("app").configurations["Batched"] = fixture::graph(query_build, std::move(batched));
                     config.set(0, std::make_shared<const config::document>(std::move(with_batches)));
-                    tools::operation_call::input batch{.project = "app",
-                                                       .operation = "prepare_analysis",
-                                                       .analysis = tools::language_query::preparation{.configuration = "Batched",
-                                                                                                      .action = semantic::query_action::make<"symbo"
-                                                                                                                                             "l"
-                                                                                                                                             "s">()}};
-                    batch.analysis.value()->budget = tools::language_query::wait_budget{0};
-                    const auto waiting = co_await tools::operation_call::run(services, {.bounded_execution = true}, batch, note, tester);
-                    test::require(waiting.status == "running" && waiting.retry, "analysis should "
-                                                                                "return a job at the "
-                                                                                "requested wait "
-                                                                                "deadline");
-                    auto follow = *waiting.retry;
-                    auto follow_input = json::from_value<tools::operation_call::input>(follow).value();
-                    follow_input.project = std::string{"app"};
-                    const auto partial = co_await tools::operation_call::run(services, {.bounded_execution = true}, std::move(follow_input), note, tester);
-                    expect(fatal(partial.analysis && partial.analysis->status == "partial")) << json::write(partial);
-                    batch.version = partial.revision_label.value();
-                    const auto complete = co_await tools::operation_call::run(services, {}, batch, note, tester);
-                    const auto repeated = co_await tools::operation_call::run(services, {}, batch, note, tester);
-                    const auto declarations = co_await tools::language_query::query(services,
-                                                                                    {.project = "app",
-                                                                                     .version = batch.version.value(),
-                                                                                     .configuration = "Batched",
-                                                                                     .action = std::string{"symb"
-                                                                                                           "ol"
-                                                                                                           "s"}},
-                                                                                    tester);
-                    expect(complete.analysis && complete.analysis->status == "complete" && complete.analysis->reused_units > 0 && repeated.analysis &&
-                           repeated.analysis->status == "complete" && complete.revision == partial.revision && repeated.revision == complete.revision &&
-                           declarations.items.size() == 2u && std::ranges::contains(declarations.items, "probe", &semantic::item::name) &&
+                    const auto analyze_batched = [&](std::optional<std::string> version) -> coroutine::task<tools::language_query::output> {
+                        auto dependencies = std::make_shared<tools::language_query::dependency_execution>(services.snapshot());
+                        dependencies->allow_project_code = true;
+                        co_return co_await tools::language_query::prepare_view(
+                            services, {},
+                            {.project = "app", .version = version, .configuration = "Batched", .action = semantic::tool_action::make<"symbols">()}, note,
+                            tester, std::move(dependencies));
+                    };
+                    const auto partial = co_await analyze_batched(std::nullopt);
+                    expect(fatal(partial.status == "partial" && partial.version)) << json::write(partial);
+                    const auto complete = co_await analyze_batched(partial.version);
+                    const auto repeated = co_await analyze_batched(partial.version);
+                    const auto declarations = co_await tools::language_query::query(
+                        services, {.project = "app", .version = partial.version, .configuration = "Batched", .action = std::string{"symbols"}}, tester);
+                    expect(complete.status == "complete" && complete.reused_units > 0 && repeated.status == "complete" && complete.version == partial.version &&
+                           repeated.version == complete.version && declarations.items.size() == 2u &&
+                           std::ranges::contains(declarations.items, "probe", &semantic::item::name) &&
                            std::ranges::contains(declarations.items, "extra", &semantic::item::name))
                         << json::write(std::tie(complete, repeated, declarations));
                     tools::standard::bound query_tools{services};
@@ -1679,7 +1660,7 @@ while True:
                     const auto grouped = co_await query_tools.call("symbol_check",
                                                                    json::object{
 
-                                                                       {"version", *batch.version.value()},
+                                                                       {"version", *partial.version},
                                                                        {"configuratio"
                                                                         "n",
                                                                         "Batched"},
@@ -1704,7 +1685,7 @@ while True:
                     auto delivered = co_await query_tools.call("symbol_inspect",
                                                                json::object{
 
-                                                                   {"version", *batch.version.value()},
+                                                                   {"version", *partial.version},
                                                                    {"configuratio"
                                                                     "n",
                                                                     "Batched"},
@@ -1720,8 +1701,9 @@ while True:
                     const auto& bytes = stored.parts.at(0).bytes;
                     const auto details = json::read<json::object>(std::string_view{reinterpret_cast<const char*>(bytes.data()), bytes.size()}).value();
                     const auto coverage = json::from_value<semantic::coverage>(details.get("coverage").value()).value();
-                    expect(details.get("version").value().to_string().value() == *batch.version.value() &&
-                           details.get("items").value().to_array().value().size() == 2u && bytes.size() == artifact->size && coverage.missing.empty())
+                    const auto label = (co_await tools::selected(services, "app", "main", *partial.version, tester)).labels.get().revision_name;
+                    expect(details.get("version").value().to_string().value() == label && details.get("items").value().to_array().value().size() == 2u &&
+                           bytes.size() == artifact->size && coverage.missing.empty())
                         << delivered.text;
                     co_await fixture::remove_file(services,
                                                   {.project = "app",

@@ -202,18 +202,29 @@ auto run_core(const std::filesystem::path& root, const std::string& project, con
     auto text = private_input ? content::hex_encode({reinterpret_cast<const unsigned char*>(data.data()), data.size()}) : project;
     test::tool(port, "write",
                json::write(json::object{{"project", project}, {"operation_id", "initial"}, {"path", "class.txt"}, {"content", std::move(text)}}));
-    const auto prepared = test::decode<tools::results>(
-        test::tool(port, "execute",
-                   json::write(tools::operation_call::input{
-                       .project = project,
-                       .operation = "prepare_analysis",
-                       .analysis = tools::language_query::preparation{.configuration = build, .action = semantic::query_action{"symbols"}}})));
-    auto response = test::tool(
-        port, "symbol_inspect",
-        json::write(tools::language_query::input{.project = project, .version = prepared.revision, .configuration = build, .action = std::string{"symbols"}}));
-    auto output = test::decode<tools::language_query::output>(response);
-    test::require(output.version == prepared.revision && output.status == "complete" && !output.items.empty(), response);
-    result summary{prepared.analysis->reused_units, {}};
+    // A passing run of the preparation task starts the analysis; without one the query starts it. Either way it reports the analysis until it is published.
+    if (private_input) {
+        struct started {
+            std::string job;
+            std::optional<json::value> conclusion;
+        };
+        const auto ran =
+            test::decode<started>(test::tool(port, "run", json::write(json::object{{"project", project}, {"configuration", build}, {"target", "prepare"}})));
+        if (!ran.conclusion)
+            test::tool(port, "wait_for", json::write(json::object{{"project", project}, {"job", ran.job}}));
+    }
+    std::string response;
+    tools::language_query::output output;
+    test::eventually(
+        [&] {
+            response = test::tool(port, "symbol_inspect",
+                                  json::write(tools::language_query::input{
+                                      .project = project, .configuration = build, .action = std::string{"symbols"}, .execution_receipts = true}));
+            output = test::decode<tools::language_query::output>(response);
+            return output.status == "complete" && !output.items.empty();
+        },
+        test::request_timeout);
+    result summary{output.reused_units, {}};
     for (const auto& symbol : output.items)
         summary.names.push_back(symbol.name);
     executor.stop();

@@ -62,6 +62,22 @@ auto backlog::submit(std::size_t here, entry e, runner r) -> coroutine::task<std
     co_return co_await cores::call(rt_.get_scheduler(here), rt_.get_scheduler(0), submit_work{*this, std::move(e), std::move(r)});
 }
 
+namespace {
+// An analysis refused because it would run project code gives the same answer until a run allows it.
+auto refuses_project_code(const backlog::execution_ticket& job) -> bool {
+    if (!job.done())
+        return false;
+    try {
+        (void)job.result();
+        return false;
+    } catch (const tool_error& error) {
+        return error.code == "analysis_pending";
+    } catch (...) {
+        return false;
+    }
+}
+} // namespace
+
 auto backlog::start_execution(std::size_t here, execution_request request, execution_runner run, std::optional<validation_request> validation)
     -> coroutine::task<std::shared_ptr<execution_ticket>> {
     auto start = [this, request = std::move(request), run = std::move(run),
@@ -71,7 +87,8 @@ auto backlog::start_execution(std::size_t here, execution_request request, execu
             std::erase_if(validations_, [](const auto& item) { return item.second.expired(); });
             key.emplace(request.project, validation->configuration, request.version, request.actor);
             if (auto previous = validations_.find(*key); previous != validations_.end())
-                if (auto job = previous->second.lock(); job && (!job->done() || (job->result_ && !job->result_->validation_deferred.value())))
+                if (auto job = previous->second.lock();
+                    job && (!job->done() || (job->result_ && !job->result_->validation_deferred.value()) || refuses_project_code(*job)))
                     co_return job;
         }
         const auto id = next_id_++;
@@ -112,6 +129,43 @@ auto backlog::executions_of(std::size_t here, std::string project, std::string h
     if (here == 0)
         co_return co_await list();
     co_return co_await cores::call(rt_.get_scheduler(here), rt_.get_scheduler(0), std::move(list));
+}
+
+auto backlog::validations(std::size_t here, std::string project, std::string version, std::string actor) -> coroutine::task<validation_state> {
+    auto find = [this, project = std::move(project), version = std::move(version), actor = std::move(actor)]() -> coroutine::task<validation_state> {
+        validation_state state;
+        for (const auto& [key, ticket] : validations_) {
+            const auto& [owner, configuration, revision, user] = key;
+            const auto job = ticket.lock();
+            if (!job || owner != project || revision != version || user != actor)
+                continue;
+            if (!job->done())
+                state.running = true;
+            else if (job->request.project_code && job->result_ && job->result_->ok)
+                state.project_code = true;
+        }
+        co_return state;
+    };
+    if (here == 0)
+        co_return co_await find();
+    co_return co_await cores::call(rt_.get_scheduler(here), rt_.get_scheduler(0), std::move(find));
+}
+
+auto backlog::passed_steps(std::size_t here, std::string project, std::string configuration, std::string version, std::set<std::string, std::less<>> steps)
+    -> coroutine::task<std::set<std::string, std::less<>>> {
+    auto add = [this, key = std::pair{std::move(project), std::move(configuration)}, version = std::move(version),
+                steps = std::move(steps)]() mutable -> coroutine::task<std::set<std::string, std::less<>>> {
+        auto& [revision, passed] = passed_[std::move(key)];
+        if (revision != version) {
+            revision = std::move(version);
+            passed.clear();
+        }
+        passed.merge(steps);
+        co_return passed;
+    };
+    if (here == 0)
+        co_return co_await add();
+    co_return co_await cores::call(rt_.get_scheduler(here), rt_.get_scheduler(0), std::move(add));
 }
 
 auto backlog::execute_request(std::shared_ptr<execution_ticket> ticket, execution_runner run) -> coroutine::task<> {
