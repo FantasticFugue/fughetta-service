@@ -5,7 +5,9 @@ export import provider;
 
 export namespace builds {
 inline constexpr std::string_view worker_vcpkg_toolchain = "$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake";
-}
+// Where the install operation puts what the project's install rules name.
+inline auto install_prefix(std::string_view build_dir) -> std::string { return std::format("{}/install", build_dir); }
+} // namespace builds
 
 namespace builds {
 // CMake configures and builds; CTest runs the tests beside it. Each command has one layer of typed fields, and the

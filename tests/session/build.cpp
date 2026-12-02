@@ -118,6 +118,14 @@ static constexpr auto cases = [] {
         expect(tasks_of(generated) == std::vector<std::string>{"generate"});
         expect(generated.contexts.size() == 1u && generated.contexts.front().name == "generate/header" && generated.contexts.front().type == "cxx_header");
         const auto preset = recipes::expand("app", {.recipe = recipes::kind::make<"cpp-cmake">()});
+        const auto delivered = pipeline::build_of(preset);
+        expect(delivered.operations.at("artifact").exports == std::map<std::string, std::string, std::less<>>{{"install", "build/fughetta/app/install"}})
+            << "a CMake preset delivers its install prefix, not the build directory";
+        const auto installed = builds::prepare(delivered, {.target = "artifact"});
+        expect(tasks_of(installed) == std::vector<std::string>{"configure", "build", "install"});
+        expect(installed.steps.size() == 4u && std::ranges::contains(installed.steps.back().argv, "--install") &&
+               std::ranges::contains(installed.steps[2].argv, "-rf"))
+            << "the prefix is emptied before the install rules run";
         const auto analysis = pipeline::analysis_of(preset, "app");
         const auto analyzed = language::prepare(analysis.stages.at("clice"), {{"app", pipeline::build_of(preset)}});
         expect(tasks_of(analyzed.build) == std::vector<std::string>{"configure"}) << "a C++ analysis configures CMake and compiles nothing";

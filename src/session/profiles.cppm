@@ -573,9 +573,10 @@ void clice(language::analysis& analysis, const std::string& name, const std::str
 
 // The tasks of a CMake build; a Gradle build that loads its native library names them apart from its own.
 struct cmake_tasks {
-    std::string configure, build, test;
+    std::string configure, build, test, install;
     explicit cmake_tasks(std::string_view prefix = {})
-        : configure(std::format("{}configure", prefix)), build(std::format("{}build", prefix)), test(std::format("{}test", prefix)) {}
+        : configure(std::format("{}configure", prefix)), build(std::format("{}build", prefix)), test(std::format("{}test", prefix)),
+          install(std::format("{}install", prefix)) {}
 };
 
 void cmake(expanded& recipe, const std::string& name, const preset& choice, kind type, const std::string& source, const std::string& directory,
@@ -616,6 +617,10 @@ void cmake(expanded& recipe, const std::string& name, const preset& choice, kind
     // What the build can start, as run configurations: its executables and the test suites CTest knows.
     build.tasks["catalog"] = {.builder = "main", .operation = "catalog", .after = {named.configure}};
     build.tasks["run"] = {.builder = "main", .operation = "run", .after = {named.build}};
+    // What the build delivers: the files its install rules name, not the build directory.
+    build.tasks[named.install] = {.builder = "main", .operation = "install", .after = {named.build}};
+    if (type != "kotlin-gradle-jni")
+        build.operations["artifact"] = {.tasks = {named.install}, .exports = {{"install", builds::install_prefix(directory)}}};
     if (choice.export_compile_commands.value_or(true))
         build.outputs["database"] = {named.configure, "compilation_database"};
     clice(recipe.analysis, name, named.configure, choice);

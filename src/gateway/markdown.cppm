@@ -168,7 +168,7 @@ auto guidance(std::string_view code) -> std::string_view {
     if (code == "ambiguous_edit" || code == "ambiguous_observation")
         return "Select a single scope or source range before retrying.";
     if (code == "dependency_conflict")
-        return "Inspect the listed contributions and reverse them first, or set include_dependents to true on reverse.";
+        return "Undo the listed contributions first, or select them too.";
     if (code == "session_not_found")
         return "Open a session from a new read, or use an explicit observed revision.";
     if (code == "not_found" || code == "missing_objects")

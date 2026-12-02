@@ -129,7 +129,11 @@ auto exercise(harness& h, ctx& io) -> coroutine::task<> {
     expect(!build.isError && text(build).contains("outputs:")) << text(build);
     auto operation = co_await invoke(h, io, "app", "configure", define("debug", "prepare", R"({"tasks":["configure","build"]})"));
     expect(!operation.isError && text(operation).contains("Defined operation prepare")) << text(operation);
-    auto run = co_await invoke(h, io, "app", "configure", define("debug", "tests", R"({"target":"build"})"));
+    // A definition sent as a JSON string is read as the object it spells.
+    auto run = co_await invoke(h, io, "app", "configure",
+                               json::object{{"configuration", "debug"}, {"target", "tests"}, {"value", std::string{R"({"target":"build"})"}}});
+    auto spelled = co_await invoke(h, io, "app", "configure", json::object{{"configuration", "debug"}, {"target", "other"}, {"value", "build"}});
+    expect(spelled.isError && text(spelled).contains("value must be a JSON object, not a string")) << text(spelled);
     expect(!run.isError && text(run).contains("Defined run configuration tests")) << text(run);
 
     auto graph = co_await invoke(h, io, "app", "configurations", json::object{{"configuration", "debug"}});

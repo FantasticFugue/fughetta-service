@@ -1552,13 +1552,27 @@ static constexpr auto front_suite = [] {
                     a.push_back(co_await h.ask(io, GET, "/metrics"));
                     for (int i = 0; i < 2; ++i)
                         a.push_back(co_await h.mcp(io, R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}})"));
+                    // A client that ends its session releases what its default handle holds, without waiting for the handle to go idle.
+                    const std::vector<http::header> first{{"mcp-session-id", a[16].session}}, second{{"mcp-session-id", a[17].session}};
+                    const auto change = call("edit", R"({"project":"app","path":"b.txt","old_string":"one","new_string":"two"})");
+                    a.push_back(co_await h.mcp(io, call("write", R"({"project":"app","path":"b.txt","content":"one\n"})"), first));
+                    a.push_back(co_await h.mcp(io, call("read", R"({"project":"app","path":"b.txt"})"), second));
+                    a.push_back(co_await h.mcp(io, change, second));
+                    a.push_back(co_await h.ask(io, DELETE, "/mcp", {}, first));
+                    a.push_back(co_await h.ask(io, DELETE, "/mcp"));
+                    a.push_back(co_await h.mcp(io, change, second));
                 };
                 co_await coroutine::with_scope(std::move(run_children));
             };
             return run_operation(h, io, a);
         };
         h.rt.run(std::move(run_core));
-        expect((a.size() == 18u) >> fatal);
+        expect((a.size() == 24u) >> fatal);
+        expect(!tool_result(a[18].body).isError) << a[18].body;
+        expect(tool_result(a[20].body).isError && a[20].body.contains("scope_conflict")) << a[20].body;
+        expect(a[21].status == 204) << a[21].body;
+        expect(a[22].status == 400) << a[22].body;
+        expect(!tool_result(a[23].body).isError) << a[23].body;
         // Each initialized client is its own connection and gets its own default handle.
         expect(a[16].session.size() == 32u && a[17].session.size() == 32u && a[16].session != a[17].session);
         expect(a[0].session.empty());
@@ -1602,7 +1616,7 @@ static constexpr auto front_suite = [] {
         expect(a[5].status == 200 && a[5].allow_origin == "http://ok.example");
         expect(a[6].status == 413);
         expect(a[7].content_type == "text/event-stream" && a[7].body.starts_with("event: message\ndata: {"));
-        for (std::size_t i = 8; i < a.size(); ++i)
+        for (std::size_t i = 8; i < 18; ++i)
             expect(a[i].status == (i == 11 ? 400 : 200)) << a[i].body;
         expect(a[8].body.contains(R"("replayed":false)"));
         expect(a[9].body.contains(content::hash_of("hi\n")));

@@ -1084,7 +1084,7 @@ struct configure : tool<"configure",
             throw tool_error("unknown_target", std::format("Nothing named {} is defined.", target));
         const auto object = value->to_object();
         if (!object)
-            throw tool_error("invalid", "value is a JSON object: a builder names adapter or provider, a task builder, an operation tasks, an output "
+            throw tool_error("invalid", "value must be a JSON object: a builder names adapter or provider, a task builder, an operation tasks, an output "
                                         "task and output, a run configuration target.");
         const auto has = [&](std::string_view field) { return object->find(field) != object->end(); };
         if (has("adapter") || has("provider"))
@@ -1196,7 +1196,15 @@ struct configure : tool<"configure",
             throw tool_error("unavailable", "This service cannot change settings.");
         const auto project = project_of(in);
         output out{.configuration = in.configuration.value(), .target = in.target.value()};
-        const auto& value = in.value.value();
+        auto value = in.value.value();
+        // A model often sends the object encoded as a JSON string: take the object it spells.
+        if (value && std::holds_alternative<std::string>(value->data)) {
+            auto parsed = json::read<json::value>(value->to_string().value());
+            if (!parsed || !parsed->to_object())
+                throw tool_error("invalid", "value must be a JSON object, not a string: a builder names adapter or provider, a task builder, an operation "
+                                            "tasks, an output task and output, a run configuration target.");
+            value = std::move(*parsed);
+        }
         try {
             config::check_name("configuration", out.configuration);
             config::check_name("target", out.target);

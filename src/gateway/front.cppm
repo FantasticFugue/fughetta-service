@@ -335,7 +335,8 @@ public:
                 } else if (preflight) {
                     r = {.head = {.status = 204,
                                   .fields = {{"access-control-allow-methods", "GET, PUT, POST, DELETE, OPTIONS"},
-                                             {"access-control-allow-headers", "authorization, content-type, accept, mcp-protocol-version, last-event-id"},
+                                             {"access-control-allow-headers",
+                                              "authorization, content-type, accept, mcp-protocol-version, mcp-session-id, last-event-id"},
                                              {"access-control-max-age", "600"}}}};
                 } else if (t.path == "/api/v1/events" && method == "GET") {
                     auto sub = ctx_.config.events().listen(ctx_.core);
@@ -369,9 +370,11 @@ public:
                         break;
                     }
                 } else if (mcp_endpoint) {
-                    if (method != "POST") {
+                    if (method == "DELETE" && c.who) {
+                        r = co_await end_connection(in.head, *c.who);
+                    } else if (method != "POST") {
                         r = error(405, "MCP takes POST; this server offers no GET stream");
-                        r.head.fields.push_back({"allow", "POST"});
+                        r.head.fields.push_back({"allow", "POST, DELETE"});
                     } else if (auto answer = co_await mcp(conn, in, body, origin, c.who, endpoint, public_address(in.head, trusted))) {
                         r = std::move(*answer);
                     } else {
@@ -521,6 +524,23 @@ private:
         while (prefix.ends_with('/'))
             prefix.pop_back();
         return std::format("{}://{}{}", scheme, authority, prefix);
+    }
+
+    // A client that ends its MCP session ends the session's default handle in every project, so the scopes it holds
+    // stop blocking the next session at once rather than when the handle goes idle.
+    template <class Head> auto end_connection(const Head& head, const worlds::actor& who) -> coroutine::task<web::reply> {
+        const std::string connection{web::header(head, "mcp-session-id").value_or("")};
+        if (connection.empty() || connection.size() > 128)
+            co_return error(400, "DELETE names the session to end in Mcp-Session-Id");
+        const auto agent = tools::agent_key(who, "connection:" + connection);
+        for (const auto& [project, _] : ctx_.config.current(ctx_.core)->projects) {
+            try {
+                (void)co_await ctx_.files.node(ctx_.core, project, {.action = "session_close", .agent = agent, .end_reason = "completed"}, who, false);
+            } catch (const std::exception& e) {
+                logging::warn(std::format("gateway: ending MCP session in project {} failed: {}", project, e.what()));
+            }
+        }
+        co_return web::reply{.head = {.status = 204}};
     }
 
     template <class Conn, class In>

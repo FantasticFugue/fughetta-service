@@ -118,8 +118,9 @@ auto adapter<"cmake">::describe(const options& c) -> std::map<std::string, opera
                         .build_dirs = {c.build_dir}};
     operation_spec catalog{.needs = tools({c.executable, c.test.executable}), .source_dirs = {c.source_dir}, .build_dirs = {c.build_dir}};
     operation_spec run{.parameters = {"targets", "args"}, .source_dirs = {c.source_dir}, .build_dirs = {c.build_dir}};
-    return {
-        {"configure", std::move(configure)}, {"build", std::move(build)}, {"test", std::move(test)}, {"catalog", std::move(catalog)}, {"run", std::move(run)}};
+    operation_spec install{.needs = tools({c.executable}), .source_dirs = {c.source_dir}, .build_dirs = {c.build_dir}};
+    return {{"configure", std::move(configure)}, {"build", std::move(build)}, {"test", std::move(test)},
+            {"catalog", std::move(catalog)},     {"run", std::move(run)},     {"install", std::move(install)}};
 }
 auto adapter<"cmake">::expand(const options& c, std::string_view operation, const parameters& p) -> std::vector<step> {
     step out{.name = std::string{operation}, .argv = {}, .preparation = operation == "configure"};
@@ -204,6 +205,15 @@ auto adapter<"cmake">::expand(const options& c, std::string_view operation, cons
         if (!c.configuration.empty())
             tests.argv.insert(tests.argv.end(), {"-C", c.configuration});
         return {std::move(query), std::move(regenerate), std::move(codemodel), std::move(tests)};
+    } else if (operation == "install") {
+        // The install rules copy into a prefix inside the build directory, emptied first so files the rules no longer
+        // install are not delivered.
+        const auto prefix = path(install_prefix(c.build_dir));
+        step clear{.name = "clear", .argv = {tool(c.executable), "-E", "rm", "-rf", prefix}};
+        out.argv = {tool(c.executable), "--install", path(c.build_dir), "--prefix", prefix};
+        if (!c.configuration.empty())
+            out.argv.insert(out.argv.end(), {"--config", c.configuration});
+        return {std::move(clear), std::move(out)};
     } else if (operation == "run") {
         if (p.targets.size() != 1 || p.targets.front().empty())
             throw std::invalid_argument("a CMake run starts one executable, named in targets");
