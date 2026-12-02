@@ -15,9 +15,7 @@ import syntax;
 import difference;
 import mnemonic;
 
-// The tool surface every agent sees: twenty tools with flat, strict arguments. A tool that the service does not answer yet stays out
-// of the tool list, and a call to it refuses with not_implemented and names the tool that answers in the meantime; each one is
-// connected, and its interim tool removed, by the stage that replaces it.
+// The tool surface every agent sees: twenty tools with flat, strict arguments.
 export namespace tools::surface {
 inline constexpr mcp::tool_annotations execution_annotations{
     .readOnlyHint = false, .destructiveHint = true, .idempotentHint = false, .openWorldHint = true, .title = "Run project code"};
@@ -26,26 +24,13 @@ inline constexpr mcp::tool_annotations execution_annotations{
 // refuses them too.
 enum class callers : std::uint8_t { any, main_agent };
 
-template <meta::fixed_string Name, meta::fixed_string Description, class Input, meta::fixed_string Interim, const mcp::tool_annotations* Annotations,
-          callers Callers = callers::any>
-struct pending : tool<Name, Description, Annotations> {
-    using input = Input;
-    struct output {};
-    static constexpr bool main_agent_only = Callers == callers::main_agent;
-    static constexpr bool listed = false;
-    static constexpr bool connected = false;
-    static auto refusal() -> std::string { return std::format("{} is not connected yet. {}", Name.view(), Interim.view()); }
-    static auto run(services&, mcp::call_context, input, mcp::notifier&, const worlds::actor&) -> coroutine::task<output> {
-        throw tool_error("not_implemented", refusal());
-        co_return {};
-    }
-};
-
 using source_path = json::described<"Source location: dir/, src/*.cppm, a.cpp, a.cpp:120-180 or a.cpp#parse", std::string>;
 using optional_path = json::described<"Source location: dir/, src/*.cppm, a.cpp, a.cpp:120-180 or a.cpp#parse", std::optional<std::string>>;
 using contributions = json::described<"Contributions: @12, @8..@12, a direction name or a handle name", std::string>;
 using optional_contributions = json::described<"Contributions: @12, @8..@12, a direction name or a handle name", std::optional<std::string>>;
 using direction = json::described<"Direction name; omit for the main line", std::optional<std::string>>;
+// The line a main agent puts in a sub-agent's prompt; the plugin binds the sub-agent's handle to the direction it names.
+inline auto direction_line(std::string_view name) -> std::string { return std::format("Fughetta direction: {}", name); }
 using configuration_name = json::described<"Build configuration; omit for the default", std::optional<std::string>>;
 using job_name = json::described<"Job name returned by run", std::string>;
 using optional_job = json::described<"Job name returned by run", std::optional<std::string>>;
@@ -224,8 +209,9 @@ inline auto line_bytes(std::string_view text, const locations::location& where) 
 }
 
 // Every path and directory of the project, to suggest when a path is missing.
-inline auto missing(services& s, const std::string& project, std::string wanted, const worlds::actor& actor) -> coroutine::task<tool_error> {
-    auto tree = co_await selected(s, project, "main", "", actor);
+inline auto missing(services& s, const std::string& project, std::string wanted, const std::string& handle, const worlds::actor& actor)
+    -> coroutine::task<tool_error> {
+    auto tree = co_await selected(s, project, "main", "", actor, handle);
     std::set<std::string, std::less<>> known;
     for (const auto& file : tree.files) {
         known.insert(file.path);
@@ -264,8 +250,10 @@ inline auto locate(services& s, const std::string& project, const locations::loc
     co_return found->second;
 }
 
-inline auto head_revision(services& s, const std::string& project, const worlds::actor& actor) -> coroutine::task<std::string> {
-    co_return (co_await node_call(s, project, {.action = "head"}, actor, true)).version;
+// The handle's current revision: the main line, or the main line with the direction the handle works on.
+inline auto head_revision(services& s, const std::string& project, const std::string& handle, const worlds::actor& actor, std::string worldline = "main")
+    -> coroutine::task<std::string> {
+    co_return (co_await node_call(s, project, {.action = "head", .worldline = std::move(worldline), .session = handle}, actor, true)).version;
 }
 
 inline auto read_file(services& s, const std::string& project, const std::string& revision, const std::string& path, const worlds::actor& actor)
@@ -470,9 +458,10 @@ struct read : tool<"read",
         return text;
     }
 
-    static auto listing(services& s, const std::string& project, const locations::location& where, const worlds::actor& actor) -> coroutine::task<output> {
+    static auto listing(services& s, const std::string& project, const std::string& handle, const locations::location& where, const worlds::actor& actor)
+        -> coroutine::task<output> {
         const auto limit = config::resolve(*s.snapshot(), project).limits.list_max_entries;
-        auto tree = co_await selected(s, project, "main", "", actor);
+        auto tree = co_await selected(s, project, "main", co_await files::head_revision(s, project, handle, actor), actor);
         std::set<std::string, std::less<>> entries;
         const auto prefix = where.path.empty() ? std::string{} : where.path + '/';
         for (const auto& file : tree.files) {
@@ -486,7 +475,7 @@ struct read : tool<"read",
         if (entries.empty() && !(where.kind == locations::form::directory && where.path.empty())) {
             if (where.kind == locations::form::glob)
                 throw tool_error("not_found", "no file matches " + where.path);
-            throw co_await files::missing(s, project, where.spelled(), actor);
+            throw co_await files::missing(s, project, where.spelled(), handle, actor);
         }
         output out{.revision = revision_name(tree.labels.get().revision_name, tree.version), .path = where.spelled()};
         out.entries.emplace();
@@ -502,12 +491,12 @@ struct read : tool<"read",
         const auto& project = in.project.value();
         const auto& handle = in.handle.value();
         if (where.kind == locations::form::directory || where.kind == locations::form::glob)
-            co_return co_await listing(s, project, where, actor);
+            co_return co_await listing(s, project, handle, where, actor);
         std::uint64_t first = where.first, last = where.last;
         // A symbol's range, its lines and its text all come from one revision.
         std::optional<std::string> pinned;
         if (where.kind == locations::form::symbol) {
-            pinned = co_await files::head_revision(s, project, actor);
+            pinned = co_await files::head_revision(s, project, handle, actor);
             const auto place = co_await files::locate(s, project, where, *pinned, actor);
             const auto file = co_await files::read_file(s, project, *pinned, place.path, actor);
             if (!file || file->kind != content::kind::text)
@@ -548,7 +537,7 @@ struct read : tool<"read",
             gone = true;
         }
         if (gone || r->directory)
-            throw co_await files::missing(s, project, where.path, actor);
+            throw co_await files::missing(s, project, where.path, handle, actor);
         output out{.revision = r->version.value_or(""), .path = where.spelled()};
         if (r->unchanged.value_or(false)) {
             out.unchanged_since = since;
@@ -649,7 +638,7 @@ struct grep : tool<"grep",
             scope.first_path = scope.last_path = where.path;
             break;
         case locations::form::symbol: {
-            pinned = co_await files::head_revision(s, project, actor);
+            pinned = co_await files::head_revision(s, project, in.handle.value(), actor);
             const auto place = co_await files::locate(s, project, where, pinned, actor);
             const auto file = co_await files::read_file(s, project, pinned, place.path, actor);
             if (!file || file->kind != content::kind::text)
@@ -665,6 +654,7 @@ struct grep : tool<"grep",
         const auto limits = config::resolve(*s.snapshot(), project).limits;
         nodes::node_request request{.action = "search",
                                     .revision = pinned,
+                                    .session = in.handle.value(),
                                     .max_bytes = limits.read_max_bytes,
                                     .limit = limits.search_max_matches,
                                     .search =
@@ -732,10 +722,10 @@ struct edit : tool<"edit",
         if (old_text == new_text)
             throw tool_error("invalid_argument", "old_string and new_string are the same");
         // The edit matches at the current revision; the service checks it against what this handle read.
-        const auto observed = co_await files::head_revision(s, project, actor);
+        const auto observed = co_await files::head_revision(s, project, in.handle.value(), actor);
         auto file = co_await files::read_file(s, project, observed, where.path, actor);
         if (!file)
-            throw co_await files::missing(s, project, where.path, actor);
+            throw co_await files::missing(s, project, where.path, in.handle.value(), actor);
         if (file->kind != content::kind::text)
             throw tool_error("invalid_argument", where.path + " is binary; write replaces it");
         const std::string_view text = file->text;
@@ -805,7 +795,7 @@ struct write
         const auto& project = in.project.value();
         if (auto done = co_await files::replayed(s, context, "write/1", in, where.path, note, actor))
             co_return std::move(*done);
-        const auto observed = co_await files::head_revision(s, project, actor);
+        const auto observed = co_await files::head_revision(s, project, in.handle.value(), actor);
         const bool exists = (co_await files::read_file(s, project, observed, where.path, actor)).has_value();
         std::vector<change> changes{
             {.kind = exists ? change_kind::make<"write">() : change_kind::make<"create">(), .path = where.path, .text = in.content.value()}};
@@ -814,13 +804,13 @@ struct write
 };
 
 // The files a directory or file path names at the current revision.
-inline auto named_files(services& s, const std::string& project, const locations::location& where, const worlds::actor& actor)
+inline auto named_files(services& s, const std::string& project, const locations::location& where, const std::string& handle, const worlds::actor& actor)
     -> coroutine::task<std::pair<std::string, std::vector<std::string>>> {
     if (where.kind != locations::form::file && where.kind != locations::form::directory)
         locations::refuse(where.spelled(), "name a file or a directory/");
     if (where.kind == locations::form::directory && where.path.empty())
         locations::refuse(where.spelled(), "name a directory inside the project");
-    auto tree = co_await selected(s, project, "main", "", actor);
+    auto tree = co_await selected(s, project, "main", "", actor, handle);
     std::vector<std::string> paths;
     for (const auto& file : tree.files)
         if (where.covers(file.path))
@@ -831,7 +821,7 @@ inline auto named_files(services& s, const std::string& project, const locations
             if (file.path.starts_with(where.path + '/'))
                 paths.push_back(file.path);
     if (paths.empty())
-        throw co_await files::missing(s, project, where.spelled(), actor);
+        throw co_await files::missing(s, project, where.spelled(), handle, actor);
     co_return std::pair{tree.version, std::move(paths)};
 }
 
@@ -848,7 +838,7 @@ struct move : tool<"move", "Rename a file or directory. Files keep their identit
         const auto& project = in.project.value();
         if (auto done = co_await files::replayed(s, context, "move/1", in, to.spelled(), note, actor))
             co_return std::move(*done);
-        auto [version, paths] = co_await named_files(s, project, where, actor);
+        auto [version, paths] = co_await named_files(s, project, where, in.handle.value(), actor);
         const auto from = paths.size() == 1 && paths.front() == where.path ? where.path : where.path + '/';
         // The project root parses to an empty directory.
         const auto under = [&](std::string_view rest) { return to.path.empty() ? std::string{rest} : std::format("{}/{}", to.path, rest); };
@@ -875,7 +865,7 @@ struct remove : tool<"remove", "Remove a file or directory. undo restores it.", 
         const auto& project = in.project.value();
         if (auto done = co_await files::replayed(s, context, "remove/1", in, where.spelled(), note, actor))
             co_return std::move(*done);
-        auto [version, paths] = co_await named_files(s, project, where, actor);
+        auto [version, paths] = co_await named_files(s, project, where, in.handle.value(), actor);
         std::vector<change> changes;
         for (auto& path : paths)
             changes.push_back({.kind = change_kind::make<"remove">(), .path = std::move(path)});
@@ -930,7 +920,7 @@ inline auto on(services& s, const std::string& project, const std::string& handl
                std::optional<semantic::place>& seen) -> coroutine::task<std::pair<std::string, std::vector<holder>>> {
     nodes::observation range{.range = {where.path, 0, 0}, .whole = true};
     // Offsets name characters of one revision, so the locks are looked up in the revision they were resolved in.
-    const auto pinned = co_await files::head_revision(s, project, actor);
+    const auto pinned = co_await files::head_revision(s, project, handle, actor);
     switch (where.kind) {
     case locations::form::directory:
     case locations::form::glob:
@@ -962,7 +952,7 @@ inline auto on(services& s, const std::string& project, const std::string& handl
                 return !entry || !covers || (Holders == whose::others && lock.session == handle);
             });
             if (held.empty() && Holders == whose::everyone)
-                throw co_await files::missing(s, project, where.path, actor);
+                throw co_await files::missing(s, project, where.path, handle, actor);
             co_return std::pair{revision_name(reply.labels.get().revision_name, reply.version), holders(std::move(held))};
         }
         if (where.kind == locations::form::lines && file->kind == content::kind::text) {
@@ -985,12 +975,6 @@ inline auto on(services& s, const std::string& project, const std::string& handl
 
 // Version tools: a contribution is one handle's batch of writes for one intent, named by the revision it produced.
 namespace versions {
-// Directions arrive with fork; until then every handle works on the main line.
-inline void main_line_only(const std::optional<std::string>& in) {
-    if (in)
-        throw tool_error("not_implemented", "Directions are not available yet; omit in to work on the main line.");
-}
-
 // The history of a selection, or of the latest contributions, optionally only those touching a location.
 inline auto entries(services& s, mcp::call_context context, const std::string& project, const std::string& handle, std::optional<std::string> select,
                     const std::optional<std::string>& path, mcp::notifier& note, const worlds::actor& actor) -> coroutine::task<source_operations::output> {
@@ -1026,16 +1010,17 @@ inline auto present_activation(std::string_view verb, const activation_output& o
 
 inline auto activate(services& s, mcp::call_context context, const activation_input& in, std::string_view action, mcp::notifier& note,
                      const worlds::actor& actor) -> coroutine::task<activation_output> {
-    main_line_only(in.in.value());
     const auto& project = in.project.value();
-    const auto observed = co_await files::head_revision(s, project, actor);
+    const auto& where = in.in.value();
+    const auto observed = co_await files::head_revision(s, project, in.handle.value(), actor, where.value_or("main"));
     auto r = co_await source_operations::run(s, context,
                                              {.project = project,
                                               .action = std::string{action},
                                               .session = in.handle.value(),
                                               .observed = observed,
                                               .operation_id = in.operation_id.value(),
-                                              .select = in.select.value()},
+                                              .select = in.select.value(),
+                                              .in = where},
                                              note, actor);
     activation_output out{.revision = r.version.value_or(""), .selection = in.select.value(), .conflicts = std::move(r.conflicts), .replayed = r.replayed};
     if (r.changes)
@@ -1279,6 +1264,24 @@ struct history : tool<"history",
     }
 };
 
-using fork = pending<"fork", "Open a direction: a set of contributions kept off the main line. Returns how to name it in a sub-agent's prompt.", fork_input,
-                     "Directions are not available yet.", &write_annotations, callers::main_agent>;
+struct fork
+    : tool<"fork", "Open a direction: a set of contributions kept off the main line. Returns how to name it in a sub-agent's prompt.", &write_annotations> {
+    static constexpr bool main_agent_only = true;
+    using input = fork_input;
+    struct output {
+        std::string direction, revision, prompt;
+    };
+    static auto present(const output& out) -> std::string {
+        return std::format("{} opened at {}\nPut this line in the sub-agent's prompt: {}\nAdopt it with redo select {}.\n", out.direction, out.revision,
+                           out.prompt, out.direction);
+    }
+    static auto run(services& s, mcp::call_context, input in, mcp::notifier&, const worlds::actor& actor) -> coroutine::task<output> {
+        const auto& project = in.project.value();
+        auto name = std::move(in.in.value());
+        co_await node_call(
+            s, project, {.action = "fork", .session = in.handle.value(), .target = name, .contributions = {.select = in.select.value().value_or("")}}, actor);
+        auto head = co_await node_call(s, project, {.action = "head", .worldline = name, .session = in.handle.value()}, actor, true);
+        co_return output{.direction = name, .revision = revision_name(head.labels.get().revision_name, head.version), .prompt = direction_line(name)};
+    }
+};
 } // namespace tools::surface

@@ -144,6 +144,11 @@ struct local_node::impl {
     mutable std::size_t cached_object_bytes = 0;
     kernel source;
     std::optional<std::vector<std::string>> head;
+    // The direction this call works on, and the main frontier `head` stands in for while it does.
+    std::string direction;
+    std::optional<std::vector<std::string>> main_head;
+    // While a redo adopts contributions from another projection, the head it adopts into.
+    std::optional<std::vector<std::string>> adopt_base;
     bool dirty = false;
     // When reads last used each session; a session stays open while it is used.
     std::unordered_map<std::string, std::uint64_t> seen;
@@ -342,6 +347,21 @@ struct local_node::impl {
     auto effects(const node_request& in, const std::vector<std::string>& heads) -> value::array;
     auto publish(const node_request& in) -> node_reply;
     auto resolve_revision(const std::string& selection) -> std::string;
+    // The frontier a direction has added to main, if it exists.
+    auto direction_head(std::string_view name) -> std::optional<std::vector<std::string>>;
+    // Every direction's frontier, by name.
+    auto direction_heads() -> std::map<std::string, std::vector<std::string>, std::less<>>;
+    // The direction a request works on: the one it names, else its handle's.
+    auto requested_direction(const node_request& in) -> std::string;
+    // Work on main and a direction: `head` becomes their joined frontier until `leave_direction`.
+    void enter_direction(std::string name);
+    void join_direction();
+    void number_directions();
+    void leave_direction();
+    auto session_direction(std::string_view session) -> std::string;
+    // The direction whose handle wrote contribution `id`; empty for main.
+    auto contribution_direction(const std::string& id) -> std::string;
+    auto fork(const node_request& in) -> node_reply;
     // Reads select a stored project revision.
     void require_project_history(const std::vector<std::string>& frontier);
     auto selected_heads(const std::string& revision) -> std::vector<std::string>;

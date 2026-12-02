@@ -113,7 +113,7 @@ auto call(std::string_view tool, std::string_view args, std::string_view meta = 
     supplied["fughetta/structured"] = true;
     if (auto* fields = std::get_if<json::object>(&arguments.data))
         for (auto [key, name] : {std::pair{"project", "fughetta/project"}, std::pair{"agent", "fughetta/agent"}, std::pair{"parent", "fughetta/parent"},
-                                 std::pair{"operation_id", "fughetta/operation"}})
+                                 std::pair{"direction", "fughetta/direction"}, std::pair{"operation_id", "fughetta/operation"}})
             if (auto found = fields->find(key); found != fields->end()) {
                 supplied[name] = found->second;
                 fields->erase(found);
@@ -201,6 +201,34 @@ auto exercise_project_mcp(harness& h, ctx& io, const std::string& endpoint) -> c
         expect(!restored.isError && mcp_data<reading>(restored).text == "1\tkept\n") << restored.content.front().text;
         const auto closed = co_await h.ask(io, http::method::POST, "/api/v1/projects/app/handles/close", R"({"agent":"undoer"})");
         expect(closed.status == 200) << closed.body;
+    }
+    {
+        // The main agent opens a direction; its sub-agent writes there off the main line, and redo with the name adopts it.
+        const auto opened = co_await invoke("fork", R"({"agent":"lead","operation_id":"fork-try","in":"try"})");
+        expect(!opened.isError >> fatal) << opened.content.front().text;
+        expect(opened.content.front().text.contains("Fughetta direction: try")) << opened.content.front().text;
+        const auto again = co_await invoke("fork", R"({"agent":"lead","operation_id":"fork-try-again","in":"try"})");
+        expect(again.isError && again.content.front().text.contains("name_conflict")) << again.content.front().text;
+        const auto tried = co_await invoke(
+            "write", R"({"agent":"helper","parent":"lead","direction":"try","operation_id":"try-note","path":"tried.txt","content":"tried\n"})");
+        expect(!tried.isError >> fatal) << tried.content.front().text;
+        expect((co_await invoke("read", R"({"path":"tried.txt"})")).isError);
+        // Another sub-agent sent to the direction reads it there.
+        const auto seen = co_await invoke("read", R"({"agent":"reviewer","parent":"lead","direction":"try","path":"tried.txt"})");
+        expect(!seen.isError && mcp_data<reading>(seen).text == "1\ttried\n") << seen.content.front().text;
+        const auto refused = co_await invoke("fork", R"({"agent":"helper","parent":"lead","operation_id":"fork-nested","in":"nested"})");
+        expect(refused.isError) << refused.content.front().text;
+        const auto adopted = co_await invoke("redo", R"({"agent":"lead","operation_id":"adopt-try","select":"try"})");
+        expect(!adopted.isError >> fatal) << adopted.content.front().text;
+        const auto landed = co_await invoke("read", R"({"path":"tried.txt"})");
+        expect(!landed.isError && mcp_data<reading>(landed).text == "1\ttried\n") << landed.content.front().text;
+        const auto withdrawn = co_await invoke("undo", R"({"agent":"lead","operation_id":"withdraw-try","select":"try"})");
+        expect(!withdrawn.isError >> fatal) << withdrawn.content.front().text;
+        expect((co_await invoke("read", R"({"path":"tried.txt"})")).isError);
+        for (const auto* agent : {"helper", "reviewer", "lead"}) {
+            const auto closed = co_await h.ask(io, http::method::POST, "/api/v1/projects/app/handles/close", std::format(R"({{"agent":"{}"}})", agent));
+            expect(closed.status == 200) << closed.body;
+        }
     }
     const auto matches = co_await invoke("grep", R"({"pattern":"return [0-9]+;","path":"src/a.cpp"})");
     expect(!matches.isError && matches.content.front().text.contains("2 matches")) << matches.content.front().text;
@@ -1453,14 +1481,14 @@ static constexpr auto front_suite = [] {
         expect(a[0].session.empty());
         expect(a[0].status == 200 && !a[0].body.contains("outputSchema"));
         expect(!a[0].body.contains(R"("name":"task")"));
-        for (auto name : {"read", "grep", "edit", "write", "move", "remove", "run", "wait_for", "query", "cancel", "diff", "undo", "redo", "history",
-                          "configurations", "configure", "symbol", "usages", "impact"})
+        for (auto name : {"read", "grep", "edit", "write",   "move", "remove",         "run",       "wait_for", "query",  "cancel",
+                          "diff", "undo", "redo", "history", "fork", "configurations", "configure", "symbol",   "usages", "impact"})
             expect(a[0].body.contains(std::format(R"("name":"{}")", name)));
         // Surface tools that are not connected yet, and the interim tools, stay out of the list.
-        for (auto name : {"fork", "symbol_inspect", "symbol_relations", "symbol_check", "project_info", "contributions", "source_diff"})
+        for (auto name : {"symbol_inspect", "symbol_relations", "symbol_check", "project_info", "contributions", "source_diff"})
             expect(!a[0].body.contains(std::format(R"("name":"{}")", name))) << name;
         const auto catalog = json::read<json::value>(a[0].body)->to_object()->get("result")->to_object()->get("tools")->to_array().value();
-        expect(catalog.size() == 19u);
+        expect(catalog.size() == 20u);
         std::println("tools/list bytes: {}", a[0].body.size());
         for (auto name : {"source_read", "source_search", "source_edit"})
             expect(!a[0].body.contains(std::format(R"("name":"{}")", name)));

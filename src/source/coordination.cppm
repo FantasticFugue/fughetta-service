@@ -217,7 +217,9 @@ auto local_node::impl::open_session(std::vector<session_record>& live, std::vect
         if (!coordination("session-name:" + id) && find_session(live, id) == live.end())
             break;
     }
-    metadata("session-name:" + id, codec::encode(value::map{{"parent", parent}}));
+    // A handle works where the call put it, else where its parent works.
+    auto where = !direction.empty() ? direction : parent.empty() ? std::string{} : session_direction(parent);
+    metadata("session-name:" + id, codec::encode(value::map{{"parent", parent}, {"direction", where}}));
     live.push_back(
         {.id = id, .note = in.note, .parent = parent, .touched = clock_now(), .idle = in.session_idle ? in.session_idle : constants::session_idle_seconds});
     return id;
@@ -266,7 +268,7 @@ auto local_node::impl::bind_session(const node_request& in, scope_table& table) 
         ancestor = open != table.live.end() ? open->parent : session_parent(ancestor).value_or("");
     }
     find_session(table.live, *bound)->parent = parent;
-    metadata("session-name:" + *bound, codec::encode(value::map{{"parent", parent}}));
+    metadata("session-name:" + *bound, codec::encode(value::map{{"parent", parent}, {"direction", session_direction(*bound)}}));
     return *bound;
 }
 
@@ -1952,7 +1954,8 @@ void local_node::impl::check_scope_locks(const node_request& in, const std::vect
     auto records = scope_locks();
     const auto live = sessions();
     // A session's own scopes never stand in its way, and text outside every held scope is free to edit.
-    std::erase_if(records, [&](const auto& record) { return can_claim(record, live, in.session); });
+    // Locks hold only within one projection: a handle on another direction never stands in the way.
+    std::erase_if(records, [&](const auto& record) { return can_claim(record, live, in.session) || session_direction(record.session) != direction; });
     if (records.empty())
         return;
     auto current = source.projection(prior);
@@ -2278,7 +2281,7 @@ void local_node::impl::check_history_locks(const node_request& in, const std::ve
         return;
     auto records = scope_locks(std::cref(prior));
     const auto live = sessions();
-    std::erase_if(records, [&](const auto& record) { return can_claim(record, live, in.session); });
+    std::erase_if(records, [&](const auto& record) { return can_claim(record, live, in.session) || session_direction(record.session) != direction; });
     if (records.empty())
         return;
     auto before = source.projection(prior);

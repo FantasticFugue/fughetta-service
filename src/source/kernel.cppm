@@ -1055,7 +1055,9 @@ public:
     }
     // The contributions holding an effect that the events of `selected` depend on and that is neither active within `heads` nor
     // among `selected`: activating `selected` alone would leave those dependencies missing.
-    auto missing_dependencies(const std::vector<std::string>& heads, const std::vector<std::string>& selected) const -> std::vector<std::string> {
+    // Dependencies of the selected effects that are inactive, or that the caller is switching off.
+    auto missing_dependencies(const std::vector<std::string>& heads, const std::vector<std::string>& selected,
+                              const std::set<std::string, std::less<>>& off = {}) const -> std::vector<std::string> {
         auto bits = closure(heads);
         std::set<std::string, std::less<>> chosen(selected.begin(), selected.end());
         std::set<std::string, std::less<>> out;
@@ -1069,7 +1071,7 @@ public:
                     continue;
                 load_event(alias->event);
                 for (auto& dependency : event_at(alias->event).dependencies) {
-                    if (chosen.contains(dependency) || active(heads, dependency))
+                    if (chosen.contains(dependency) || (active(heads, dependency) && !off.contains(dependency)))
                         continue;
                     if (auto holder = effects_.find(dependency); holder != effects_.end())
                         for (auto* source : holder->second)

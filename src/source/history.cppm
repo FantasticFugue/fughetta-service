@@ -367,7 +367,22 @@ auto local_node::impl::previous_revision(const std::string& version) const -> st
 }
 
 void local_node::impl::root_at(const std::vector<std::string>& frontier) {
-    record_head(frontier);
+    if (direction.empty()) {
+        record_head(frontier);
+        head = frontier;
+        number_directions();
+        return;
+    }
+    // A direction's revision is numbered like main's; only the direction's own frontier moves.
+    ensure_kernel();
+    const auto id = version(frontier);
+    if (const auto parent = head ? version(*head) : std::string{}; parent != id)
+        record_revision(id, source.frontier(frontier), *source.projection(frontier), parent);
+    name_revision(id);
+    statement q{*db, "UPDATE directions SET frontier_json=?2 WHERE name=?1"};
+    q.text(1, direction);
+    q.text(2, json::write(frontier));
+    q.next();
     head = frontier;
 }
 
@@ -872,6 +887,12 @@ auto local_node::impl::selection(const std::string& select, const std::vector<st
                 out.push_back(rows.data(0));
         if (out.empty())
             fail("not_found", first == last ? select + " names no contribution" : "no contribution produced a revision in " + select);
+    } else if (direction_head(select)) {
+        for (const auto& [number, event] : source.numbered_contributions(heads))
+            if (const std::string id{event}; contribution_direction(id) == select)
+                out.push_back(id);
+        if (out.empty())
+            fail("not_found", "direction " + select + " has no contributions");
     } else {
         for (const auto& [number, event] : source.numbered_contributions(heads)) {
             const std::string id{event};
@@ -1047,6 +1068,8 @@ auto local_node::impl::commit(const node_request& in, const std::string& request
     record.next();
     if (!in.session.empty())
         metadata("receipt-session:" + id, codec::encode(value::map{{"id", in.session}}));
+    if (!direction.empty())
+        metadata("receipt-direction:" + id, codec::encode(value::map{{"name", direction}}));
     binding(in.operation, request_digest, id);
     root_at(frontier);
     return id;

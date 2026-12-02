@@ -353,9 +353,10 @@ auto contract_candidates(services& s, const std::string& project, const std::str
 }
 
 // The frontier of a version of a worldline, or of its current state when no version is named.
-auto selected(services& s, const std::string& project, const std::string& worldline, const std::string& version, const worlds::actor& actor)
-    -> coroutine::task<nodes::node_reply> {
-    co_return co_await node_call(s, project, {.action = "tree", .worldline = worldline, .revision = version}, actor, true);
+// The tree at a revision, or at the head of the projection the handle reads.
+auto selected(services& s, const std::string& project, const std::string& worldline, const std::string& version, const worlds::actor& actor,
+              const std::string& session = {}) -> coroutine::task<nodes::node_reply> {
+    co_return co_await node_call(s, project, {.action = "tree", .worldline = worldline, .revision = version, .session = session}, actor, true);
 }
 
 using change_kind = json::literal<"edit", "replace", "write", "create", "remove", "move", "mode">;
@@ -647,6 +648,8 @@ struct source_operations {
         json::described<"Reverse dependent contributions with the selected contribution", std::optional<bool>> include_dependents{};
         // reverse, redo and history from the tool surface: @N, @a..@b or a handle name.
         json::skip<std::optional<std::string>> select{};
+        // reverse and redo: the direction to act on instead of the handle's own projection.
+        json::skip<std::optional<std::string>> in{};
         json::described<"History scope by path prefix, handle or inclusive first and last contribution numbers", std::optional<nodes::history_filter>> filter{};
         // The tool and version history shows for the write, such as edit/1.
         json::skip<std::optional<std::string>> tool{};
@@ -883,14 +886,14 @@ struct source_operations {
         return out;
     }
 
-    static auto read_directory(services& s, const std::string& project, const std::string& version, std::string path, const worlds::actor& actor)
-        -> coroutine::task<output> {
+    static auto read_directory(services& s, const std::string& project, const std::string& version, std::string path, const worlds::actor& actor,
+                               const std::string& session) -> coroutine::task<output> {
         if (path.ends_with('/'))
             path.pop_back();
         if (path == ".")
             path.clear();
         const auto prefix = path.empty() ? std::string{} : path + '/';
-        auto tree = co_await selected(s, project, "main", version, actor);
+        auto tree = co_await selected(s, project, "main", version, actor, session);
         std::map<std::string, lines::entry, std::less<>> entries;
         for (const auto& file : tree.files) {
             if (!file.path.starts_with(prefix))
@@ -1090,7 +1093,7 @@ struct source_operations {
                 throw tool_error(nodes::code::invalid_record, "read names a path");
             auto version = in.version.value().value_or("");
             if (!line_read && in.known_digest.value()) {
-                auto tree = co_await node_call(s, project, {.action = "stat", .revision = version, .target = *path}, actor, true);
+                auto tree = co_await node_call(s, project, {.action = "stat", .revision = version, .session = session, .target = *path}, actor, true);
                 auto found = std::ranges::find(tree.files, *path, &nodes::file_view::path);
                 if (found == tree.files.end())
                     throw tool_error(nodes::code::missing_objects, "file not in this version");
@@ -1108,7 +1111,7 @@ struct source_operations {
             const auto& end = in.end_line.value();
             bool directory = line_read && (!path || path->empty() || *path == "." || path->ends_with('/'));
             if (!directory) {
-                auto files = co_await node_call(s, project, {.action = "read", .revision = version, .target = *path}, actor, true);
+                auto files = co_await node_call(s, project, {.action = "read", .revision = version, .session = session, .target = *path}, actor, true);
                 version = files.version;
                 auto file = std::ranges::find(files.files, *path, &nodes::file_view::path);
                 if (file == files.files.end()) {
@@ -1130,7 +1133,7 @@ struct source_operations {
             if (directory) {
                 if (start || end)
                     throw tool_error(nodes::code::invalid_record, "line ranges require a file");
-                out = co_await read_directory(s, project, version, path.value_or(""), actor);
+                out = co_await read_directory(s, project, version, path.value_or(""), actor, session);
             }
             if (line_read) {
                 out.project = project;
@@ -1153,9 +1156,12 @@ struct source_operations {
                     co_await check_unobserved_locks(s, project, session, changes, limits, actor);
                 throw tool_error("observation_required", "read the target first or supply its observed revision");
             }
-            auto observed = co_await node_call(s, project, {.action = "head", .revision = in.observed.value().value_or("")}, actor, true);
+            const auto worldline = in.in.value().value_or("main");
+            auto observed = co_await node_call(
+                s, project, {.action = "head", .worldline = worldline, .revision = in.observed.value().value_or(""), .session = session}, actor, true);
             nodes::node_request request{
                 .action = action,
+                .worldline = worldline,
                 .session = session,
                 .hold = mode == session_mode::agent && !session.empty(),
                 .note = in.intent.value().value_or("").substr(0, 200),

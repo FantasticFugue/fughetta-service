@@ -229,8 +229,16 @@ auto local_node::call(const node_request& in) -> node_reply {
             return initialize(in.genesis_nonce);
         if (s.project.empty())
             fail("wrong_project", "initialize a project first");
-        if (!in.worldline.empty() && in.worldline != "main")
-            fail(nodes::code::invalid_record, "select a project revision");
+        if (in.action == "fork")
+            return s.fork(in);
+        s.enter_direction(s.requested_direction(in));
+        const struct leave {
+            impl& s;
+            explicit leave(impl& node) : s(node) {}
+            leave(const leave&) = delete;
+            auto operator=(const leave&) -> leave& = delete;
+            ~leave() { s.leave_direction(); }
+        } on_main{s};
         if (in.action == "scope_register")
             return s.register_scopes(in);
         if (in.action == "scope_locate")
@@ -773,7 +781,8 @@ auto local_node::impl::restore_snapshot() -> bool {
 }
 
 void local_node::impl::rebuild_head() {
-    statement q{*db, "SELECT frontier FROM receipts ORDER BY rowid DESC LIMIT 1"};
+    // Main's head is the last contribution written on main; a direction's contributions join main only when adopted.
+    statement q{*db, "SELECT frontier FROM receipts WHERE 'receipt-direction:'||id NOT IN (SELECT name FROM metadata) ORDER BY rowid DESC LIMIT 1"};
     auto frontier = q.next() ? string_list(codec::decode(q.data(0)).at("frontier")) : std::vector<std::string>{};
     record_head(frontier, true);
     head = std::move(frontier);
@@ -874,6 +883,10 @@ void local_node::impl::reload(bool rebuild) {
         save_snapshot();
     data_version = observed_version;
     dirty = false;
+    if (!direction.empty()) {
+        main_head = head;
+        join_direction();
+    }
 }
 
 void local_node::impl::refresh_external() {

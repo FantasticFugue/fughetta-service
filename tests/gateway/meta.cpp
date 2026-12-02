@@ -207,17 +207,14 @@ static constexpr auto meta_suite = [] {
                 expect(!properties.get(supplied)) << tool.name << supplied;
         }
     };
-    "surface tools not yet connected name their interim tool, and main-agent tools refuse sub-agents"_test = [] {
+    "the surface lists its tools, refuses misspelled arguments, and main-agent tools refuse sub-agents"_test = [] {
         gateway_parts g;
         tools::standard::bound standard{g.services};
         native::context context;
         mcp::notifier drop;
         const worlds::actor someone{.issuer = "token", .user = "tester", .caller = "test-suite", .role = "owner"};
-        const auto pending = *cores::run(context, standard.call("fork", json::object{{"in", "probe"}}, drop, someone));
-        expect(pending.error && pending.text.starts_with("error not_implemented:") && pending.text.contains("Directions")) << pending.text;
-        // Only tools that answer are listed, so a client pays no context for the others.
         const auto& listed = standard.list();
-        expect(std::ranges::none_of(listed, [](const mcp::tool& tool) { return tool.name == "fork"; }));
+        expect(std::ranges::any_of(listed, [](const mcp::tool& tool) { return tool.name == "fork"; }));
         expect(std::ranges::any_of(listed, [](const mcp::tool& tool) { return tool.name == "read"; }));
         // A misspelled argument is refused instead of writing an empty file.
         const auto misspelled = *cores::run(context, standard.call("write", json::object{{"path", "notes.txt"}, {"new_text", "kept"}}, drop, someone));

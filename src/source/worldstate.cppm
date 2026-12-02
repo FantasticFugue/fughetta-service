@@ -18,10 +18,134 @@ import difference;
 namespace nodes {
 using namespace persistence;
 
+static auto stored_strings(const std::string& text) -> std::vector<std::string> {
+    auto parsed = json::read<std::vector<std::string>>(text);
+    if (!parsed)
+        fail(nodes::code::storage_failure, "stored string array is unreadable");
+    return std::move(*parsed);
+}
+
 void local_node::impl::require_project_history(const std::vector<std::string>& frontier) {
     ensure_kernel();
-    if (std::ranges::any_of(frontier, [&](const auto& event) { return !source.includes(head.value(), event); }))
+    // A revision of any direction stays readable: a handle names the revision it read without naming its direction.
+    auto known = head.value();
+    for (auto& [_, added] : direction_heads())
+        known.insert(known.end(), added.begin(), added.end());
+    if (std::ranges::any_of(frontier, [&](const auto& event) { return !source.includes(known, event); }))
         fail("stale_frontier", "the revision is outside this project history");
+}
+
+auto local_node::impl::direction_head(std::string_view name) -> std::optional<std::vector<std::string>> {
+    statement row{*db, "SELECT frontier_json FROM directions WHERE name=?1"};
+    row.text(1, name);
+    if (!row.next())
+        return std::nullopt;
+    return stored_strings(row.data(0));
+}
+
+auto local_node::impl::direction_heads() -> std::map<std::string, std::vector<std::string>, std::less<>> {
+    std::map<std::string, std::vector<std::string>, std::less<>> out;
+    statement rows{*db, "SELECT name,frontier_json FROM directions"};
+    while (rows.next())
+        out.emplace(rows.data(0), stored_strings(rows.data(1)));
+    return out;
+}
+
+auto local_node::impl::session_direction(std::string_view session) -> std::string {
+    if (session.empty())
+        return {};
+    const auto saved = coordination("session-name:" + std::string{session});
+    if (!saved)
+        return {};
+    const auto& fields = saved->object();
+    const auto found = fields.find("direction");
+    return found == fields.end() ? std::string{} : found->second.text();
+}
+
+auto local_node::impl::contribution_direction(const std::string& id) -> std::string {
+    const auto saved = coordination("receipt-direction:" + id);
+    return saved ? saved->at("name").text() : std::string{};
+}
+
+auto local_node::impl::requested_direction(const node_request& in) -> std::string {
+    if (!in.worldline.empty() && in.worldline != "main")
+        return in.worldline;
+    return session_direction(in.session);
+}
+
+void local_node::impl::enter_direction(std::string name) {
+    if (name.empty())
+        return;
+    if (!direction_head(name))
+        fail("not_found", "no direction named " + name);
+    direction = std::move(name);
+    main_head = head;
+    join_direction();
+}
+
+void local_node::impl::join_direction() {
+    if (direction.empty() || !head)
+        return;
+    auto added = direction_head(direction);
+    if (!added)
+        fail("not_found", "no direction named " + direction);
+    ensure_kernel();
+    auto joined = *head;
+    joined.insert(joined.end(), added->begin(), added->end());
+    head = source.frontier(std::move(joined));
+}
+
+// Every direction's current state, the main line joined with it, keeps a revision number, so a handle on it can name what it read.
+void local_node::impl::number_directions() {
+    if (!head)
+        return;
+    ensure_kernel();
+    for (auto& [name, added] : direction_heads()) {
+        auto joined = *head;
+        joined.insert(joined.end(), added.begin(), added.end());
+        joined = source.frontier(std::move(joined));
+        const auto id = version(joined);
+        if (!revision_label(id).empty())
+            continue;
+        record_revision(id, joined, *source.projection(joined), version(*head));
+        name_revision(id);
+    }
+}
+
+void local_node::impl::leave_direction() {
+    if (direction.empty())
+        return;
+    head = std::move(main_head);
+    main_head.reset();
+    direction.clear();
+}
+
+auto local_node::impl::fork(const node_request& in) -> node_reply {
+    const auto& name = in.target;
+    if (name.empty() || name.size() > 64 || name == "main" || name.starts_with('@') || name.starts_with('#') ||
+        std::ranges::any_of(name, [](char c) { return !std::isalnum(static_cast<unsigned char>(c)) && c != '-' && c != '_' && c != '.'; }))
+        fail("invalid_argument", "A direction name is 1 through 64 letters, digits, '-', '_' or '.', and not main.");
+    transaction tx{*db};
+    refresh_external();
+    if (direction_head(name))
+        fail("name_conflict", "a direction named " + name + " already exists");
+    std::vector<std::string> start;
+    if (const auto& from = in.contributions.select; !from.empty()) {
+        auto added = direction_head(from);
+        if (!added)
+            fail("not_found", "no direction named " + from + "; a direction starts from another direction or from main");
+        start = std::move(*added);
+    }
+    statement insert{*db, "INSERT INTO directions(name,frontier_json) VALUES(?1,?2)"};
+    insert.text(1, name);
+    insert.text(2, json::write(start));
+    insert.next();
+    number_directions();
+    tx.commit();
+    auto out = identity();
+    out.worldline = name;
+    out.frontier = start;
+    return out;
 }
 
 void local_node::impl::expand_writes(node_request& in) {
@@ -101,12 +225,6 @@ auto local_node::impl::effects(const node_request& in, const std::vector<std::st
                 std::ranges::copy(source.effect_ids(id), std::back_inserter(selected));
         }
         selected = vector_set(std::move(selected));
-        const auto pending = std::ranges::count_if(selected, [&](const auto& id) { return source.active(heads, id) != desired; });
-        if (selected.empty())
-            fail("invalid_argument", "the selection has no reversible changes");
-        if (pending == 0)
-            fail(nodes::code::source_conflict, desired ? "the selection is already active" : "the selection was already reversed");
-        std::erase_if(selected, [&](const auto& id) { return source.active(heads, id) == desired; });
         const auto locate_files = [&](const std::string& contribution, std::vector<source_excerpt>& locations,
                                       std::set<std::pair<std::string, std::string>>& shown, const std::vector<std::string>& files) {
             const auto label = selection_label(contribution);
@@ -120,6 +238,39 @@ auto local_node::impl::effects(const node_request& in, const std::vector<std::st
             if (files.empty() && shown.emplace(label, "").second)
                 locations.push_back({.type = "dependency", .contribution = label});
         };
+        if (adopt_base) {
+            // Contributions that come along with the adopted ones but were not selected stay off in this projection.
+            std::vector<std::string> left_out;
+            for (const auto& [number, event] : source.numbered_contributions(heads)) {
+                const std::string id{event};
+                if (source.includes(*adopt_base, id) || std::ranges::contains(targets, id))
+                    continue;
+                for (auto& effect : source.effect_ids(id))
+                    if (source.active(heads, effect))
+                        left_out.push_back(std::move(effect));
+            }
+            left_out = vector_set(std::move(left_out));
+            if (const auto missing = source.missing_dependencies(heads, selected, {left_out.begin(), left_out.end()}); !missing.empty()) {
+                std::vector<source_excerpt> locations;
+                std::set<std::pair<std::string, std::string>> shown;
+                for (const auto& id : missing)
+                    locate_files(id, locations, shown, {});
+                refuse_edit("dependency_conflict", "This selection depends on contributions that are not selected. Select them too.", in, heads,
+                            std::move(locations), {});
+            }
+            std::erase_if(selected, [&](const auto& id) { return source.active(heads, id); });
+            if (!left_out.empty())
+                effects.emplace_back(value::map{{"selections", strings(left_out)}, {"type", "activate"}, {"value", false}});
+            if (!selected.empty())
+                effects.emplace_back(value::map{{"selections", strings(selected)}, {"type", "activate"}, {"value", true}});
+            return effects;
+        }
+        const auto pending = std::ranges::count_if(selected, [&](const auto& id) { return source.active(heads, id) != desired; });
+        if (selected.empty())
+            fail("invalid_argument", "the selection has no reversible changes");
+        if (pending == 0)
+            fail(nodes::code::source_conflict, desired ? "the selection is already active" : "the selection was already reversed");
+        std::erase_if(selected, [&](const auto& id) { return source.active(heads, id) == desired; });
         if (desired) {
             // Redo only what stands on active text: a contribution that wrote into text another, inactive contribution inserted needs
             // that one selected too.
@@ -371,6 +522,23 @@ auto local_node::impl::publish(const node_request& given) -> node_reply {
     for (const auto& edit : in.edits)
         if (edit.kind == nodes::edit_kind::binary || edit.kind == nodes::edit_kind::binary_create)
             required.push_back(blob(unhex(edit.text)));
+    // Redoing contributions this projection does not include adopts them: the batch descends from them, and their unselected
+    // neighbours that come along are switched off.
+    adopt_base.reset();
+    if (in.action == "redo" && !in.contributions.select.empty()) {
+        auto widened = prior;
+        for (auto& [name, frontier] : direction_heads())
+            std::ranges::copy(frontier, std::back_inserter(widened));
+        widened = source.frontier(std::move(widened));
+        auto expected = in.expected;
+        for (auto& id : selection(in.contributions.select, widened, in.session))
+            if (!source.includes(prior, id))
+                expected.push_back(std::move(id));
+        if (expected.size() != in.expected.size()) {
+            in.expected = source.frontier(std::move(expected));
+            adopt_base = prior;
+        }
+    }
     auto changes = effects(in, in.expected);
     auto batch = base_body("batch", project);
     batch["author"] = writer;
@@ -398,7 +566,8 @@ auto local_node::impl::publish(const node_request& given) -> node_reply {
     if ((in.action == "reverse" || in.action == "redo") && std::ranges::any_of(projected->conflicts, [&](const auto& conflict) {
             return conflict.starts_with("dependency:") && !std::ranges::contains(previous->conflicts, conflict);
         }))
-        fail("dependency_conflict", "A dependency changed after the observed revision. Read the current revision and retry.");
+        fail("dependency_conflict", adopt_base ? "This selection depends on contributions that are not selected. Select them too."
+                                               : "A dependency changed after the observed revision. Read the current revision and retry.");
     // Concurrent creates and moves must not silently replace a path created after the observed snapshot.
     if (in.action == "apply") {
         auto now = source.projection(prior);
@@ -488,6 +657,9 @@ auto local_node::impl::selected_heads(const std::string& selection) -> std::vect
     if (selection.empty() || selection == "@head")
         return head.value();
     const auto id = resolve_revision(selection);
+    // A direction's current state is the main line joined with it, which no write may have numbered yet.
+    if (id == version(head.value()))
+        return head.value();
     statement revision{*db, "SELECT data FROM revisions WHERE id=?1"};
     revision.text(1, id);
     if (!revision.next())

@@ -76,6 +76,108 @@ auto change(nodes::local_node& node, std::string name, const std::vector<std::st
 auto inspect(nodes::local_node& node) -> nodes::node_reply { return good(node, {.action = "inspect"}); }
 
 const auto cases = [] {
+    "a direction follows main, stays out of main reads and is adopted or withdrawn as a whole"_test = [] {
+        peers workspace;
+        auto& node = workspace.a;
+        const std::string path = "x";
+        const std::string source = "int f() {\n  return 1;\n}\nint g() {\n  return 2;\n}\n";
+        workspace.seed(path, source);
+        const auto lead = bind_agent(node, "lead");
+        good(node, {.action = "fork", .session = lead, .target = "try"});
+        expect(attempt(node, {.action = "fork", .session = lead, .target = "try"}).code == "name_conflict");
+        const auto helper = good(node, {.action = "session_bind", .worldline = "try", .agent = "helper", .parent_agent = "lead"}).coordination.get().session;
+        auto view = good(node, {.action = "head", .session = helper});
+        const auto tried = good(node, {.action = "apply",
+                                       .session = helper,
+                                       .hold = true,
+                                       .operation = op("direction edit"),
+                                       .expected = view.frontier,
+                                       .edits = {{.kind = nodes::edit_kind::edit, .path = path, .text = "7", .offset = source.find('1'), .count = 1}}});
+        expect(text(good(node, {.action = "read", .target = path}), path) == source);
+        expect(text(good(node, {.action = "read", .session = helper, .target = path}), path).contains("return 7"));
+        const auto main_head = good(node, {.action = "head", .session = lead});
+        const auto moved = good(node, {.action = "apply",
+                                       .session = lead,
+                                       .operation = op("main edit"),
+                                       .expected = main_head.frontier,
+                                       .edits = {{.kind = nodes::edit_kind::edit, .path = path, .text = "9", .offset = source.find('2'), .count = 1}}});
+        const auto followed = text(good(node, {.action = "read", .session = helper, .target = path}), path);
+        expect(followed.contains("return 7") && followed.contains("return 9")) << followed;
+        expect(!text(good(node, {.action = "read", .target = path}), path).contains("return 7"));
+        const auto adopted =
+            good(node, {.action = "redo", .session = lead, .operation = op("adopt try"), .expected = moved.frontier, .contributions = {.select = "try"}});
+        expect(text(good(node, {.action = "read", .target = path}), path) == followed);
+        good(node, {.action = "reverse", .session = lead, .operation = op("withdraw try"), .expected = adopted.frontier, .contributions = {.select = "try"}});
+        const auto withdrawn = text(good(node, {.action = "read", .target = path}), path);
+        expect(!withdrawn.contains("return 7") && withdrawn.contains("return 9")) << withdrawn;
+        expect(!tried.labels.get().revision_name.empty());
+    };
+    "adopting part of a direction needs the contributions it depends on"_test = [] {
+        peers workspace;
+        auto& node = workspace.a;
+        const std::string path = "x";
+        workspace.seed(path, "int f() {\n  return 1;\n}\n");
+        const auto lead = bind_agent(node, "lead");
+        good(node, {.action = "fork", .session = lead, .target = "try"});
+        const auto helper = good(node, {.action = "session_bind", .worldline = "try", .agent = "helper", .parent_agent = "lead"}).coordination.get().session;
+        const auto base = good(node, {.action = "head", .session = helper});
+        const auto first = good(node, {.action = "apply",
+                                       .session = helper,
+                                       .operation = op("first"),
+                                       .expected = base.frontier,
+                                       .edits = {{.kind = nodes::edit_kind::edit, .path = path, .text = "// one\n", .offset = 0}}});
+        const auto second = good(node, {.action = "apply",
+                                        .session = helper,
+                                        .operation = op("second"),
+                                        .expected = first.frontier,
+                                        .edits = {{.kind = nodes::edit_kind::edit, .path = path, .text = "two", .offset = 3, .count = 3}}});
+        const auto main_head = good(node, {.action = "head", .session = lead});
+        const auto partial = attempt(node, {.action = "redo",
+                                            .session = lead,
+                                            .operation = op("adopt second"),
+                                            .expected = main_head.frontier,
+                                            .contributions = {.select = second.labels.get().revision_name}});
+        expect(partial.code == "dependency_conflict") << partial.code << ": " << partial.reason;
+        good(node, {.action = "redo",
+                    .session = lead,
+                    .operation = op("adopt first"),
+                    .expected = main_head.frontier,
+                    .contributions = {.select = first.labels.get().revision_name}});
+        const auto main_text = text(good(node, {.action = "read", .target = path}), path);
+        expect(main_text == "// one\nint f() {\n  return 1;\n}\n") << main_text;
+    };
+    "scope locks hold only within one projection"_test = [] {
+        peers workspace;
+        auto& node = workspace.a;
+        const std::string path = "x";
+        const std::string source = "int f() {\n  return 1;\n}\n";
+        workspace.seed(path, source);
+        const auto lead = bind_agent(node, "lead");
+        const auto other = bind_agent(node, "other");
+        good(node, {.action = "fork", .session = lead, .target = "try"});
+        const auto helper = good(node, {.action = "session_bind", .worldline = "try", .agent = "helper", .parent_agent = "lead"}).coordination.get().session;
+        const auto at = source.find('1');
+        const auto held = good(node, {.action = "apply",
+                                      .session = lead,
+                                      .hold = true,
+                                      .operation = op("lead holds f"),
+                                      .expected = good(node, {.action = "head", .session = lead}).frontier,
+                                      .edits = {{.kind = nodes::edit_kind::edit, .path = path, .text = "5", .offset = at, .count = 1}}});
+        expect(attempt(node, {.action = "apply",
+                              .session = helper,
+                              .hold = true,
+                              .operation = op("helper writes f"),
+                              .expected = good(node, {.action = "head", .session = helper}).frontier,
+                              .edits = {{.kind = nodes::edit_kind::edit, .path = path, .text = "6", .offset = at, .count = 1}}})
+                   .code == "ok");
+        expect(attempt(node, {.action = "apply",
+                              .session = other,
+                              .hold = true,
+                              .operation = op("other writes f"),
+                              .expected = held.frontier,
+                              .edits = {{.kind = nodes::edit_kind::edit, .path = path, .text = "8", .offset = at, .count = 1}}})
+                   .code == "scope_conflict");
+    };
     "source search groups matching lines at a pinned revision and narrows to each position"_test = [] {
         peers workspace;
         auto base = workspace.seed("src/helper.cpp", "literal ☂\r\nother line\r\nsecond literal\r\n");

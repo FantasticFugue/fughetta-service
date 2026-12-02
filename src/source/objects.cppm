@@ -180,6 +180,7 @@ void create_schema(database& db) {
            "CREATE TABLE IF NOT EXISTS project_head(singleton INTEGER PRIMARY KEY CHECK(singleton=1), "
            "head_version TEXT NOT NULL, frontier_json TEXT NOT NULL);"
            "CREATE TABLE IF NOT EXISTS revision_numbers(number INTEGER PRIMARY KEY, version TEXT NOT NULL UNIQUE);"
+           "CREATE TABLE IF NOT EXISTS directions(name TEXT PRIMARY KEY, frontier_json TEXT NOT NULL) WITHOUT ROWID;"
            "CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY, event_id TEXT NOT NULL UNIQUE, "
            "parents_json TEXT NOT NULL, ancestors_blob BLOB NOT NULL, lamport INTEGER NOT NULL, author TEXT NOT NULL, operation TEXT NOT NULL, "
            "caller_operation TEXT NOT NULL, tool TEXT NOT NULL, intent TEXT NOT NULL, result_json TEXT NOT NULL, dependencies_json TEXT NOT NULL, "

@@ -117,6 +117,8 @@ inline auto cancelled_request(const request& r) -> std::optional<key> {
 struct call_context {
     std::optional<double> client_sync_seconds{};
     std::string project{}, agent{}, parent{}, operation{};
+    // The direction the plugin read from the line the main agent put in a sub-agent's prompt. It binds the sub-agent's handle there.
+    std::string direction{};
     // The client's Mcp-Session-Id. A call whose agent the plugin does not name uses the connection's default handle.
     std::string connection{};
     bool bounded_execution = false;
@@ -278,7 +280,8 @@ public:
                 }
                 // A project the plugin names takes the place of the endpoint's.
                 for (auto [key, field] : {std::pair{"fughetta/project", &call_context::project}, std::pair{"fughetta/agent", &call_context::agent},
-                                          std::pair{"fughetta/parent", &call_context::parent}, std::pair{"fughetta/operation", &call_context::operation}})
+                                          std::pair{"fughetta/parent", &call_context::parent}, std::pair{"fughetta/operation", &call_context::operation},
+                                          std::pair{"fughetta/direction", &call_context::direction}})
                     if (auto value = meta->get(key))
                         if (auto text = value->to_string(); text && !text->empty()) {
                             if (text->size() > 256)

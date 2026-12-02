@@ -116,8 +116,7 @@ inline auto refuse_tool(tool_refusal r) -> mcp::tool_outcome {
     return {.text = markdown::failure(data), .error = true, .data = std::move(data)};
 }
 
-// A tool declares listed = false to stay out of tools/list while remaining callable: a pending tool that only refuses with
-// not_implemented, or an interim tool the mainline does not use yet.
+// A tool declares listed = false to stay out of tools/list while remaining callable: an interim tool the mainline does not use yet.
 template <class T> inline constexpr bool listed_tool = !requires { requires !T::listed; };
 
 template <class... Tools> struct toolbox {
@@ -128,8 +127,7 @@ template <class... Tools> struct toolbox {
     public:
         explicit bound(services& s) : s_(s) {}
 
-        // What clients see: a tool that refuses every call until it is connected stays out of the list, so its description costs no
-        // context.
+        // What clients see: an interim tool stays out of the list, so its description costs no context.
         auto list() const -> const std::vector<mcp::tool>& {
             static const std::vector<mcp::tool> connected = [] {
                 std::vector<mcp::tool> out;
@@ -139,7 +137,7 @@ template <class... Tools> struct toolbox {
             return connected;
         }
 
-        // Every declared tool, connected or not, in declaration order.
+        // Every declared tool, listed or not, in declaration order.
         auto declared() const -> const std::vector<mcp::tool>& {
             static const std::vector<mcp::tool> all{describe<Tools>()...};
             return all;
@@ -180,6 +178,8 @@ template <class... Tools> struct toolbox {
             nodes::node_request request{.action = "session_bind", .agent = agent_key(who, context.agent)};
             if (!context.parent.empty())
                 request.parent_agent = agent_key(who, context.parent);
+            if (!context.direction.empty())
+                request.worldline = context.direction;
             auto reply = co_await s.files.node(s.core, project, std::move(request), who, false);
             if (reply.code != "ok")
                 throw tool_error(reply.code, std::move(reply.reason));
@@ -220,9 +220,6 @@ template <class... Tools> struct toolbox {
             if constexpr (requires { requires T::main_agent_only; })
                 if (!context.parent.empty())
                     co_return refuse_tool({"main_agent_only", std::format("{} is open to the main agent only", T::name)});
-            // A tool not connected yet binds no handle and records no use.
-            if constexpr (requires { requires !T::connected; })
-                co_return refuse_tool({"not_implemented", T::refusal()});
             auto in = json::from_value<typename T::input, json::strict>(args);
             if (!in)
                 co_return refuse_tool({"invalid_argument", std::format("{}: bad arguments: {}", T::name, in.error().what())});
