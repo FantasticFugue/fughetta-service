@@ -2221,6 +2221,10 @@ private:
                                                         log_setup_error.empty() ? std::optional{logs / log_name} : std::nullopt,
                                                         constants::log_bytes - log_bytes));
             auto& last = report.steps.back();
+            // The step log names ${reports}, not the absolute directory the child was given.
+            const auto reports_text = std::filesystem::absolute(reports).generic_string();
+            for (std::size_t at = 0; (at = last.output.find(reports_text, at)) != std::string::npos; at += std::string_view{"${reports}"}.size())
+                last.output.replace(at, reports_text.size(), "${reports}");
             last.tasks = invocation.tasks;
             ++steps_done;
             if (sink)
