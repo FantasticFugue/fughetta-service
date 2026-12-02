@@ -170,6 +170,8 @@ public:
         std::string project, worldline, version, actor;
         // The handle that started it and what it runs, for the surface tools that follow it.
         std::string handle{}, target{};
+        // A run configuration, whose output is what the caller asked for even when it passes.
+        bool program = false;
         // An analysis that may run project code, as one started by a passing run.
         bool project_code = false;
     };

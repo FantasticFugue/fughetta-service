@@ -755,6 +755,17 @@ struct edit : tool<"edit",
                 matches = std::move(apart);
             }
         }
+        if (matches.empty() && (begin != 0 || end != text.size())) {
+            // The text may sit outside the range or cross its edge; say where, so the caller widens the range instead of guessing.
+            std::vector<std::string> places;
+            for (const auto& match : find_replacements(text, 0, text.size(), old_text, shown_matches)) {
+                const auto first = syntax::line_of(text, match.begin), last = syntax::line_of(text, match.end - 1);
+                places.push_back(first == last ? std::format("{}:{}", where.path, first) : std::format("{}:{}-{}", where.path, first, last));
+            }
+            if (!places.empty())
+                throw tool_error("no_match",
+                                 std::format("old_string is not inside {}; it occurs at {}. Widen the range or drop it", where.spelled(), files::join(places)));
+        }
         if (matches.empty()) {
             const auto near = files::closest(text.substr(begin, end - begin), old_text);
             throw tool_error("no_match", near.empty() ? std::format("old_string does not occur in {}", where.spelled())

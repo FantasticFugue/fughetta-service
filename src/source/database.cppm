@@ -266,6 +266,7 @@ auto local_node::call(const node_request& in) -> node_reply {
             s.ensure_kernel();
             auto check = in;
             check.action = "apply";
+            check.hold = true;
             s.check_scope_locks(check, s.head.value(), check.symbols);
             return s.identity();
         }

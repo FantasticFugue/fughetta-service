@@ -154,17 +154,43 @@ struct start_run : tool<"run",
         return text;
     }
 
-    // The end of a step's output, cut at a line start.
-    static auto tail(std::string_view log) -> std::string {
+    // The part of a failed step's output that explains it: from a little before the first error line, at most
+    // run_log_tail bytes cut at line ends, or the end of the output when no line reads as an error.
+    static auto excerpt(std::string_view log) -> std::string {
+        static constexpr std::array marks{std::string_view{"FAILED:"},   std::string_view{"error:"},   std::string_view{"Error:"},
+                                          std::string_view{"ERROR"},     std::string_view{"fatal:"},   std::string_view{"Segmentation fault"},
+                                          std::string_view{"Assertion"}, std::string_view{"panicked"}, std::string_view{"Traceback"}};
         if (log.size() <= constants::run_log_tail)
             return std::string{log};
-        auto rest = log.substr(log.size() - constants::run_log_tail);
-        if (const auto line = rest.find('\n'); line != std::string_view::npos)
-            rest.remove_prefix(line + 1);
-        return std::string{rest};
+        auto first = std::string_view::npos;
+        for (const auto mark : marks)
+            first = std::min(first, log.find(mark));
+        if (first == std::string_view::npos) {
+            auto rest = log.substr(log.size() - constants::run_log_tail);
+            if (const auto line = rest.find('\n'); line != std::string_view::npos)
+                rest.remove_prefix(line + 1);
+            return std::string{rest};
+        }
+        // Up to three lines of lead-in, so the command that failed shows with its error.
+        auto begin = log.rfind('\n', first);
+        begin = begin == std::string_view::npos ? 0 : begin + 1;
+        for (int lines = 0; lines < 3 && begin > 0; ++lines) {
+            const auto previous = log.rfind('\n', begin - 2);
+            begin = previous == std::string_view::npos ? 0 : previous + 1;
+        }
+        auto end = std::min(log.size(), begin + constants::run_log_tail);
+        if (end < log.size())
+            if (const auto line = log.rfind('\n', end); line != std::string_view::npos && line > first)
+                end = line + 1;
+        auto text = std::string{log.substr(begin, end - begin)};
+        if (begin > 0)
+            text.insert(0, "...\n");
+        if (end < log.size())
+            text += std::format("... {} more bytes in the step's log output\n", log.size() - end);
+        return text;
     }
 
-    static auto concluded(output out, const results& done) -> output {
+    static auto concluded(output out, const results& done, bool program) -> output {
         if (done.results.empty())
             throw tool_error("failed", "The run produced no result.");
         const auto& r = done.results.front();
@@ -182,12 +208,18 @@ struct start_run : tool<"run",
                 out.tests->failures.push_back({name, detail == r.tests->failure_details.end() ? "" : detail->second});
             }
         }
-        // The log of the step that failed, or of the last step when all passed.
+        // The log of the step that failed. A passing run adds its last step's output only when that is what was asked
+        // for, as a run configuration's, or too short to matter.
         const auto failed = std::ranges::find_if(r.steps, [](const step_result& step) { return step.exit_code != 0; });
+        auto shown = r.steps.end();
         if (failed != r.steps.end())
-            out.log = tail(failed->output);
-        else if (!r.steps.empty())
-            out.log = tail(r.steps.back().output);
+            shown = failed;
+        else if (!r.steps.empty() && (program || r.steps.back().output.size() <= constants::run_passed_output))
+            shown = std::prev(r.steps.end());
+        if (shown != r.steps.end())
+            out.log = excerpt(shown->output);
+        // A step log shown whole needs no separate output.
+        const auto whole = [&](const step_result& step) { return shown != r.steps.end() && &step == &*shown && !step.truncated && out.log == step.output; };
         // An output whose bytes never reached the service is named in the error instead of listed.
         auto undelivered = [&](std::string_view name, const std::string& error) {
             out.error = (out.error ? *out.error + "\n" : std::string{}) + std::format("output {} was not delivered: {}", name, error);
@@ -199,7 +231,7 @@ struct start_run : tool<"run",
                 undelivered(file.name, file.delivery_error);
         // Each step's full log and report files are outputs too.
         for (const auto& step : r.steps) {
-            if (step.log && step.log->delivery_error.empty())
+            if (step.log && step.log->delivery_error.empty() && !whole(step))
                 out.outputs.push_back({"log/" + step.name, step.name + ".log", step.log->digest.str(), step.log->size});
             else if (step.log)
                 undelivered("log/" + step.name, step.log->delivery_error);
@@ -222,8 +254,9 @@ struct start_run : tool<"run",
         if (in.configuration.value())
             names.push_back(*in.configuration.value());
         const auto& config = effective.pick(names, target).front().get();
+        builds::target resolved;
         try {
-            builds::resolve(config.build, target);
+            resolved = builds::resolve(config.build, target);
         } catch (const std::invalid_argument& error) {
             throw tool_error("unknown_target", std::format("{} in configuration {}", error.what(), config.name));
         }
@@ -303,10 +336,13 @@ struct start_run : tool<"run",
         output out{.revision = revision, .target = target, .job = {}};
         if (!context.bounded_execution || !s.queue) {
             auto done = co_await perform(s, note);
-            co_return concluded(std::move(out), done);
+            co_return concluded(std::move(out), done, std::holds_alternative<builds::run_target>(resolved));
         }
-        auto work = co_await s.job_queue().start_execution(
-            s.core, backlog::execution_request{project, line, out.revision, worlds::identity_key(actor), in.handle.value(), target}, std::move(perform));
+        auto work =
+            co_await s.job_queue().start_execution(s.core,
+                                                   backlog::execution_request{project, line, out.revision, worlds::identity_key(actor), in.handle.value(),
+                                                                              target, std::holds_alternative<builds::run_target>(resolved)},
+                                                   std::move(perform));
         co_await follow(s, *work, std::chrono::steady_clock::now() + constants::run_budget, note);
         co_return observed(*work);
     }
@@ -337,7 +373,7 @@ struct start_run : tool<"run",
         // result() throws a cancelled job's error before `out` is handed on.
         try {
             const auto& done = work.result();
-            return concluded(std::move(out), done);
+            return concluded(std::move(out), done, work.request.program);
         } catch (const tool_error& e) {
             if (e.code != "cancelled")
                 throw;
@@ -657,7 +693,7 @@ struct configurations : tool<"configurations",
     struct summary {
         std::string name;
         bool is_default = false, enabled = true;
-        std::vector<std::string> operations{}, runs{};
+        std::vector<std::string> operations{}, tasks{}, runs{};
     };
     struct builder_entry {
         std::string name, uses;
@@ -841,6 +877,21 @@ struct configurations : tool<"configurations",
         return out;
     }
 
+    // A definition as text, without the fields left at their empty defaults; the structured result keeps them.
+    static auto stripped(json::value v) -> json::value {
+        if (auto* fields = std::get_if<json::object>(&v.data))
+            std::erase_if(*fields, [](auto& field) {
+                field.second = stripped(std::move(field.second));
+                const auto& d = field.second.data;
+                return std::holds_alternative<std::monostate>(d) || d == decltype(d){false} || d == decltype(d){std::string{}} ||
+                       d == decltype(d){json::array{}} || d == decltype(d){json::object{}};
+            });
+        else if (auto* items = std::get_if<json::array>(&v.data))
+            for (auto& item : *items)
+                item = stripped(std::move(item));
+        return v;
+    }
+
     static auto present_target(const target_entry& t) -> std::string {
         auto ports = [](const std::vector<port>& list) {
             std::vector<std::string> parts;
@@ -856,7 +907,7 @@ struct configurations : tool<"configurations",
             }
             return files::join(parts);
         };
-        auto text = std::format("{} {} in {}\n{}\n", configured::kind_text(t.kind), t.name, t.configuration, json::write(t.definition));
+        auto text = std::format("{} {} in {}\n{}\n", configured::kind_text(t.kind), t.name, t.configuration, json::write(stripped(t.definition)));
         if (!t.inputs.empty())
             text += "inputs: " + ports(t.inputs) + '\n';
         if (!t.outputs.empty())
@@ -907,11 +958,13 @@ struct configurations : tool<"configurations",
         if (out.configurations.empty())
             return "No build configurations. Define one with configure.\n";
         for (const auto& c : out.configurations) {
-            text += c.name + (c.is_default ? " (default)" : "") + (c.enabled ? "" : " (disabled)");
-            text += ": operations " + (c.operations.empty() ? std::string{"none"} : files::join(c.operations));
-            if (!c.runs.empty())
-                text += "; runs " + files::join(c.runs);
-            text += '\n';
+            // Every name listed here is a target that run accepts.
+            std::vector<std::string> parts;
+            for (const auto& [kind, names] : {std::pair{"operations", &c.operations}, {"tasks", &c.tasks}, {"runs", &c.runs}})
+                if (!names->empty())
+                    parts.push_back(std::format("{} {}", kind, files::join(*names)));
+            text += c.name + (c.is_default ? " (default)" : "") + (c.enabled ? "" : " (disabled)") + ": " +
+                    (parts.empty() ? std::string{"nothing to run"} : files::join(parts, "; ")) + '\n';
         }
         return text;
     }
@@ -949,8 +1002,13 @@ struct configurations : tool<"configurations",
                 summary entry{.name = name, .is_default = is_default(name), .enabled = c.enabled};
                 for (const auto& [operation, _] : c.operations)
                     entry.operations.push_back(operation);
-                for (const auto& [run, _] : discovered(name))
+                for (const auto& [task, _] : c.tasks)
+                    entry.tasks.push_back(task);
+                for (const auto& [run, _] : c.runs)
                     entry.runs.push_back(run);
+                for (const auto& [run, _] : discovered(name))
+                    if (!c.runs.contains(run))
+                        entry.runs.push_back(run);
                 out.configurations.push_back(std::move(entry));
             }
             co_return out;
@@ -1186,8 +1244,7 @@ inline constexpr std::string_view guidance =
     "diff, undo and redo look at and reverse your own contributions.";
 
 // The twenty tools of the surface, then the interim tools that answer until each surface tool is connected.
-using standard =
-    toolbox<surface::read, surface::grep, surface::edit, surface::write, surface::move, surface::remove, surface::start_run, surface::wait_for, surface::query,
-            surface::cancel, surface::configurations, surface::symbol, surface::usages, surface::impact, surface::diff, surface::undo, surface::redo,
-            surface::history, surface::fork, surface::configure, symbol_inspect, symbol_relations, symbol_check>;
+using standard = toolbox<surface::read, surface::grep, surface::edit, surface::write, surface::move, surface::remove, surface::start_run, surface::wait_for,
+                         surface::query, surface::cancel, surface::configurations, surface::symbol, surface::usages, surface::impact, surface::diff,
+                         surface::undo, surface::redo, surface::history, surface::fork, surface::configure, symbol_inspect, symbol_relations, symbol_check>;
 } // namespace tools

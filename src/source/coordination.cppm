@@ -2027,7 +2027,9 @@ void local_node::impl::check_contracts(const node_request& in, const std::vector
 }
 
 void local_node::impl::check_scope_locks(const node_request& in, const std::vector<std::string>& prior, std::span<const std::string> unlocated) {
-    if (in.action != "apply")
+    // Scope locks keep agents out of each other's way. A sessionless publication, such as a directory sync, comes in as an
+    // outside contribution and converges with them through the text history instead.
+    if (in.action != "apply" || !in.hold)
         return;
     auto records = scope_locks();
     const auto live = sessions();

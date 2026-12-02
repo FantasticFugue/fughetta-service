@@ -51,21 +51,25 @@ inline const administration::limits exchange_bounds{
     .request = 64 * 1024, .response = 4 * 1024 * 1024, .receive = std::chrono::seconds{5}, .wait = std::chrono::hours{2}};
 inline auto exchange_root(const std::filesystem::path& storage) -> std::filesystem::path { return storage / "admin"; }
 
-// A first import seeds the project's ignore list from the directory's top-level `.gitignore`; a negation removes the patterns it contradicts.
+// A first import seeds the project's ignore list from the directory's top-level `.gitignore` and the checkout's `.git/info/exclude`, where
+// local tool files usually sit; a negation removes the patterns it contradicts.
 inline auto seeded_ignore(const std::filesystem::path& directory) -> std::vector<std::string> {
     std::vector<std::string> out;
-    std::ifstream input{directory / ".gitignore"};
-    for (std::string line; std::getline(input, line);) {
-        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t'))
-            line.pop_back();
-        if (line.empty() || line.starts_with('#'))
-            continue;
-        if (line.starts_with('!')) {
-            auto kept = line.substr(1);
-            std::erase_if(out, [&](const std::string& pattern) { return content::ignored(pattern, kept); });
-            continue;
+    for (const auto& file : {directory / ".gitignore", directory / ".git" / "info" / "exclude"}) {
+        std::ifstream input{file};
+        for (std::string line; std::getline(input, line);) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t'))
+                line.pop_back();
+            if (line.empty() || line.starts_with('#'))
+                continue;
+            if (line.starts_with('!')) {
+                auto kept = line.substr(1);
+                std::erase_if(out, [&](const std::string& pattern) { return content::ignored(pattern, kept); });
+                continue;
+            }
+            if (!std::ranges::contains(out, line))
+                out.push_back(std::move(line));
         }
-        out.push_back(std::move(line));
     }
     return out;
 }
@@ -475,12 +479,14 @@ export int exchange_cli(int argc, char** argv) {
             std::println(std::cerr, "  {}", path);
         return 1;
     }
+    const auto counted = [](std::uint64_t n, std::string_view noun) { return std::format("{} {}{}", n, noun, n == 1 ? "" : "s"); };
     if (out->created)
         std::println("created project {}{}", order.project, out->preset.empty() ? "" : " with preset " + out->preset);
     if (order.action == gateway::project_action::bind)
-        std::println("imported {} files from {}, {}", out->files, out->directory, out->revision);
+        std::println("imported {} from {}, {}", counted(out->files, "file"), out->directory, out->revision);
     else if (order.action == gateway::project_action::sync)
-        std::println("{} changes in, {} written, {} deleted in {}, {}", out->received, out->written, out->removed, out->directory, out->revision);
+        std::println("{} in, {} written, {} deleted in {}, {}", counted(out->received, "change"), counted(out->written, "file"), counted(out->removed, "file"),
+                     out->directory, out->revision);
     else
         std::println("deleted project {}{}", order.project, out->directory.empty() ? "" : "; " + out->directory + " is left as it was");
     return 0;

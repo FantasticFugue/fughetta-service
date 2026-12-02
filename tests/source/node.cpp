@@ -882,11 +882,12 @@ const auto cases = [] {
                listed.coordination.get().locks[0].note == "rename f")
             << listed.coordination.get().locks[0].scope;
         expect(listed.coordination.get().sessions.size() == 1u && listed.coordination.get().holding_sessions.size() == 1u);
-        // The holder keeps writing there; other sessions and session-less writes are refused, naming the holder.
+        // The holder keeps writing there; other sessions are refused, naming the holder. A session-less publication, such as
+        // a directory sync, is an outside contribution and converges through the text history.
         expect(write("again", first, 19, "6").code == "ok");
         auto intruder = write("intruder", second, 19, "7");
         expect(intruder.code == "scope_conflict" && intruder.reason.contains(first) && intruder.reason.contains("rename f")) << intruder.reason;
-        expect(write("loose", "", 19, "7").code == "scope_conflict");
+        expect(write("loose", "", 19, "7").code == "ok");
         expect(write("other scope", second, 43, "8").code == "ok");
         const auto closed = good(node, {.action = "session_close", .session = first, .end_reason = "completed"});
         expect(closed.coordination.get().closures->front().released_locks == 1u);
@@ -1210,11 +1211,11 @@ const auto cases = [] {
         auto state =
             good(node, {.action = "apply", .operation = op("path-seed"), .edits = {{.kind = nodes::edit_kind::create, .path = "dir/x", .text = "text"}}});
         const auto before_move = state.version;
-        auto holder = bind_agent(node, "path-holder");
+        auto holder = bind_agent(node, "path-holder"), intruder = bind_agent(node, "path-intruder");
         auto apply = [&](std::string id, nodes::edit edit, bool owns = false) {
             auto out = attempt(node, {.action = "apply",
-                                      .session = owns ? holder : std::string{},
-                                      .hold = owns,
+                                      .session = owns ? holder : intruder,
+                                      .hold = true,
                                       .operation = op(id),
                                       .expected = state.frontier,
                                       .edits = {std::move(edit)}});
@@ -1340,8 +1341,11 @@ const auto cases = [] {
         const auto declaration = std::ranges::find(locks, path + "#first", &nodes::scope_lock::scope);
         expect(fatal(declaration != locks.end())) << locks.size() << (locks.empty() ? std::string{} : locks.front().scope);
         expect(declaration->begin == original.find("export constexpr"));
+        const auto other = bind_agent(*workspace.b, "other");
         const auto refused =
             attempt(*workspace.b, {.action = "apply",
+                                   .session = other,
+                                   .hold = true,
                                    .operation = op("change-enum"),
                                    .expected = held.frontier,
                                    .edits = {{.kind = nodes::edit_kind::edit, .path = path, .text = "c", .offset = original.find(", b") + 2, .count = 1}}});

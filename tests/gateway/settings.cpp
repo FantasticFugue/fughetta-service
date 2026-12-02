@@ -139,7 +139,7 @@ auto exercise(harness& h, ctx& io) -> coroutine::task<> {
     auto described = co_await invoke(h, io, "app", "configurations", json::object{{"target", "build"}});
     expect(!described.isError && text(described).starts_with("task build in debug")) << text(described);
     auto summary = co_await invoke(h, io, "app", "configurations");
-    expect(text(summary).contains("operations prepare; runs tests")) << text(summary);
+    expect(text(summary).contains("debug: operations prepare; tasks build, configure; runs tests")) << text(summary);
 
     auto saved = co_await h.ask(io, GET, "/api/v1/projects/app");
     expect(saved.body.contains(R"("build_dir":"build/debug")") && saved.body.contains(R"("prepare")")) << saved.body;

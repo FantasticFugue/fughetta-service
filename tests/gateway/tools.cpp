@@ -136,6 +136,9 @@ auto surface_test(tools::services& services, mcp::notifier& note, const worlds::
     expect(no_match == "no_match" && no_match_text.contains("return b + a;")) << no_match << no_match_text;
     const auto [several, several_text] = co_await refusal([&] { return edit("src/a.cpp", "int a", "long a", "e3"); });
     expect(several == "multiple_matches" && several_text.contains("src/a.cpp:1") && several_text.contains("src/a.cpp:4")) << several << several_text;
+    const auto [crossing, crossing_text] =
+        co_await refusal([&] { return edit("src/a.cpp:1-1", "int add(int a, int b) {\n    return b + a;", "int add(int a, int b) {", "e3b"); });
+    expect(crossing == "no_match" && crossing_text.contains("it occurs at src/a.cpp:1-2")) << crossing << crossing_text;
     const auto scoped = co_await edit("src/a.cpp#twice", "int a", "long a", "e4");
     expect(scoped.changed == std::vector<std::string>{"src/a.cpp:4"}) << surface::edit::present(scoped);
     const auto every = co_await edit("src/a.cpp", "a", "x", "e5", true);

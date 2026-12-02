@@ -452,6 +452,14 @@ static constexpr auto front_suite = [] {
                 expect(std::ranges::any_of(ran_view.outputs, [](const auto& o) { return o.name == "binary" && o.path == "app"; })) << ran.body;
                 const auto ran_text = json::write(ran_result.content.front());
                 expect(ran_text.contains(ran_view.revision + " build passed in ") && ran_text.contains("output binary: app (")) << ran_text;
+                // A failed step's excerpt starts just before its first error line, wherever that sits in the output.
+                std::string noise;
+                while (noise.size() < 6000)
+                    noise += "[12/90] compiling unit\n";
+                const auto excerpt = tools::surface::start_run::excerpt(noise + "[13/90] clang++ -c a.cpp\nFAILED: a.o\na.cpp:3:1: error: boom\n" + noise);
+                expect(excerpt.starts_with("...\n") && excerpt.contains("clang++ -c a.cpp\nFAILED: a.o\na.cpp:3:1: error: boom") &&
+                       excerpt.contains("more bytes in the step's log output") && excerpt.size() <= constants::run_log_tail + 64)
+                    << excerpt;
                 // History keeps the conclusion on the contribution that produced the revision.
                 const auto recorded =
                     tool_result((co_await h.mcp(io, call("history", std::format(R"({{"project":"app","select":"{}"}})", ran_view.revision)))).body);
@@ -765,7 +773,7 @@ static constexpr auto front_suite = [] {
                 const auto cancelled_view = mcp_data<tools::surface::cancel::output>(cancelled);
                 expect(cancelled_view.conclusion && cancelled_view.conclusion->status == "cancelled") << cancelled.content.front().text;
                 expect(cancelled.content.front().text.contains("cancelled, job " + name)) << cancelled.content.front().text;
-                // A job that finishes within the wait returns what a finished run returns.
+                // A job that finishes within the wait returns what a finished run returns, with a short passing output inline.
                 auto quick = [](tools::services&, mcp::notifier&) -> coroutine::task<tools::results> {
                     tools::results done{.ok = true};
                     done.results.push_back({.configuration = "test", .ok = true, .steps = {{.name = "test", .exit_code = 0, .output = "all passed\n"}}});
@@ -779,6 +787,19 @@ static constexpr auto front_suite = [] {
                 expect(result_view.state == tools::surface::wait_for::output::state_kind::finished && result_view.job && result_view.job->conclusion &&
                        result_view.job->conclusion->status == "passed" && result_view.job->log == "all passed\n")
                     << result.content.front().text;
+                // A long passing output, such as a build's warnings, stays out of the answer.
+                auto noisy = [](tools::services&, mcp::notifier&) -> coroutine::task<tools::results> {
+                    tools::results done{.ok = true};
+                    done.results.push_back(
+                        {.configuration = "test", .ok = true, .steps = {{.name = "build", .exit_code = 0, .output = std::string(2000, 'w') + "\n"}}});
+                    co_return done;
+                };
+                const auto built = co_await h.queue.start_execution(
+                    0, {.project = "app", .worldline = "main", .version = "@1", .actor = worlds::identity_key(owner), .handle = handle, .target = "build"},
+                    std::move(noisy));
+                const auto built_result = co_await ask("wait_for", std::format(R"({{"project":"app","job":"{}"}})", mnemonic::numbered(built->id)));
+                const auto built_view = mcp_data<tools::surface::wait_for::output>(built_result);
+                expect(built_view.job && built_view.job->conclusion && built_view.job->log.empty()) << built_result.content.front().text;
                 for (const auto* tool : {"wait_for", "query", "cancel"}) {
                     const auto unknown = co_await ask(tool, R"({"project":"app","job":"not-a-job"})");
                     expect(unknown.isError && json::write(*unknown.structuredContent).contains("unknown_job")) << tool << unknown.content.front().text;
