@@ -71,6 +71,9 @@ auto call(net::ip::tcp::endpoint source, jobs::node_capture request, coroutine::
 auto call(net::ip::tcp::endpoint source, jobs::node_exchange request, coroutine::stop_token stop) -> jobs::exchange_reply {
     return detail::invoke(source, std::move(request), stop);
 }
+auto call(net::ip::tcp::endpoint source, jobs::node_remove request, coroutine::stop_token stop) -> jobs::remove_reply {
+    return detail::invoke(source, std::move(request), stop);
+}
 auto call(net::ip::tcp::endpoint source, jobs::node_usage request, coroutine::stop_token stop) -> jobs::node_usage_reply {
     return detail::invoke(source, std::move(request), stop);
 }

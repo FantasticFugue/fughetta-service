@@ -511,25 +511,36 @@ The Console Worker relays these subscriptions through
 `--help` prints the public commands. The `--role` arguments are internal process
 entry points used by the supervisor and process tests.
 
-Source enters and leaves a running service through two local commands. They
+A project's source comes from a local directory through three commands. They
 talk to the instance over a private socket under `<storage>/admin` (a named
 pipe with an owner ACL on Windows) and take the same configuration file:
 
 ```sh
 build/debug/fughetta-service import app /path/to/checkout config.json
-build/debug/fughetta-service export app /path/to/checkout config.json
+build/debug/fughetta-service sync app config.json
+build/debug/fughetta-service delete app config.json
 ```
 
-The first `import` creates the project. It seeds the ignore list from the
-directory's top-level `.gitignore` and picks a preset from the top-level file
-names. Each later `import` brings in the files that changed since the last
-exchange as one contribution. `export` writes the mainline into the directory
-and removes files the mainline deleted; untracked files stay. Both keep raw
-bytes and the executable bit and skip `.git` at any depth. `export` writes
-nothing when the directory changed since the last exchange
-(`directory_changed`); import those changes first. Neither command accepts a
-directory with symbolic links, special files or files over the file limit
+`import` runs once per project. It creates the project, seeds the ignore list
+from the directory's top-level `.gitignore`, picks a preset from the top-level
+file names, imports the files as the first contribution and remembers the
+directory. A project that is already imported or already has files refuses a
+second import (`already_exists`).
+
+`sync` runs as often as needed, for example after `git pull` or before
+`git commit`. It first brings in what changed in the directory since the last
+sync as one contribution, merged with the agents' writes made in the meantime,
+then writes the merged mainline back: changed files are written, files the
+mainline deleted are removed, and files nothing changed are left as they are.
+A failed inbound step writes nothing on either side. Both steps keep raw bytes
+and the executable bit and skip `.git` at any depth. A directory with symbolic
+links, special files or files over the file limit is refused
 (`unsupported_content`).
+
+`delete` removes the project's history and configuration and leaves the
+directory alone. It refuses while the mainline holds changes the directory has
+not received (`unsynced`, listing the paths); sync first, or pass `--discard`
+to drop them.
 
 Hosted cores set `server.auth.mode` to `"trusted"`, `server.auth.workspace` to
 their immutable workspace ID, and `server.auth.front_token` to a secret shared

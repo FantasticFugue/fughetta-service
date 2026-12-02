@@ -247,8 +247,8 @@ struct history_entry {
     std::optional<bool> active{};
     // The prompt a person gave the agent tree before this contribution, and the direction it was made on.
     std::optional<std::string> prompt{}, direction{};
-    // history: true when an import or export already put the contribution in a directory.
-    std::optional<bool> exported{};
+    // history: true when the project directory already holds the contribution, from its import or a sync.
+    std::optional<bool> synced{};
     // history: the latest conclusion of each target run on the revision this contribution produced.
     std::optional<std::vector<run_conclusion>> runs{};
 };

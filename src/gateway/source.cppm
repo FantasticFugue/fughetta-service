@@ -665,7 +665,7 @@ struct source_operations {
         std::optional<bool> active{};
         std::string revision{};
         std::optional<std::string> prompt{}, direction{};
-        std::optional<bool> exported{};
+        std::optional<bool> synced{};
         std::optional<std::vector<nodes::run_conclusion>> runs{};
     };
     // One side of a changed file. Text is included up to the project's read limit; binary content never is.
@@ -1220,7 +1220,7 @@ struct source_operations {
             std::vector<history_entry> entries;
             for (auto& h : r.history)
                 entries.push_back({h.contribution, h.operation, h.intent, h.tool, h.parent_contributions, h.session, h.active, h.revision, h.prompt,
-                                   h.direction, h.exported, h.runs});
+                                   h.direction, h.synced, h.runs});
             out.project = project;
             out.version = revision_name(r.labels.get().revision_name, r.version);
             out.entries = std::move(entries);
@@ -1283,7 +1283,7 @@ struct source_operations {
             std::vector<history_entry> entries;
             for (auto& h : r.history)
                 entries.push_back({h.contribution, h.operation, h.intent, h.tool, h.parent_contributions, h.session, h.active, h.revision, h.prompt,
-                                   h.direction, h.exported, h.runs});
+                                   h.direction, h.synced, h.runs});
 
             if (!r.labels.get().revision_name.empty())
                 out.version = r.labels.get().revision_name;

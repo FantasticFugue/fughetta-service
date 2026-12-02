@@ -740,7 +740,7 @@ auto local_node::impl::history(const node_request& in, const std::vector<std::st
     if (!in.contributions.select.empty())
         for (auto& id : selection(in.contributions.select, heads, in.session))
             selected.insert(std::move(id));
-    // A contribution in the frontier a directory last agreed on is already in that directory.
+    // A contribution in the frontier the bound directory last agreed on is already in that directory.
     std::vector<std::vector<std::string>> exchanged;
     for (statement q{*db, "SELECT frontier FROM exchanges"}; q.next();)
         if (auto frontier = json::read<std::vector<std::string>>(q.data(0)))
@@ -768,7 +768,7 @@ auto local_node::impl::history(const node_request& in, const std::vector<std::st
             entry.active = std::ranges::any_of(changes, [&](const auto& effect) { return source.active(heads, effect); });
         }
         if (std::ranges::any_of(exchanged, [&](const auto& frontier) { return source.includes(frontier, id); }))
-            entry.exported = true;
+            entry.synced = true;
         const auto bytes = json::write(entry).size() + 1;
         if (matches.size() > in.limit || bytes > available - used) {
             out.truncated = true;

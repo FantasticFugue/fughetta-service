@@ -169,69 +169,81 @@ static constexpr auto cases = [] {
                 {.action = "apply", .operation = content::hash_of(op).str(), .caller_operation = op, .expected = head.frontier, .edits = std::move(edits)});
         };
 
-        auto first = exchange(jobs::exchange_action::inbound);
+        auto first = exchange(jobs::exchange_action::bind);
         expect((first.code == "ok") >> fatal) << first.reason;
-        expect(first.files == 3u && first.written == 3u && first.revision.starts_with('@'));
+        expect(first.files == 3u && first.received == 3u && first.revision.starts_with('@') && first.directory == dir.string());
         auto tree = call({.action = "tree"});
         expect(tree.files.size() == 3u);
         expect(read("a.txt") && read("a.txt")->text == "one\n");
         expect(read("bin/run.sh") && read("bin/run.sh")->executable);
         expect(!read(".git/HEAD") && !read("build/out.o"));
-        expect(exchange(jobs::exchange_action::inbound).written == 0u) << "an unchanged directory imports nothing";
+        expect(exchange(jobs::exchange_action::bind).code == nodes::code::already_exists) << "a project is imported once";
+        auto idle = exchange(jobs::exchange_action::sync);
+        expect(idle.code == "ok" && idle.received == 0u && idle.written == 0u && idle.removed == 0u) << "an unchanged directory syncs nothing";
 
         // Content and mode of one file change together; a file appears and one disappears.
         test::spit(dir / "bin/run.sh", "#!/bin/sh\nexit 0\n");
         executable(dir / "bin/run.sh", false);
         test::spit(dir / "b.txt", "two\n");
         std::filesystem::remove(dir / "data.bin");
-        auto second = exchange(jobs::exchange_action::inbound);
+        auto second = exchange(jobs::exchange_action::sync);
         expect((second.code == "ok") >> fatal) << second.reason;
-        expect(second.written == 4u);
+        expect(second.received == 4u && second.written == 0u);
         expect(read("bin/run.sh") && read("bin/run.sh")->text == "#!/bin/sh\nexit 0\n" && !read("bin/run.sh")->executable);
         expect(read("b.txt") && !read("data.bin"));
 
-        // The mainline moves on; export writes it back and leaves files it never imported alone.
+        // The mainline moves on while the directory gains a file; one sync goes both ways.
         expect(apply("edit-a", {{.kind = nodes::edit_kind::edit, .path = "a.txt", .text = "more\n", .offset = 4}}).code == "ok");
         expect(apply("remove-b", {{.kind = nodes::edit_kind::remove, .path = "b.txt"}}).code == "ok");
         expect(apply("create-c", {{.kind = nodes::edit_kind::create, .path = "src/c.txt", .text = "three\n"}}).code == "ok");
         test::spit(dir / "local.txt", "mine");
-        auto out = exchange(jobs::exchange_action::outbound);
+        auto out = exchange(jobs::exchange_action::sync);
         expect((out.code == "ok") >> fatal) << out.reason;
-        expect(out.written == 2u && out.removed == 1u);
+        expect(out.received == 1u && out.written == 2u && out.removed == 1u);
         expect(test::slurp(dir / "a.txt") == "one\nmore\n" && test::slurp(dir / "src/c.txt") == "three\n");
-        expect(!std::filesystem::exists(dir / "b.txt") && test::slurp(dir / "local.txt") == "mine");
+        expect(!std::filesystem::exists(dir / "b.txt") && read("local.txt") && read("local.txt")->text == "mine");
         expect(!runs(dir / "bin/run.sh"));
         const auto stamp = std::filesystem::last_write_time(dir / "a.txt");
-        auto again = exchange(jobs::exchange_action::outbound);
-        expect(again.code == "ok" && again.written == 0u && again.removed == 0u);
+        auto again = exchange(jobs::exchange_action::sync);
+        expect(again.code == "ok" && again.received == 0u && again.written == 0u && again.removed == 0u);
         expect(std::filesystem::last_write_time(dir / "a.txt") == stamp);
 
-        // A directory edited since the last exchange is not overwritten, and nothing else is written either.
+        // A hand edit and an agent write to the same file merge, and the directory receives the merged mainline.
         expect(apply("edit-a-again", {{.kind = nodes::edit_kind::edit, .path = "a.txt", .text = "x", .offset = 0}}).code == "ok");
         expect(apply("create-d", {{.kind = nodes::edit_kind::create, .path = "d.txt", .text = "four\n"}}).code == "ok");
-        test::spit(dir / "a.txt", "edited by hand\n");
-        auto refused = exchange(jobs::exchange_action::outbound);
-        expect(refused.code == nodes::code::directory_changed);
-        expect(refused.paths == std::vector<std::string>{"a.txt"});
-        expect(test::slurp(dir / "a.txt") == "edited by hand\n" && !std::filesystem::exists(dir / "d.txt"));
-        // History marks what an exchange already put in the directory.
-        auto exported = [&](std::string_view operation) {
+        test::spit(dir / "a.txt", "one\nmore\nby hand\n");
+        auto merged = exchange(jobs::exchange_action::sync);
+        expect((merged.code == "ok") >> fatal) << merged.reason;
+        expect(read("a.txt") && read("a.txt")->text == "xone\nmore\nby hand\n");
+        expect(test::slurp(dir / "a.txt") == "xone\nmore\nby hand\n" && test::slurp(dir / "d.txt") == "four\n");
+        // History marks what a sync already put in the directory.
+        expect(apply("create-e", {{.kind = nodes::edit_kind::create, .path = "e.txt", .text = "five\n"}}).code == "ok");
+        auto synced = [&](std::string_view operation) {
             for (const auto& entry : call({.action = "history", .max_bytes = 1 << 20, .limit = 100}).history)
                 if (entry.operation == operation)
-                    return entry.exported.value_or(false);
+                    return entry.synced.value_or(false);
             throw std::runtime_error("no contribution " + std::string{operation});
         };
-        expect(exported("create-c") && !exported("create-d"));
-        // Importing first takes the hand edit in; the next export writes the merged mainline.
-        auto resolved = exchange(jobs::exchange_action::inbound);
-        expect((resolved.code == "ok") >> fatal) << resolved.reason;
-        expect(exchange(jobs::exchange_action::outbound).code == "ok");
-        expect(test::slurp(dir / "d.txt") == "four\n");
+        expect(synced("create-d") && !synced("create-e"));
 
         std::filesystem::create_symlink("a.txt", dir / "link");
-        auto special = exchange(jobs::exchange_action::inbound);
+        auto special = exchange(jobs::exchange_action::sync);
         expect(special.code == nodes::code::unsupported_content);
         expect(special.paths == std::vector<std::string>{"link"});
+        std::filesystem::remove(dir / "link");
+
+        // Deleting keeps a mainline the directory has not received unless it is discarded, and never touches the directory.
+        auto remove = [&](bool discard) {
+            return source::call(endpoint, jobs::node_remove{.project = "app", .principal = jobs::source_identity(tester), .discard = discard});
+        };
+        auto kept = remove(false);
+        expect(kept.code == nodes::code::unsynced && kept.paths == std::vector<std::string>{"e.txt"} && !kept.removed);
+        auto gone = remove(true);
+        expect((gone.code == "ok") >> fatal) << gone.reason;
+        expect(gone.removed && gone.directory == dir.string());
+        expect(test::slurp(dir / "a.txt") == "xone\nmore\nby hand\n");
+        expect(exchange(jobs::exchange_action::sync).code == nodes::code::not_found);
+        expect(exchange(jobs::exchange_action::bind).code == "ok") << "a deleted project can be imported again";
     };
 
     "node operation receipts use the project key across workspace callers"_test = [] {

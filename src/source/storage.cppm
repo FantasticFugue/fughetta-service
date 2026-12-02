@@ -312,6 +312,29 @@ public:
         }
         return f(reading ? *selected->reader : *selected->node);
     }
+
+    // Delete the node at `root` unless `refusal` returns a reason to keep it. The map stays locked so no caller reopens the node meanwhile.
+    template <class F> auto remove(const std::filesystem::path& root, F refusal) -> std::invoke_result_t<F&, nodes::local_node&> {
+        std::lock_guard lock{mutex_};
+        if (!std::filesystem::exists(std::filesystem::symlink_status(root))) {
+            entries_.erase(root);
+            return {};
+        }
+        auto& slot = entries_[root];
+        if (!slot)
+            slot = std::make_shared<entry>();
+        auto selected = slot;
+        std::scoped_lock held{selected->mutex, selected->read_mutex, selected->initialization};
+        if (!selected->node)
+            selected->node = std::make_unique<nodes::local_node>(root);
+        if (auto kept = refusal(*selected->node))
+            return kept;
+        selected->reader.reset();
+        selected->node.reset();
+        entries_.erase(root);
+        std::filesystem::remove_all(root);
+        return {};
+    }
 };
 
 } // namespace storage

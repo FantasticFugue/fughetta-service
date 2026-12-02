@@ -242,23 +242,38 @@ struct node_capture {
     std::uint64_t file_limit = 0, project_limit = 0, workspace_limit = 0;
 };
 
-// `inbound` imports the directory into the project; `outbound` exports the mainline to it.
-enum class exchange_action { inbound, outbound };
-// Copy a directory into the project, or the mainline projection out to it. `directory` is absolute.
+// `bind` imports a directory into a project that has no files and binds the two; `sync` brings the bound directory's changes in and writes
+// the mainline back to it.
+enum class exchange_action { bind, sync };
+// `directory` is absolute and only names the directory to bind; `sync` uses the bound one.
 struct node_exchange {
     std::string project;
     std::vector<std::string> ignore;
     source_principal principal;
-    exchange_action action = exchange_action::inbound;
+    exchange_action action = exchange_action::sync;
     std::string directory;
     std::uint64_t file_limit = 0, project_limit = 0, workspace_limit = 0;
 };
 struct exchange_reply {
     std::string code = "ok", reason{};
-    // The paths that refused the exchange: unsupported files on import, files changed in the directory on export.
+    // The paths that refused the exchange: unsupported files coming in, files changed in the directory going out.
     std::vector<std::string> paths{};
-    std::uint64_t files = 0, written = 0, removed = 0;
-    std::string revision{};
+    // `received` counts the directory's changes taken into the project; `written` and `removed` count the files changed in the directory.
+    std::uint64_t files = 0, received = 0, written = 0, removed = 0;
+    std::string revision{}, directory{};
+};
+// Delete a project's history. Unless `discard` is set, refuse while the mainline holds changes its directory has not received.
+struct node_remove {
+    std::string project;
+    source_principal principal;
+    bool discard = false;
+};
+struct remove_reply {
+    std::string code = "ok", reason{};
+    // The mainline paths the bound directory has not received.
+    std::vector<std::string> paths{};
+    bool removed = false;
+    std::string directory{};
 };
 
 using step = builds::step;
@@ -751,9 +766,10 @@ using signals =
 
 using requests =
     meta::list<rpc<"node.call", node_call, nodes::node_reply>, rpc<"node.capture", node_capture, nodes::node_reply>,
-               rpc<"node.exchange", node_exchange, exchange_reply>, rpc<"node.usage", node_usage, node_usage_reply>, rpc<"hash_file", hash_file, digest>,
-               rpc<"sync.offer", sync_offer, sync_plan>, rpc<"execute.holds", tree_holds, authority_ack>, rpc<"sync.parts", source_bytes, authority_ack>,
-               rpc<"build", build_request, build_report>, rpc<"analysis", analysis_request, build_report>, rpc<"analysis.reuse", reuse_request, reuse_reply>,
+               rpc<"node.exchange", node_exchange, exchange_reply>, rpc<"node.remove", node_remove, remove_reply>,
+               rpc<"node.usage", node_usage, node_usage_reply>, rpc<"hash_file", hash_file, digest>, rpc<"sync.offer", sync_offer, sync_plan>,
+               rpc<"execute.holds", tree_holds, authority_ack>, rpc<"sync.parts", source_bytes, authority_ack>, rpc<"build", build_request, build_report>,
+               rpc<"analysis", analysis_request, build_report>, rpc<"analysis.reuse", reuse_request, reuse_reply>,
                rpc<"analysis.shard", shard_read, shard_piece>, rpc<"model.read", model_read, source_bytes>, rpc<"export.read", export_read, source_bytes>,
                rpc<"dependency.fill", dependency_fill, build_report>>;
 

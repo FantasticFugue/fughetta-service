@@ -25,7 +25,7 @@ protected:
     ~commit_check() = default;
 };
 
-// A file as a directory held it when it was last imported or exported.
+// A file as the bound directory held it when the two last agreed.
 struct exchanged_file {
     std::string path, digest;
     std::uint64_t size = 0;
@@ -59,6 +59,8 @@ public:
     void expire_idle_sessions();
     auto exchanged(std::string_view directory) const -> std::optional<exchange_record>;
     void record_exchange(std::string_view directory, const exchange_record& record);
+    // The directory the project was imported from; a project binds at most one.
+    auto bound_directory() const -> std::optional<std::string>;
     // `check`, while set, is asked as each write commits.
     void confirm_with(std::optional<std::reference_wrapper<commit_check>> check);
 };

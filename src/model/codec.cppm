@@ -22,6 +22,9 @@ inline constexpr std::string_view policy_denied = "policy_denied";
 inline constexpr std::string_view identity_conflict = "identity_conflict";
 inline constexpr std::string_view directory_changed = "directory_changed";
 inline constexpr std::string_view unsupported_content = "unsupported_content";
+inline constexpr std::string_view already_exists = "already_exists";
+inline constexpr std::string_view not_found = "not_found";
+inline constexpr std::string_view unsynced = "unsynced";
 } // namespace code
 
 struct error : std::runtime_error, util::retained_exception {

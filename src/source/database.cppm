@@ -87,6 +87,15 @@ auto local_node::exchanged(std::string_view directory) const -> std::optional<ex
     return out;
 }
 
+auto local_node::bound_directory() const -> std::optional<std::string> {
+    auto& s = *state_;
+    read_snapshot snapshot{*s.db};
+    statement q{*s.db, "SELECT directory FROM exchanges ORDER BY directory LIMIT 1"};
+    if (!q.next())
+        return std::nullopt;
+    return std::string{q.data(0)};
+}
+
 void local_node::record_exchange(std::string_view directory, const exchange_record& record) {
     auto& s = *state_;
     transaction tx{*s.db};

@@ -31,6 +31,7 @@ public:
         dispatch.on<jobs::node_call>([this, core](jobs::node_call request, auto&) { return node(core, std::move(request)); });
         dispatch.on<jobs::node_capture>([this, core](jobs::node_capture request, auto&) { return capture(core, std::move(request)); });
         dispatch.on<jobs::node_exchange>([this, core](jobs::node_exchange request, auto&) { return exchange(core, std::move(request)); });
+        dispatch.on<jobs::node_remove>([this, core](jobs::node_remove request, auto&) { return remove(core, std::move(request)); });
         dispatch.on<jobs::node_usage>([this, core](jobs::node_usage request, auto&) { return usage(core, std::move(request)); });
         try {
             auto first = co_await coroutine::deadline(io, std::chrono::seconds{10}, chan.recv());
@@ -415,6 +416,37 @@ private:
                 confirmation confirmed{*this, node, request.principal, request.workspace_limit};
                 return directories::exchange(node, request);
             });
+        });
+    }
+
+    // Deletes a project's history and working files on the core that owns the project, under its lock.
+    auto remove(std::size_t here, jobs::node_remove request) -> coroutine::task<jobs::remove_reply> {
+        config::check_name("project", request.project);
+        auto owner = std::hash<std::string_view>{}(request.project) % rt_.size();
+        if (owner == here)
+            co_return co_await erase(owner, std::move(request));
+        co_return co_await cores::call(rt_.get_scheduler(here), rt_.get_scheduler(owner), [this, owner, request] { return erase(owner, request); });
+    }
+
+    auto erase(std::size_t core, jobs::node_remove request) -> coroutine::task<jobs::remove_reply> {
+        auto& state = cores_[core];
+        auto& lock = state.locks[request.project];
+        if (!lock)
+            lock = std::make_unique<coroutine::mutex>();
+        auto held = co_await lock->lock();
+        co_return co_await io::blocking(rt_.get_scheduler(core), pool_, [this, &state, request = std::move(request)] {
+            authorize(request.principal);
+            state.projects.erase(request.project);
+            const auto root = storage_ / constants::repositories_directory / request.project;
+            jobs::remove_reply out{.removed = std::filesystem::exists(std::filesystem::symlink_status(root))};
+            auto refusal = repositories_.remove(root, [&](nodes::local_node& node) {
+                out.directory = node.bound_directory().value_or("");
+                return directories::kept(node, request.discard);
+            });
+            if (refusal)
+                return *refusal;
+            std::filesystem::remove_all(storage_ / request.project);
+            return out;
         });
     }
 

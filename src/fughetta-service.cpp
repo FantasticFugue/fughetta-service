@@ -19,7 +19,9 @@ int application(int argc, char** argv) {
                      "       fughetta-service worker run --config PATH\n"
                      "       fughetta-service public-cache-fill CONFIG DIRECTORY KEY [KEY ...]\n"
                      "       fughetta-service --role host [config.json]\n"
-                     "       fughetta-service import|export PROJECT DIRECTORY [config.json]\n"
+                     "       fughetta-service import PROJECT DIRECTORY [config.json]\n"
+                     "       fughetta-service sync PROJECT [config.json]\n"
+                     "       fughetta-service delete PROJECT [--discard] [config.json]\n"
 #if defined(FUGHETTA_ENABLE_DEVICE_ENROLLMENT)
                      "       fughetta-service pair start|status CONFIG_PATH\n"
 #endif
@@ -43,7 +45,7 @@ int application(int argc, char** argv) {
         return status->get("state").value_or(nullptr) == json::value{"error"} ? 1 : 0;
     }
 #endif
-    if (argc > 1 && (std::string_view{argv[1]} == "import" || std::string_view{argv[1]} == "export"))
+    if (argc > 1 && (std::string_view{argv[1]} == "import" || std::string_view{argv[1]} == "sync" || std::string_view{argv[1]} == "delete"))
         return exchange_cli(argc - 1, argv + 1);
     if (argc > 1 && std::string_view{argv[1]} == "worker")
         return worker_cli(argc - 1, argv + 1);

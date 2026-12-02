@@ -1211,17 +1211,18 @@ struct undo : tool<"undo", "Deactivate contributions on the main line or on dire
     }
 };
 
-struct history : tool<"history",
-                      "Contributions with revision, intent, handle, direction, whether active or exported, the latest run of each target on the "
-                      "revision, the contributions they build on and the prompt that led to them. "
-                      "Omit select for the latest; path keeps those touching that location.",
-                      &read_only_annotations> {
+struct history
+    : tool<"history",
+           "Contributions with revision, intent, handle, direction, whether active or synced to the project directory, the latest run of each target on the "
+           "revision, the contributions they build on and the prompt that led to them. "
+           "Omit select for the latest; path keeps those touching that location.",
+           &read_only_annotations> {
     static constexpr bool main_agent_only = true;
     using input = history_input;
     struct entry {
         std::string revision;
         std::optional<std::string> handle{}, intent{}, tool{}, direction{};
-        std::optional<bool> active{}, exported{};
+        std::optional<bool> active{}, synced{};
         std::optional<std::vector<nodes::run_conclusion>> runs{};
         std::vector<std::string> builds_on{};
         // The person's prompt that led to this contribution, given where it differs from the entry before.
@@ -1249,8 +1250,8 @@ struct history : tool<"history",
                 text += " on " + *item.direction;
             if (item.active && !*item.active)
                 text += " (undone)";
-            if (item.exported)
-                text += " (exported)";
+            if (item.synced)
+                text += " (synced)";
             if (item.intent)
                 text += ": " + *item.intent;
             if (!item.builds_on.empty())
@@ -1279,7 +1280,7 @@ struct history : tool<"history",
                                          .tool = item.tool.empty() ? std::nullopt : std::optional{std::move(item.tool)},
                                          .direction = std::move(item.direction),
                                          .active = item.active,
-                                         .exported = item.exported,
+                                         .synced = item.synced,
                                          .runs = std::move(item.runs),
                                          .builds_on = std::move(item.parents),
                                          .prompt = std::move(prompt)});

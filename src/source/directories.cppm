@@ -1,4 +1,4 @@
-// Import a directory into a project and export the mainline back to it, keeping relative paths, bytes and the executable bit.
+// Import a directory into a project once, then sync the two many times, keeping relative paths, bytes and the executable bit.
 export module directories;
 import std;
 import json;
@@ -46,7 +46,7 @@ auto slurp(const std::filesystem::path& path, std::uint64_t limit) -> std::strin
     return out;
 }
 
-struct import_record {
+struct exchange_note {
     std::string tool, directory;
 };
 
@@ -129,12 +129,13 @@ auto settled(nodes::local_node& node, std::string_view directory) -> std::option
 
 auto revision_name(nodes::local_node& node) -> std::string { return checked(node.call({.action = "head"}), "reading the mainline").labels.get().revision_name; }
 
-auto inbound(nodes::local_node& node, const jobs::node_exchange& in) -> jobs::exchange_reply {
-    const std::filesystem::path root{in.directory};
+// Take the directory's changes since the agreed base into the project as one contribution; the CRDT merges them with concurrent writes.
+auto inbound(nodes::local_node& node, const jobs::node_exchange& in, const std::string& directory) -> jobs::exchange_reply {
+    const std::filesystem::path root{directory};
     auto files = scan(root, in.ignore, in.file_limit);
     if (node.project_id().empty())
         checked(node.initialize(), "creating the project history");
-    auto record = settled(node, in.directory);
+    auto record = settled(node, directory);
     if (!record) {
         auto head = checked(node.call({.action = "head"}), "reading the mainline");
         auto tree = checked(node.call({.action = "tree", .revision = head.version}), "listing the mainline");
@@ -178,30 +179,31 @@ auto inbound(nodes::local_node& node, const jobs::node_exchange& in) -> jobs::ex
         edits.push_back({.kind = nodes::edit_kind::remove, .path = path});
     }
     if (!unsupported.empty())
-        throw refused{nodes::code::unsupported_content, "a file changed between text and binary; remove it in one import and add it in the next",
+        throw refused{nodes::code::unsupported_content, "a file changed between text and binary; remove it in one sync and add it in the next",
                       std::move(unsupported)};
     std::ranges::sort(staged, {}, &exchanged_file::path);
     jobs::exchange_reply out{.files = files.size()};
     if (edits.empty()) {
         record->files = std::move(staged);
-        node.record_exchange(in.directory, *record);
+        node.record_exchange(directory, *record);
         out.revision = revision_name(node);
         return out;
     }
+    const std::string_view tool = in.action == jobs::exchange_action::bind ? "import" : "sync";
     auto operation = nodes::hex(nodes::random_bytes(32));
     record->pending = operation;
     record->staged = staged;
-    node.record_exchange(in.directory, *record);
-    out.written = edits.size();
+    node.record_exchange(directory, *record);
+    out.received = edits.size();
     auto reply = node.call({.action = "apply",
                             .operation = operation,
                             .owner = node.node_id(),
                             .caller_operation = operation,
                             .expected = record->frontier,
                             .edits = std::move(edits),
-                            .intent = "import " + in.directory,
-                            .result = json::write(import_record{"workspace.import/1", in.directory}),
-                            .tool = "workspace.import/1",
+                            .intent = std::format("{} {}", tool, directory),
+                            .result = json::write(exchange_note{std::format("workspace.{}/1", tool), directory}),
+                            .tool = std::format("workspace.{}/1", tool),
                             .file_limit = in.file_limit,
                             .project_limit = in.project_limit});
     if (reply.code != nodes::code::ok) {
@@ -209,11 +211,11 @@ auto inbound(nodes::local_node& node, const jobs::node_exchange& in) -> jobs::ex
         if (reply.code != nodes::code::outcome_unknown) {
             record->pending.clear();
             record->staged.clear();
-            node.record_exchange(in.directory, *record);
+            node.record_exchange(directory, *record);
         }
-        checked(reply, "importing the directory");
+        checked(reply, "taking in the directory");
     }
-    node.record_exchange(in.directory, exchange_record{{reply.receipt}, std::move(staged), {}, {}});
+    node.record_exchange(directory, exchange_record{{reply.receipt}, std::move(staged), {}, {}});
     out.revision = reply.labels.get().revision_name;
     return out;
 }
@@ -262,7 +264,7 @@ auto bytes_of(nodes::local_node& node, const std::string& version, const exchang
     return bytes;
 }
 
-// Remove the directories a deletion emptied, up to the exported root.
+// Remove the directories a deletion emptied, up to the synced root.
 void prune(const std::filesystem::path& root, std::filesystem::path dir) {
     while (dir != root && dir.native().starts_with(root.native())) {
         std::error_code ec;
@@ -272,11 +274,10 @@ void prune(const std::filesystem::path& root, std::filesystem::path dir) {
     }
 }
 
-auto outbound(nodes::local_node& node, const jobs::node_exchange& in) -> jobs::exchange_reply {
-    const std::filesystem::path root{in.directory};
-    if (node.project_id().empty())
-        nodes::fail(nodes::code::invalid_record, "the project has no history to export");
-    auto record = settled(node, in.directory);
+// Write the mainline to the directory, refusing paths the directory changed since the agreed base.
+auto outbound(nodes::local_node& node, const std::string& directory) -> jobs::exchange_reply {
+    const std::filesystem::path root{directory};
+    auto record = settled(node, directory);
     auto head = checked(node.call({.action = "head"}), "reading the mainline");
     auto tree = checked(node.call({.action = "tree", .revision = head.version}), "listing the mainline");
     auto mainline = listed(tree);
@@ -301,7 +302,7 @@ auto outbound(nodes::local_node& node, const jobs::node_exchange& in) -> jobs::e
             (wanted.present ? writes : removals).push_back(path);
     }
     if (!changed.empty())
-        throw refused{nodes::code::directory_changed, "the directory changed since the last import or export; import it first", std::move(changed)};
+        throw refused{nodes::code::directory_changed, "the directory changed while it was synced; sync again", std::move(changed)};
     for (const auto& path : writes) {
         const auto& f = target.at(path);
         auto file = root / path;
@@ -320,22 +321,80 @@ auto outbound(nodes::local_node& node, const jobs::node_exchange& in) -> jobs::e
         prune(root, (root / path).parent_path());
     }
     if (!record || record->frontier != head.frontier || record->files != mainline)
-        node.record_exchange(in.directory, exchange_record{head.frontier, mainline, {}, {}});
+        node.record_exchange(directory, exchange_record{head.frontier, mainline, {}, {}});
     return {.files = mainline.size(), .written = writes.size(), .removed = removals.size(), .revision = head.labels.get().revision_name};
+}
+
+auto mainline_files(nodes::local_node& node) -> std::vector<exchanged_file> {
+    auto head = checked(node.call({.action = "head"}), "reading the mainline");
+    return listed(checked(node.call({.action = "tree", .revision = head.version}), "listing the mainline"));
+}
+
+auto bind(nodes::local_node& node, const jobs::node_exchange& in) -> jobs::exchange_reply {
+    if (auto bound = node.bound_directory())
+        throw refused{nodes::code::already_exists, std::format("the project was imported from {}; sync it instead", *bound), {}};
+    if (!node.project_id().empty() && !mainline_files(node).empty())
+        throw refused{nodes::code::already_exists, "the project already has files", {}};
+    auto out = inbound(node, in, in.directory);
+    out.directory = in.directory;
+    return out;
+}
+
+auto sync(nodes::local_node& node, const jobs::node_exchange& in) -> jobs::exchange_reply {
+    auto bound = node.bound_directory();
+    if (!bound)
+        throw refused{nodes::code::not_found, "the project has no directory; import one first", {}};
+    if (!std::filesystem::is_directory(*bound))
+        throw refused{nodes::code::not_found, std::format("{} is no longer a directory", *bound), {}};
+    auto in_reply = inbound(node, in, *bound);
+    auto out = outbound(node, *bound);
+    out.received = in_reply.received;
+    out.directory = *bound;
+    return out;
 }
 } // namespace detail
 
 auto exchange(nodes::local_node& node, const jobs::node_exchange& in) -> jobs::exchange_reply {
-    if (!std::filesystem::path{in.directory}.is_absolute())
-        return {.code = "invalid_argument", .reason = "the directory must be an absolute path"};
-    if (!std::filesystem::is_directory(in.directory))
-        return {.code = "invalid_argument", .reason = in.directory + " is not a directory"};
+    if (in.action == jobs::exchange_action::bind) {
+        if (!std::filesystem::path{in.directory}.is_absolute())
+            return {.code = "invalid_argument", .reason = "the directory must be an absolute path"};
+        if (!std::filesystem::is_directory(in.directory))
+            return {.code = "invalid_argument", .reason = in.directory + " is not a directory"};
+    }
     try {
-        return in.action == jobs::exchange_action::inbound ? detail::inbound(node, in) : detail::outbound(node, in);
+        return in.action == jobs::exchange_action::bind ? detail::bind(node, in) : detail::sync(node, in);
     } catch (const detail::refused& e) {
         return {.code = e.code, .reason = e.what(), .paths = e.paths};
     } catch (const nodes::error& e) {
         return {.code = e.code, .reason = e.what()};
+    }
+}
+// Why the project's history must stay: the mainline holds files its directory has not received. Empty when it may go.
+auto kept(nodes::local_node& node, bool discard) -> std::optional<jobs::remove_reply> {
+    if (discard || node.project_id().empty())
+        return std::nullopt;
+    try {
+        auto bound = node.bound_directory();
+        auto record = bound ? detail::settled(node, *bound) : std::nullopt;
+        auto agreed = detail::by_path(record ? record->files : std::vector<nodes::exchanged_file>{});
+        auto mainline = detail::by_path(detail::mainline_files(node));
+        std::vector<std::string> paths;
+        for (const auto& [path, f] : mainline)
+            if (auto was = agreed.find(path); was == agreed.end() || was->second != f)
+                paths.push_back(path);
+        for (const auto& [path, f] : agreed)
+            if (!mainline.contains(path))
+                paths.push_back(path);
+        if (paths.empty())
+            return std::nullopt;
+        std::ranges::sort(paths);
+        return jobs::remove_reply{.code = std::string{nodes::code::unsynced},
+                                  .reason = bound ? std::format("{} has not received these changes; sync first or discard them", *bound)
+                                                  : "the project has files no directory holds; discard them to delete it",
+                                  .paths = std::move(paths),
+                                  .directory = bound.value_or("")};
+    } catch (const nodes::error& e) {
+        return jobs::remove_reply{.code = e.code, .reason = e.what()};
     }
 }
 } // namespace directories

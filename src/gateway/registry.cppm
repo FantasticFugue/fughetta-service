@@ -248,14 +248,22 @@ public:
         co_return out;
     }
 
-    // Brings a local directory into the project, or writes the mainline back to it.
+    // Imports a directory into the project and binds it, or syncs the bound directory both ways.
     auto exchange(std::size_t here, std::string project, jobs::exchange_action action, std::string directory, worlds::actor actor)
         -> coroutine::task<jobs::exchange_reply> {
         auto settings = config::resolve(*config_.current(here), project);
         auto out =
             co_await remote(here, jobs::node_exchange{std::move(project), settings.ignore, jobs::source_identity(actor), action, std::move(directory),
                                                       settings.limits.max_file_bytes, settings.limits.max_project_bytes, settings.limits.max_workspace_bytes});
-        if (action == jobs::exchange_action::inbound && changed)
+        if (out.received && changed)
+            changed();
+        co_return out;
+    }
+
+    // Deletes the project's history; unless `discard` is set, the source refuses while the bound directory lacks mainline changes.
+    auto remove(std::size_t here, std::string project, bool discard, worlds::actor actor) -> coroutine::task<jobs::remove_reply> {
+        auto out = co_await remote(here, jobs::node_remove{std::move(project), jobs::source_identity(actor), discard});
+        if (out.removed && changed)
             changed();
         co_return out;
     }

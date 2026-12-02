@@ -31,16 +31,19 @@ import worker;
 #endif
 
 namespace gateway {
-// `fughetta-service import|export` reach the running service through this endpoint in the storage directory.
+// `fughetta-service import|sync|delete` reach the running service through this endpoint in the storage directory.
+enum class project_action { bind, sync, remove };
 struct exchange_order {
-    std::string action, project, directory;
+    project_action action = project_action::sync;
+    std::string project, directory{};
+    bool discard = false;
 };
 struct exchange_outcome {
     std::string code = "ok", reason{};
     std::vector<std::string> paths{};
-    std::uint64_t files = 0, written = 0, removed = 0;
-    std::string revision{};
-    bool created = false;
+    std::uint64_t files = 0, received = 0, written = 0, removed = 0;
+    std::string revision{}, directory{};
+    bool created = false, deleted = false;
     std::string preset{};
 };
 inline constexpr std::string_view exchange_endpoint = "projects";
@@ -319,33 +322,57 @@ private:
 
     auto exchange(std::string_view text) -> coroutine::task<exchange_outcome> {
         auto order = json::read<exchange_order>(text);
-        if (!order || (order->action != "import" && order->action != "export"))
-            co_return exchange_outcome{.code = "invalid_argument", .reason = "expected {action: import|export, project, directory}"};
-        const bool inbound = order->action == "import";
-        const std::filesystem::path directory{order->directory};
-        if (!directory.is_absolute() || !std::filesystem::is_directory(directory))
-            co_return exchange_outcome{.code = "invalid_argument", .reason = "the directory must be an existing absolute path"};
-        exchange_outcome out;
-        if (!hub_.current(0)->projects.contains(order->project)) {
-            if (!inbound)
+        if (!order)
+            co_return exchange_outcome{.code = "invalid_argument", .reason = "expected {action: bind|sync|remove, project, directory, discard}"};
+        config::check_name("project", order->project);
+        const auto actor = worlds::service_actor("admin");
+        const bool configured = hub_.current(0)->projects.contains(order->project);
+        if (order->action == project_action::remove) {
+            auto reply = co_await files_.remove(0, order->project, order->discard, actor);
+            if (reply.code != "ok")
+                co_return exchange_outcome{.code = reply.code, .reason = reply.reason, .paths = std::move(reply.paths), .directory = reply.directory};
+            if (!configured && !reply.removed)
                 co_return exchange_outcome{.code = "not_found", .reason = "no project named " + order->project};
-            config::settings created{.ignore = seeded_ignore(directory)};
-            if (auto recipe = recipes::detect(top_level_names(directory))) {
-                out.preset = std::string{recipe->view()};
-                created.presets = recipes::presets{{"default", recipes::preset{.recipe = *recipe}}};
-            }
-            co_await hub_.edit(0, [&](config::store& st) { st.put_project(order->project, created, 0); });
-            out.created = true;
+            if (configured)
+                co_await hub_.edit(0, [&](config::store& st) { st.remove_project(order->project); });
+            co_return exchange_outcome{.directory = reply.directory, .deleted = true};
         }
-        auto reply = co_await files_.exchange(0, order->project, inbound ? jobs::exchange_action::inbound : jobs::exchange_action::outbound, order->directory,
-                                              worlds::service_actor("admin"));
+        exchange_outcome out;
+        if (order->action == project_action::sync) {
+            if (!configured)
+                co_return exchange_outcome{.code = "not_found", .reason = "no project named " + order->project};
+        } else {
+            const std::filesystem::path directory{order->directory};
+            if (!directory.is_absolute() || !std::filesystem::is_directory(directory))
+                co_return exchange_outcome{.code = "invalid_argument", .reason = "the directory must be an existing absolute path"};
+            if (!configured) {
+                config::settings created{.ignore = seeded_ignore(directory)};
+                if (auto recipe = recipes::detect(top_level_names(directory))) {
+                    out.preset = std::string{recipe->view()};
+                    created.presets = recipes::presets{{"default", recipes::preset{.recipe = *recipe}}};
+                }
+                co_await hub_.edit(0, [&](config::store& st) { st.put_project(order->project, created, 0); });
+                out.created = true;
+            }
+        }
+        auto action = order->action == project_action::bind ? jobs::exchange_action::bind : jobs::exchange_action::sync;
+        auto reply = co_await files_.exchange(0, order->project, action, order->directory, actor);
+        // A first import that failed leaves no project behind.
+        if (reply.code != "ok" && out.created) {
+            co_await files_.remove(0, order->project, true, actor);
+            co_await hub_.edit(0, [&](config::store& st) { st.remove_project(order->project); });
+            out.created = false;
+            out.preset.clear();
+        }
         out.code = reply.code;
         out.reason = reply.reason;
         out.paths = std::move(reply.paths);
         out.files = reply.files;
+        out.received = reply.received;
         out.written = reply.written;
         out.removed = reply.removed;
         out.revision = reply.revision;
+        out.directory = reply.directory;
         co_return out;
     }
 
@@ -414,16 +441,30 @@ auto add_token(int argc, char** argv) -> int {
     return 0;
 }
 
-// `fughetta-service import|export PROJECT DIRECTORY [config.json]` asks the running service to copy a directory in or the mainline out.
+// `fughetta-service import PROJECT DIRECTORY`, `sync PROJECT` and `delete PROJECT [--discard]` ask the running service to import a directory
+// once, sync it with the mainline many times, and delete the project once. The directory is never deleted.
 export int exchange_cli(int argc, char** argv) {
-    if (argc < 3 || argc > 4)
-        throw std::invalid_argument("usage: fughetta-service import|export PROJECT DIRECTORY [config.json]");
-    const std::filesystem::path file = argc == 4 ? argv[3] : "config.json";
-    const auto doc = config::load(file);
-    auto directory = std::filesystem::weakly_canonical(std::filesystem::absolute(argv[2]));
-    if (!directory.has_filename())
-        directory = directory.parent_path();
-    const gateway::exchange_order order{.action = argv[0], .project = argv[1], .directory = directory.string()};
+    const std::string verb = argv[0];
+    argparse::ArgumentParser arguments{"fughetta-service " + verb, "", argparse::default_arguments::help};
+    arguments.add_argument("project");
+    if (verb == "import")
+        arguments.add_argument("directory");
+    if (verb == "delete")
+        arguments.add_argument("--discard").help("delete even when the directory has not received the mainline's changes").flag();
+    arguments.add_argument("config").nargs(argparse::nargs_pattern::optional).default_value(std::string{"config.json"});
+    arguments.parse_args(argc, argv);
+    const auto doc = config::load(arguments.get<std::string>("config"));
+    gateway::exchange_order order{.project = arguments.get<std::string>("project")};
+    if (verb == "import") {
+        order.action = gateway::project_action::bind;
+        auto directory = std::filesystem::weakly_canonical(std::filesystem::absolute(arguments.get<std::string>("directory")));
+        if (!directory.has_filename())
+            directory = directory.parent_path();
+        order.directory = directory.string();
+    } else if (verb == "delete") {
+        order.action = gateway::project_action::remove;
+        order.discard = arguments.get<bool>("--discard");
+    }
     auto text = administration::request(gateway::exchange_root(doc.server.storage), gateway::exchange_endpoint, json::write(order), gateway::exchange_bounds);
     auto out = json::read<gateway::exchange_outcome>(text);
     if (!out)
@@ -436,10 +477,12 @@ export int exchange_cli(int argc, char** argv) {
     }
     if (out->created)
         std::println("created project {}{}", order.project, out->preset.empty() ? "" : " with preset " + out->preset);
-    if (order.action == "import")
-        std::println("{} files, {} changed, {}", out->files, out->written, out->revision);
+    if (order.action == gateway::project_action::bind)
+        std::println("imported {} files from {}, {}", out->files, out->directory, out->revision);
+    else if (order.action == gateway::project_action::sync)
+        std::println("{} changes in, {} written, {} deleted in {}, {}", out->received, out->written, out->removed, out->directory, out->revision);
     else
-        std::println("{} written, {} deleted, {}", out->written, out->removed, out->revision);
+        std::println("deleted project {}{}", order.project, out->directory.empty() ? "" : "; " + out->directory + " is left as it was");
     return 0;
 }
 

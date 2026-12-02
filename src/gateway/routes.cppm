@@ -211,10 +211,18 @@ struct put_project : endpoint<"PUT", "/api/v1/projects/{project}", access::membe
     }
 };
 
-struct delete_project : endpoint<"DELETE", "/api/v1/projects/{project}", access::member> {
+// Deletes the project's settings and history; a directory it was imported from is left as it is.
+struct delete_project : endpoint<"DELETE", "/api/v1/projects/{project}"> {
     static auto handle(context& c, params p, const web::target&, std::string_view) -> coroutine::task<web::reply> {
-        co_await c.config.edit(c.core, [project = p[0]](config::store& st) { st.remove_project(project); });
-        co_return ok(message{std::format("project '{}' removed from the configuration; its files are kept", p[0])});
+        config::check_name("project", p[0]);
+        auto removed = co_await c.files.remove(c.core, p[0], true, *c.who);
+        if (removed.code != "ok")
+            throw std::runtime_error(std::format("cannot delete the history of '{}': {}", p[0], removed.reason));
+        if (c.config.current(c.core)->projects.contains(p[0]))
+            co_await c.config.edit(c.core, [project = p[0]](config::store& st) { st.remove_project(project); });
+        else if (!removed.removed)
+            throw config::not_found(std::format("unknown project '{}'", p[0]));
+        co_return ok(message{std::format("project '{}' deleted", p[0])});
     }
 };
 
