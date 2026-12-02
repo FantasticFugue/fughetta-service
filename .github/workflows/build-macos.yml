@@ -35,7 +35,7 @@ jobs:
         id: settings
         uses: ./.github/actions/build-settings
 
-      - uses: actions/setup-dotnet@v5
+      - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: ${{ fromJSON(steps.settings.outputs.settings).toolchain.dotnet }}
       - uses: actions/setup-java@v5
