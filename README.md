@@ -71,55 +71,45 @@ ctest --preset debug -R '^gateway\.front$'
 
 Run CTest as the current user.
 
-Build the local replay drivers with
-`cmake --build --preset debug -j1 --target mcp-replay-test source-replay-test decoder-replay-test`,
-then run `ctest --preset debug -L replay -j1`. MCP scenarios live in `tests/replay/mcp` and run independently by name. To
-record a scenario locally, provide its fixture and settings in `scenario.json`.
-For semantic scenarios, pin the corresponding `source_state` and
-`semantic_state` directories and keep the scope registration calls in the trace.
-Run `build/debug/mcp-replay-test <scenario> record` with a client feeding JSONL
-request records on standard input and reading the returned records on standard
-output. Save raw recordings in the build directory. The `candidate <output>`
-mode writes a candidate trace and its diff. Source properties take a seed count
-and optional starting seed, or a saved counterexample JSON file.
+Source properties run under CTest as `source.properties`: `source-properties`
+takes a seed count and optional starting seed, or a saved counterexample JSON
+file from `tests/source/counterexamples`, each of which is also a test. Decoder
+regressions in `tests/fuzz/regressions/<decoder>` run as
+`decoder.regression.<decoder>.<name>`.
 
 `FUGHETTA_ENABLE_FUZZING` builds `fuzz-mcp`, `fuzz-event`, and `fuzz-causal`
 with Clang. Their seed inputs are in `tests/fuzz/corpus`.
 
-Each directory in `tests/replay/mcp` that holds a `task.json` is a replay task:
-a fixed project, the prompt, the answer schema, and a judge that maps JSON
-Pointers into the answer to `equals`, `pattern` or `at_least` expectations.
-Four expectations check the answer against the run itself: `observed` requires
-the answered value to appear in a recorded tool result, `computed` requires it
-to appear in the output of a shell command run beside Fughetta, `counts`
-requires the answered number to equal the completed calls of the named tool,
-and `concluded` requires the answered outcome to match the last run of the
-named target, including runs read back through `wait_for` or `query` by job.
-Values match as whole tokens, so a size of 1 is not found inside 1024. With
-`observed`, `after` limits the search to results of the named tool's last
-completed call and later calls. For an array of names, `distinct` requires that
-many different names, each in a tool result, and `assigned` requires each to be
-in the task of a different subagent: a Codex `spawn_agent` prompt, or what a
-trace's child handle sent and received; `among` requires a value to be one of the
-names at another pointer. A host arm's `operations` map each target to the command text
-that marks a shell command as a run of it; one command counts as one run and
-its exit code concludes every target it ran. Each arm lists the tools it may
-call, and `shell` lets it run shell commands beside them; a call outside them
-fails the run, and on the host native file edits count as calls. A trace header
-names the surface it was recorded on; a trace on the `specified` surface must keep to the Fughetta arm's tools and complete its
-required ones.
-A task whose tools exist has a `trace.jsonl` whose last row,
-`{"direction":"answer","body":...}`, is judged when the trace replays. The
-`fixture` header may name a directory instead of a path map. Model runs happen
-by hand at phase exits: `mcp-replay-test <task> prompt <output> [fughetta|control]`
-writes `task.txt` (the prompt plus the arm's `context`) and `schema.json` for
-`codex exec --json`, and the event stream is stored under the task's
-`trajectories` with the judgment it received. `mcp-replay-test tests/replay/mcp summary`
-(CTest `system.replay.tasks`) validates all tasks, measures each stored
-trajectory (calls, failed calls, input, cached input and output tokens, judge
-outcome), checks recorded baselines, writes `replay-summary.json` to the
-build directory, and fails when a trajectory is judged differently from its
-record. CTest never contacts a model.
+Each directory in `tests/tasks` is a live task: a fixed project, the prompt,
+the answer schema, and a judge that maps JSON Pointers into the answer to
+`equals`, `pattern` or `at_least` expectations. Tasks are judged only from live
+model runs; no run is stored. Four expectations check the answer against the
+run itself: `observed` requires the answered value to appear in a recorded tool
+result, `computed` requires it to appear in the output of a shell command run
+beside Fughetta, `counts` requires the answered number to equal the completed
+calls of the named tool, and `concluded` requires the answered outcome to match
+the last run of the named target, including runs read back through `wait_for`
+or `query` by job. Values match as whole tokens, so a size of 1 is not found
+inside 1024. With `observed`, `after` limits the search to results of the named
+tool's last completed call and later calls. For an array of names, `distinct`
+requires that many different names, each in a tool result, and `assigned`
+requires each to be in the task of a different subagent; `among` requires a
+value to be one of the names at another pointer. Each arm lists the tools it
+may call, and `shell` lets it run shell commands beside them; a call outside
+them fails the run.
+
+The `tasks` driver has four modes:
+
+- `tasks tests/tasks check` (CTest `system.tasks`) validates every task
+  definition. CTest never contacts a model.
+- `tasks <task> serve` starts a managed workspace seeded with the task's
+  project, prints the MCP URL and token as one JSON line, and stops when
+  standard input closes.
+- `tasks <task> prompt <output> [fughetta|control]` writes `task.txt` (the
+  prompt plus the arm's `context`) and `schema.json`.
+- `tasks <task> judge <events.jsonl> fughetta|control` judges an
+  `omp --mode json` event stream and prints one row with the calls, failed
+  calls, input, cached input and output tokens, and the judgment.
 
 The debug preset builds with address and undefined-behavior sanitizers.
 `CLANG_SANITIZER` selects the sanitizers, with their matching runtimes, and

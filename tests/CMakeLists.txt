@@ -140,51 +140,40 @@ add_suite(system.projects system/projects.cpp SERVICE unofficial::sqlite3::sqlit
 
 include("${CMAKE_CURRENT_SOURCE_DIR}/platform/${CMAKE_SYSTEM_NAME}.cmake")
 
-## Data-driven replays
+## Live tasks
+#
+# Each directory in tasks/ holding a task.json is a task an omp run is judged
+# against. CTest only validates the definitions and never contacts a model.
 
-set(REPLAY_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/replay")
-add_executable(mcp-replay-test replay/mcp.cpp)
-target_link_libraries(mcp-replay-test PRIVATE testing re2::re2)
-target_compile_definitions(mcp-replay-test PRIVATE REPLAY_ROOT="${REPLAY_ROOT}" REPLAY_BUILD_ROOT="${CMAKE_BINARY_DIR}"
-  SERVICE_EXECUTABLE="$<TARGET_FILE:fughetta-service>")
-add_dependencies(mcp-replay-test fughetta-service)
+add_executable(tasks system/tasks.cpp)
+target_link_libraries(tasks PRIVATE testing re2::re2)
+target_compile_definitions(tasks PRIVATE TASKS_BUILD_ROOT="${CMAKE_BINARY_DIR}" SERVICE_EXECUTABLE="$<TARGET_FILE:fughetta-service>")
+add_dependencies(tasks fughetta-service)
+add_test(NAME system.tasks COMMAND tasks "${CMAKE_CURRENT_SOURCE_DIR}/tasks" check)
+set_tests_properties(system.tasks PROPERTIES ENVIRONMENT "${TEST_ENVIRONMENT}")
 
-function(add_replay NAME TARGET)
-  add_test(NAME "${NAME}" COMMAND "${TARGET}" ${ARGN})
-  set_tests_properties("${NAME}" PROPERTIES LABELS replay ENVIRONMENT "${TEST_ENVIRONMENT}" TIMEOUT 180)
-endfunction()
+## Properties and decoder regressions
 
-add_replay(system.replay.tokenizer mcp-replay-test "${REPLAY_ROOT}" tokens)
-add_replay(system.replay.tasks mcp-replay-test "${REPLAY_ROOT}/mcp" summary)
-file(GLOB MCP_TRACES CONFIGURE_DEPENDS "${REPLAY_ROOT}/mcp/*/trace.jsonl")
-foreach(TRACE IN LISTS MCP_TRACES)
-  cmake_path(GET TRACE PARENT_PATH DIRECTORY)
-  cmake_path(GET DIRECTORY FILENAME SCENARIO)
-  file(STRINGS "${TRACE}" HEADER LIMIT_COUNT 1 ENCODING UTF-8)
-  string(JSON SCENARIO_PLATFORM ERROR_VARIABLE NO_PLATFORM GET "${HEADER}" platform)
-  if(NOT NO_PLATFORM AND NOT CMAKE_SYSTEM_NAME STREQUAL SCENARIO_PLATFORM)
-    continue()
-  endif()
-  add_replay("system.replay.${SCENARIO}" mcp-replay-test "${DIRECTORY}")
-endforeach()
-
-add_executable(source-replay-test replay/crdt.cpp)
-target_link_libraries(source-replay-test PRIVATE testing source unofficial::sqlite3::sqlite3)
-target_compile_definitions(source-replay-test PRIVATE REPLAY_BUILD_ROOT="${CMAKE_BINARY_DIR}")
-file(GLOB SOURCE_CASES CONFIGURE_DEPENDS "${REPLAY_ROOT}/crdt/*.json")
-foreach(CASE IN LISTS SOURCE_CASES)
+add_executable(source-properties source/properties.cpp)
+target_link_libraries(source-properties PRIVATE testing source unofficial::sqlite3::sqlite3)
+target_compile_definitions(source-properties PRIVATE PROPERTIES_BUILD_ROOT="${CMAKE_BINARY_DIR}")
+add_test(NAME source.properties COMMAND source-properties 500)
+set(SOURCE_PROPERTIES_TESTS source.properties)
+file(GLOB SOURCE_COUNTEREXAMPLES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/source/counterexamples/*.json")
+foreach(CASE IN LISTS SOURCE_COUNTEREXAMPLES)
   cmake_path(GET CASE STEM NAME)
-  add_replay("source.replay.${NAME}" source-replay-test "${CASE}")
+  add_test(NAME "source.properties.${NAME}" COMMAND source-properties "${CASE}")
+  list(APPEND SOURCE_PROPERTIES_TESTS "source.properties.${NAME}")
 endforeach()
-add_replay(source.replay.properties source-replay-test 500)
+set_tests_properties(${SOURCE_PROPERTIES_TESTS} PROPERTIES ENVIRONMENT "${TEST_ENVIRONMENT}" TIMEOUT 180)
 
-add_executable(decoder-replay-test fuzz/replay.cpp)
-target_link_libraries(decoder-replay-test PRIVATE testing source)
+add_executable(decoder-regression fuzz/regression.cpp)
+target_link_libraries(decoder-regression PRIVATE testing source)
 foreach(DECODER IN ITEMS mcp event causal)
-  file(GLOB DECODER_CASES CONFIGURE_DEPENDS "${REPLAY_ROOT}/fuzz/${DECODER}/*")
+  file(GLOB DECODER_CASES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/fuzz/regressions/${DECODER}/*")
   foreach(CASE IN LISTS DECODER_CASES)
     cmake_path(GET CASE FILENAME NAME)
-    add_replay("decoder.replay.${DECODER}.${NAME}" decoder-replay-test "${DECODER}" "${CASE}")
+    add_test(NAME "decoder.regression.${DECODER}.${NAME}" COMMAND decoder-regression "${DECODER}" "${CASE}")
   endforeach()
   if(FUGHETTA_ENABLE_FUZZING)
     add_executable("fuzz-${DECODER}" "fuzz/${DECODER}.cpp")

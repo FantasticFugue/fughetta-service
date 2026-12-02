@@ -1,7 +1,6 @@
 {
-  "id": "R10",
+  "id": "T10",
   "phase": 3,
-  "status": "tools_missing",
   "prompt": "Another agent is changing the hit weight in score from 10 to 12 and is still working in that function. Change the miss penalty in the same function from 5 to 4. If your edit is refused, wait for the scope to be released and then write your change. Finally run the sample operation. Return only a JSON object with keys conflict (the error code your first edit received) and output (the exact text the sample operation printed, without the trailing newline).",
   "schema": {
     "type": "object",

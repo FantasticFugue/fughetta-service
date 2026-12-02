@@ -291,8 +291,8 @@ void run(std::uint64_t seed, std::vector<unsigned> input, const std::filesystem:
 } // namespace
 
 int main(int argc, char** argv) try {
-    test::require(argc >= 2, "usage: source-replay-test <seed count or case file>");
-    const auto root = std::filesystem::path{REPLAY_BUILD_ROOT};
+    test::require(argc >= 2, "usage: source-properties <seed count or case file>");
+    const auto root = std::filesystem::path{PROPERTIES_BUILD_ROOT};
     if (std::filesystem::is_regular_file(argv[1])) {
         struct persisted {
             std::uint64_t seed;

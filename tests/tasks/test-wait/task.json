@@ -1,7 +1,6 @@
 {
-  "id": "R3",
+  "id": "T3",
   "phase": 4,
-  "status": "tools_missing",
   "prompt": "Add a mean to the report. Summary gains a double field mean that summarize computes (0 when there are no samples); render_summary appends \" mean=\" followed by render_number of the mean; summary_tests also checks that the mean of 2 and 3 is 2.5. Run the test operation, which takes longer than a single call waits, until it finishes, then run the sample operation. Return only a JSON object with keys tests (passed or failed) and output (the exact text the sample operation printed, without the trailing newline).",
   "schema": {
     "type": "object",

@@ -1,7 +1,6 @@
 {
-  "id": "R6",
+  "id": "T6",
   "phase": 7,
-  "status": "tools_missing",
   "prompt": "Add a --json flag to report: report --json 2 3 prints {\"count\":2,\"total\":5.000000}, with the total formatted by render_number. Open two directions, assign one subagent to implement the flag in each, compare the two results by their diffs and history, and adopt the better one onto the mainline. The json_sample operation runs report --json 2 3. Return only a JSON object with keys directions (the names of the two directions you opened), adopted (the name of the adopted direction) and output (the exact text report --json 2 3 prints on the mainline afterwards, without the trailing newline).",
   "schema": {
     "type": "object",

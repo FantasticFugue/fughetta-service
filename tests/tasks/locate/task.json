@@ -1,7 +1,6 @@
 {
-  "id": "R1",
+  "id": "T1",
   "phase": 3,
-  "status": "tools_missing",
   "prompt": "Analyze the supplied read-only C++ report project. Determine the exact value printed for command-line arguments 2 3, name the function that assembles the complete output, and name the two self-test functions that main invokes. Inspect the project using the available source tools. Do not run the program or modify any files. Return only a JSON object with keys output (string), formatter (unqualified function name), self_tests (array of strings in call order). Exclude the trailing newline from output.",
   "schema": {
     "type": "object",
@@ -51,39 +50,5 @@
       "tools": []
     }
   },
-  "project": "../summary/original",
-  "trajectories": [
-    {
-      "arm": "fughetta",
-      "file": "trajectories/fughetta.codex.jsonl",
-      "model": "gpt-6.2-sol",
-      "reasoning": "low",
-      "recorded": "2026-11-27",
-      "surface": "previous",
-      "baseline": {
-        "calls": 6,
-        "failed_calls": 1,
-        "input_tokens": 161595,
-        "cached_input_tokens": 126208,
-        "output_tokens": 241
-      },
-      "passed": true
-    },
-    {
-      "arm": "control",
-      "file": "trajectories/control.codex.jsonl",
-      "model": "gpt-6.2-sol",
-      "reasoning": "low",
-      "recorded": "2026-11-27",
-      "surface": "host",
-      "baseline": {
-        "calls": 2,
-        "failed_calls": 0,
-        "input_tokens": 79059,
-        "cached_input_tokens": 51968,
-        "output_tokens": 129
-      },
-      "passed": true
-    }
-  ]
+  "project": "../summary/original"
 }

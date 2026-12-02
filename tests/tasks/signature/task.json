@@ -1,7 +1,6 @@
 {
-  "id": "R9",
+  "id": "T9",
   "phase": 5,
-  "status": "tools_missing",
   "prompt": "parse_count(std::string_view) in parse.hpp will return std::optional<int> instead of int. Before editing anything, list every call site of that function that must be revisited and the test operations that must be rerun afterwards. legacy::parse_count keeps its signature. Do not modify any file. Return only a JSON object with keys calls (path:line of each call site, one entry per line, sorted) and tests (names of the test operations, sorted).",
   "schema": {
     "type": "object",
@@ -61,23 +60,5 @@
     }
   },
   "project": "project",
-  "config": "project.json",
-  "trajectories": [
-    {
-      "arm": "control",
-      "file": "trajectories/control.codex.jsonl",
-      "model": "gpt-6.2-sol",
-      "reasoning": "low",
-      "recorded": "2026-11-28",
-      "surface": "host",
-      "passed": false,
-      "baseline": {
-        "calls": 2,
-        "failed_calls": 0,
-        "input_tokens": 76831,
-        "cached_input_tokens": 50432,
-        "output_tokens": 204
-      }
-    }
-  ]
+  "config": "project.json"
 }

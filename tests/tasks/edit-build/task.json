@@ -1,7 +1,6 @@
 {
-  "id": "R2",
+  "id": "T2",
   "phase": 4,
-  "status": "tools_missing",
   "prompt": "In the report project, change render_number so that it prints exactly two digits after the decimal point. Then build the project and run the sample operation. Do not change any other function. Return only a JSON object with key output: the exact text the sample operation printed, without the trailing newline.",
   "schema": {
     "type": "object",
