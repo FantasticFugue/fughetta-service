@@ -61,6 +61,9 @@ auto local_node::session_deadline() const -> std::optional<std::uint64_t> {
     for (const auto& session : state_->sessions())
         if (const auto deadline = session.touched + session.idle; session.touched && (!next || deadline < *next))
             next = deadline;
+    for (const auto& [_, deadline] : state_->direction_deadlines())
+        if (!next || deadline < *next)
+            next = deadline;
     return next;
 }
 

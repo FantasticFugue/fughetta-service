@@ -121,6 +121,33 @@ const auto cases = [] {
                     .edits = {{.kind = nodes::edit_kind::create, .path = "late.txt", .text = "on main"}}});
         expect(text(good(node, {.action = "read", .target = "late.txt"}), "late.txt") == "on main");
     };
+    "a direction nobody uses for its idle limit is reclaimed and what main adopted from it stays"_test = [] {
+        peers workspace;
+        auto& node = workspace.a;
+        workspace.seed();
+        const auto lead = bind_agent(node, "lead");
+        good(node, {.action = "fork", .session = lead, .session_idle = 1, .target = "try"});
+        const auto helper =
+            good(node, {.action = "session_bind", .worldline = "try", .agent = "helper", .parent_agent = "lead", .session_idle = 1}).coordination.get().session;
+        good(node, {.action = "apply",
+                    .session = helper,
+                    .operation = op("tried"),
+                    .expected = good(node, {.action = "head", .session = helper}).frontier,
+                    .edits = {{.kind = nodes::edit_kind::create, .path = "tried.txt", .text = "kept"}}});
+        expect(node.session_deadline().has_value());
+        good(node, {.action = "redo",
+                    .session = lead,
+                    .operation = op("adopt"),
+                    .expected = good(node, {.action = "head", .session = lead}).frontier,
+                    .contributions = {.select = "try"}});
+        expect(attempt(node, {.action = "fork", .session = lead, .target = "try"}).code == "name_conflict");
+        test::eventually([&] {
+            node.expire_idle_sessions();
+            return attempt(node, {.action = "head", .worldline = "try"}).code == "not_found";
+        });
+        expect(text(good(node, {.action = "read", .target = "tried.txt"}), "tried.txt") == "kept");
+        good(node, {.action = "fork", .session = lead, .target = "try"});
+    };
     "adopting part of a direction needs the contributions it depends on"_test = [] {
         peers workspace;
         auto& node = workspace.a;

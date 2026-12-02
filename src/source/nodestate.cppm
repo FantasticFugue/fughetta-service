@@ -286,6 +286,10 @@ struct local_node::impl {
     auto sessions() -> std::vector<session_record>;
     void save_sessions(const std::vector<session_record>& live);
     void expire_sessions();
+    // A direction's last use and how long it may then stay idle; a direction nobody uses for that long is reclaimed.
+    void use_direction(const std::string& name, std::uint64_t at, std::optional<std::uint64_t> idle = std::nullopt);
+    auto direction_deadlines() -> std::map<std::string, std::uint64_t, std::less<>>;
+    void reclaim_directions();
     // Ended sessions no longer own observations or read activity.
     void forget_sessions(const std::set<std::string, std::less<>>& ended);
     // Opens a view handle under a parent handle, making room by dropping the stalest one that holds nothing.

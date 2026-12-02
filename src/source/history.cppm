@@ -384,6 +384,7 @@ void local_node::impl::root_at(const std::vector<std::string>& frontier) {
     q.text(1, direction);
     q.text(2, json::write(frontier));
     q.next();
+    use_direction(direction, clock_now());
     head = frontier;
 }
 

@@ -146,6 +146,7 @@ auto local_node::impl::fork(const node_request& in) -> node_reply {
     insert.text(1, name);
     insert.text(2, json::write(start));
     insert.next();
+    use_direction(name, clock_now(), in.session_idle ? in.session_idle : constants::session_idle_seconds);
     number_directions();
     tx.commit();
     auto out = identity();

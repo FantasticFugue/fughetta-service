@@ -149,6 +149,11 @@ void local_node::impl::forget_sessions(const std::set<std::string, std::less<>>&
     // Its writes still owe a notice to the handles that read what they changed; with no handle left open, nobody is owed one.
     auto closed = read_records<lock_record>(*db, "closed_writes");
     auto remaining = sessions();
+    // A direction counts as used when its last handle was.
+    for (const auto& member : remaining)
+        if (ended.contains(member.id))
+            if (auto where = session_direction(member.id); !where.empty() && direction_head(where))
+                use_direction(where, member.touched);
     std::erase_if(remaining, [&](const auto& member) { return ended.contains(member.id); });
     if (remaining.empty())
         closed.clear();
@@ -175,7 +180,58 @@ static auto holds_locks(const std::vector<lock_record>& locks, std::string_view 
     return std::ranges::contains(locks, session, &lock_record::session);
 }
 
+void local_node::impl::use_direction(const std::string& name, std::uint64_t at, std::optional<std::uint64_t> idle) {
+    const auto key = "direction-used:" + name;
+    const auto saved = coordination(key);
+    if (saved && !idle && saved->at("at").number() >= at)
+        return;
+    const auto kept = idle ? *idle : saved ? saved->at("idle").number() : constants::session_idle_seconds;
+    metadata(key, codec::encode(value::map{{"at", std::max(at, saved && !idle ? saved->at("at").number() : 0)}, {"idle", kept}}));
+}
+
+// When each direction may be reclaimed: its idle limit after its last use or that of a handle bound to it, and never before
+// such a handle expires.
+auto local_node::impl::direction_deadlines() -> std::map<std::string, std::uint64_t, std::less<>> {
+    std::map<std::string, std::uint64_t, std::less<>> out;
+    const auto live = sessions();
+    for (const auto& [name, _] : direction_heads()) {
+        const auto saved = coordination("direction-used:" + name);
+        auto at = saved ? saved->at("at").number() : clock_now();
+        const auto idle = saved ? saved->at("idle").number() : constants::session_idle_seconds;
+        auto deadline = at + idle;
+        for (const auto& session : live)
+            if (session_direction(session.id) == name)
+                deadline = std::max({deadline, session.touched + idle, session.touched + session.idle});
+        out.emplace(name, deadline);
+    }
+    return out;
+}
+
+// A direction nobody wrote to or worked on for its idle limit is dropped; contributions already adopted stay on the main line.
+void local_node::impl::reclaim_directions() {
+    const auto now = clock_now();
+    auto due = [now](const auto& entry) { return entry.second <= now; };
+    if (std::ranges::none_of(direction_deadlines(), due))
+        return;
+    transaction tx{*db};
+    refresh_external();
+    statement drop{*db, "DELETE FROM directions WHERE name=?1"};
+    statement forget{*db, "DELETE FROM metadata WHERE name=?1"};
+    for (const auto& [name, deadline] : direction_deadlines()) {
+        if (deadline > now)
+            continue;
+        drop.text(1, name);
+        drop.next();
+        drop.reset();
+        forget.text(1, "direction-used:" + name);
+        forget.next();
+        forget.reset();
+    }
+    tx.commit();
+}
+
 void local_node::impl::expire_sessions() {
+    reclaim_directions();
     const auto now = clock_now();
     auto expired = [now](const session_record& session) { return now >= session.touched && now - session.touched >= session.idle; };
     if (std::ranges::none_of(sessions(), expired))
