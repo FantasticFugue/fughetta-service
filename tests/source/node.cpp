@@ -146,6 +146,45 @@ const auto cases = [] {
         const auto main_text = text(good(node, {.action = "read", .target = path}), path);
         expect(main_text == "// one\nint f() {\n  return 1;\n}\n") << main_text;
     };
+    "a sub-agent undoes only its own and its descendants' contributions, on its own projection"_test = [] {
+        peers workspace;
+        auto& node = workspace.a;
+        const std::string path = "x";
+        workspace.seed(path, "a\nb\nc\n");
+        const auto lead = bind_agent(node, "lead");
+        const auto helper = bind_agent(node, "helper", "lead");
+        const auto nested = bind_agent(node, "nested", "helper");
+        const auto write = [&](const std::string& session, std::string name, std::size_t offset) {
+            return good(node, {.action = "apply",
+                               .session = session,
+                               .operation = op(name),
+                               .expected = good(node, {.action = "head", .session = session}).frontier,
+                               .edits = {{.kind = nodes::edit_kind::edit, .path = path, .text = "!", .offset = offset}}});
+        };
+        const auto by_lead = write(lead, "by lead", 0);
+        const auto by_nested = write(nested, "by nested", 2);
+        const auto head = [&] { return good(node, {.action = "head", .session = helper}).frontier; };
+        const auto foreign = attempt(node, {.action = "reverse",
+                                            .session = helper,
+                                            .operation = op("helper undoes lead"),
+                                            .expected = head(),
+                                            .contributions = {.select = by_lead.labels.get().revision_name}});
+        expect(foreign.code == "not_yours") << foreign.code << ": " << foreign.reason;
+        good(node, {.action = "fork", .session = lead, .target = "try"});
+        const auto elsewhere = attempt(node, {.action = "reverse",
+                                              .session = helper,
+                                              .worldline = "try",
+                                              .operation = op("helper undoes on try"),
+                                              .expected = head(),
+                                              .contributions = {.select = by_nested.labels.get().revision_name}});
+        expect(elsewhere.code == "not_yours") << elsewhere.code << ": " << elsewhere.reason;
+        good(node, {.action = "reverse",
+                    .session = helper,
+                    .operation = op("helper undoes nested"),
+                    .expected = head(),
+                    .contributions = {.select = by_nested.labels.get().revision_name}});
+        expect(text(good(node, {.action = "read", .target = path}), path) == "!a\nb\nc\n");
+    };
     "scope locks hold only within one projection"_test = [] {
         peers workspace;
         auto& node = workspace.a;

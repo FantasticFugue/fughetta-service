@@ -231,6 +231,9 @@ auto local_node::call(const node_request& in) -> node_reply {
             fail("wrong_project", "initialize a project first");
         if (in.action == "fork")
             return s.fork(in);
+        // A sub-agent works on its own projection; naming another one is the main agent's.
+        if ((in.action == "reverse" || in.action == "redo") && !in.worldline.empty() && in.worldline != "main" && s.session_parent(in.session))
+            fail("not_yours", "a sub-agent undoes and redoes on its own projection; omit in");
         s.enter_direction(s.requested_direction(in));
         const struct leave {
             impl& s;
