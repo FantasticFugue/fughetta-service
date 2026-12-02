@@ -183,6 +183,9 @@ public:
         execution_ticket(std::uint64_t id, execution_request request) : id(id), request(std::move(request)) {}
         const std::uint64_t id;
         const execution_request request;
+        const std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
+        // How long the last passing run of the same target in the project took, set before the ticket is handed out.
+        std::optional<double> expected{};
 
         auto done() const -> bool { return finished_.load(std::memory_order_acquire); }
         auto result() const -> const results& {
@@ -298,6 +301,8 @@ private:
     std::deque<std::uint64_t> completed_executions_;
     using validation_key = std::tuple<std::string, std::string, std::string, std::string>;
     std::map<validation_key, std::weak_ptr<execution_ticket>> validations_;
+    // By project and target: how long the last passing run took, in seconds.
+    std::map<std::pair<std::string, std::string>, double> durations_;
     // By project and configuration: the revision and the steps passing runs executed there.
     std::map<std::pair<std::string, std::string>, std::pair<std::string, std::set<std::string, std::less<>>>> passed_;
     std::size_t executing_ = 0;

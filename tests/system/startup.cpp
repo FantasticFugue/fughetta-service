@@ -85,6 +85,22 @@ static constexpr auto cases = [] {
         }
     };
 
+    "a storage path too long for a Unix socket still answers sync"_test = [] {
+        test::scratch tmp{"long-socket"};
+        const auto root = tmp.dir / std::string(100, 'd');
+        std::filesystem::create_directories(root);
+        auto port = test::port();
+        test::spit(root / "config.json", config::write(test::document(root, port, test::port())));
+        test::child process{clean_command(root)};
+        test::ready(process, port);
+        auto command = test::command(SERVICE_EXECUTABLE, root, {"sync", "missing", "config.json"});
+        command.env = host::environment();
+        test::child sync{std::move(command)};
+        expect(sync.wait() == 1);
+        const auto output = sync.output();
+        expect(!output.contains("administration")) << output;
+        expect(process.stop() == 0) << process.output();
+    };
     "token subcommand adds a token the gateway accepts"_test = [] {
         test::scratch tmp{"token"};
         auto port = test::port();

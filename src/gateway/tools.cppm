@@ -108,17 +108,21 @@ struct start_run : tool<"run",
         // While the job runs: the stages it has finished and the one it is in.
         std::vector<std::string> stages{};
         std::optional<std::string> stage{};
+        // How long it has run, and how long the last passing run of the same target took.
+        double elapsed = 0;
+        std::optional<double> expected{};
     };
 
     static auto present(const output& out) -> std::string {
         auto text = std::format("{} {} ", out.revision, out.target);
         if (!out.conclusion) {
-            text += std::format("running, job {}", out.job);
+            text += std::format("running for {:.0f}s{}, job {}", out.elapsed,
+                                out.expected ? std::format(" (the last passing run took {:.0f}s)", *out.expected) : std::string{}, out.job);
             for (const auto& stage : out.stages)
                 text += "\ndone: " + stage;
             if (out.stage)
                 text += "\nnow: " + *out.stage;
-            return text + "\nCall wait_for with this job.";
+            return text + "\nCall wait_for with this job; it waits up to its timeout each call.";
         }
         const auto& c = *out.conclusion;
         if (c.status == "cancelled")
@@ -368,6 +372,8 @@ struct start_run : tool<"run",
         if (!work.done()) {
             out.stages = work.stages();
             out.stage = work.progress();
+            out.elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - work.started).count();
+            out.expected = work.expected;
             return out;
         }
         // result() throws a cancelled job's error before `out` is handed on.

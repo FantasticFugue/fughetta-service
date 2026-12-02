@@ -93,6 +93,8 @@ auto backlog::start_execution(std::size_t here, execution_request request, execu
         }
         const auto id = next_id_++;
         auto ticket = std::make_shared<execution_ticket>(id, std::move(request));
+        if (const auto last = durations_.find({ticket->request.project, ticket->request.target}); last != durations_.end())
+            ticket->expected = last->second;
         executions_.emplace(id, ticket);
         if (key)
             validations_.insert_or_assign(std::move(*key), ticket);
@@ -192,6 +194,9 @@ auto backlog::execute_request(std::shared_ptr<execution_ticket> ticket, executio
     } catch (...) {
         ticket->error_ = util::capture_current_exception();
     }
+    if (ticket->result_ && ticket->result_->ok && !ticket->request.target.empty())
+        durations_.insert_or_assign(std::pair{ticket->request.project, ticket->request.target},
+                                    std::chrono::duration<double>(std::chrono::steady_clock::now() - ticket->started).count());
     ticket->finished_.store(true, std::memory_order_release);
     --executing_;
     completed_executions_.push_back(ticket->id);

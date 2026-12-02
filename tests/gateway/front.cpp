@@ -768,7 +768,8 @@ static constexpr auto front_suite = [] {
                 const auto waited_view = mcp_data<tools::surface::wait_for::output>(waited);
                 expect(waited_view.state == tools::surface::wait_for::output::state_kind::waiting && waited_view.job && !waited_view.job->conclusion)
                     << waited.content.front().text;
-                expect(waited.content.front().text.contains("Call wait_for with this job.")) << waited.content.front().text;
+                expect(waited.content.front().text.contains("test running for ") && waited.content.front().text.contains("Call wait_for with this job;"))
+                    << waited.content.front().text;
                 const auto cancelled = co_await ask("cancel", std::format(R"({{"project":"app","job":"{}"}})", name));
                 const auto cancelled_view = mcp_data<tools::surface::cancel::output>(cancelled);
                 expect(cancelled_view.conclusion && cancelled_view.conclusion->status == "cancelled") << cancelled.content.front().text;
@@ -787,6 +788,19 @@ static constexpr auto front_suite = [] {
                 expect(result_view.state == tools::surface::wait_for::output::state_kind::finished && result_view.job && result_view.job->conclusion &&
                        result_view.job->conclusion->status == "passed" && result_view.job->log == "all passed\n")
                     << result.content.front().text;
+                // A later run of the same target says how long the last passing one took.
+                auto again = [&io](tools::services&, mcp::notifier&) -> coroutine::task<tools::results> {
+                    co_await execution::schedule_after(io, 30s);
+                    co_return tools::results{.ok = true};
+                };
+                const auto repeated = co_await h.queue.start_execution(
+                    0, {.project = "app", .worldline = "main", .version = "@1", .actor = worlds::identity_key(owner), .handle = handle, .target = "test"},
+                    std::move(again));
+                expect(repeated->expected.has_value());
+                const auto repeated_name = mnemonic::numbered(repeated->id);
+                const auto repeated_state = co_await ask("query", std::format(R"({{"project":"app","job":"{}"}})", repeated_name));
+                expect(repeated_state.content.front().text.contains("(the last passing run took ")) << repeated_state.content.front().text;
+                co_await ask("cancel", std::format(R"({{"project":"app","job":"{}"}})", repeated_name));
                 // A long passing output, such as a build's warnings, stays out of the answer.
                 auto noisy = [](tools::services&, mcp::notifier&) -> coroutine::task<tools::results> {
                     tools::results done{.ok = true};

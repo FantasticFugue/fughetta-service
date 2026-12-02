@@ -32,10 +32,28 @@ struct descriptor {
     }
 };
 
+// A directory only this account can enter, for sockets whose path under the instance root is too long to bind.
+auto private_directory() -> std::filesystem::path {
+    auto directory = std::filesystem::temp_directory_path() / std::format("fughetta-{}", ::getuid());
+    if (::mkdir(directory.c_str(), 0700) != 0 && errno != EEXIST)
+        throw std::system_error(errno, std::generic_category(), "create " + directory.string());
+    struct stat seen{};
+    if (::lstat(directory.c_str(), &seen) != 0)
+        throw std::system_error(errno, std::generic_category(), "inspect " + directory.string());
+    if (!S_ISDIR(seen.st_mode) || seen.st_uid != ::getuid() || (seen.st_mode & 077) != 0)
+        throw std::runtime_error(directory.string() + " is not a private directory of this account");
+    return directory;
+}
+
 auto address(const std::filesystem::path& root) -> sockaddr_un {
     sockaddr_un local{};
     local.sun_family = AF_UNIX;
-    const auto path = (root / "admin.sock").string();
+    auto path = (root / "admin.sock").string();
+    // Server and client are the same program, so the hash of the root names the same socket for both.
+    if (path.size() >= sizeof local.sun_path)
+        path = (private_directory() /
+                std::format("{:016x}.sock", std::hash<std::string>{}(std::filesystem::weakly_canonical(std::filesystem::absolute(root)).string())))
+                   .string();
     if (path.size() >= sizeof local.sun_path)
         throw std::invalid_argument("Local administration socket path is too long");
     std::ranges::copy(path, local.sun_path);
