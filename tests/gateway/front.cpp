@@ -452,6 +452,13 @@ static constexpr auto front_suite = [] {
                 expect(std::ranges::any_of(ran_view.outputs, [](const auto& o) { return o.name == "binary" && o.path == "app"; })) << ran.body;
                 const auto ran_text = json::write(ran_result.content.front());
                 expect(ran_text.contains(ran_view.revision + " build passed in ") && ran_text.contains("output binary: app (")) << ran_text;
+                // History keeps the conclusion on the contribution that produced the revision.
+                const auto recorded =
+                    tool_result((co_await h.mcp(io, call("history", std::format(R"({{"project":"app","select":"{}"}})", ran_view.revision)))).body);
+                expect(fatal(!recorded.isError)) << recorded.content.front().text;
+                const auto runs = mcp_data<tools::surface::history::output>(recorded).contributions.at(0).runs.value_or(std::vector<nodes::run_conclusion>{});
+                expect(runs.size() == 1u && runs.front().target == "build" && runs.front().status == "passed") << recorded.content.front().text;
+                expect(recorded.content.front().text.contains("ran build: passed in ")) << recorded.content.front().text;
                 // query returns a text output inline and names the outputs when the one asked for is missing.
                 const auto fetched = co_await h.mcp(io, call("query", std::format(R"({{"project":"app","job":"{}","output":"binary"}})", ran_view.job)));
                 const auto fetched_view = mcp_data<tools::surface::query::output>(tool_result(fetched.body));

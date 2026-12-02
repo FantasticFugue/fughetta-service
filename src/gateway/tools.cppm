@@ -265,13 +265,26 @@ struct start_run : tool<"run",
                     analyzable.emplace(name, std::move(needs));
             }
         }
-        auto perform = [settings, context, project, actor, target, cacheable, line, version = head.version, job = std::move(job), configuration = config.name,
-                        ran = std::move(ran), analyzable = std::move(analyzable)](services& zero, mcp::notifier& progress) mutable -> coroutine::task<results> {
+        const auto revision = revision_name(head.labels.get().revision_name, head.version);
+        auto perform = [settings, context, project, actor, target, cacheable, line, revision, version = head.version, job = std::move(job),
+                        configuration = config.name, ran = std::move(ran),
+                        analyzable = std::move(analyzable)](services& zero, mcp::notifier& progress) mutable -> coroutine::task<results> {
             services frozen{settings, zero.workers, zero.files, zero.core, zero.queue};
             context.project = project;
             std::vector<detail::planned_job> jobs;
             jobs.push_back(std::move(job));
             auto done = co_await execute_all(frozen, context, project, target, cacheable, std::move(jobs), progress, line, version, actor, false);
+            // History shows the conclusion on the contribution that produced the revision; a record that fails costs only that.
+            if (!done.results.empty() && done.results.front().error_code != "no_worker" && revision.starts_with('@'))
+                try {
+                    const auto& r = done.results.front();
+                    co_await node_call(frozen, project,
+                                       {.action = "run_record",
+                                        .revision = revision,
+                                        .run = nodes::run_conclusion{.target = target, .status = r.ok ? "passed" : "failed", .seconds = r.seconds}},
+                                       actor);
+                } catch (const std::exception&) {
+                }
             if (analyzable.empty() || !zero.queue || done.results.empty() || !done.results.front().ok)
                 co_return done;
             const auto passed = co_await zero.job_queue().passed_steps(zero.core, project, configuration, version, std::move(ran));
@@ -286,7 +299,7 @@ struct start_run : tool<"run",
                     }
             co_return done;
         };
-        output out{.revision = revision_name(head.labels.get().revision_name, head.version), .target = target, .job = {}};
+        output out{.revision = revision, .target = target, .job = {}};
         if (!context.bounded_execution || !s.queue) {
             auto done = co_await perform(s, note);
             co_return concluded(std::move(out), done);

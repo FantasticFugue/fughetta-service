@@ -140,6 +140,12 @@ struct history_summary {
     std::uint64_t matches = 0;
     std::vector<history_group> groups{};
 };
+// How a run of a target ended on the revision a contribution produced.
+struct run_conclusion {
+    std::string target, status;
+    double seconds = 0;
+    friend auto operator==(const run_conclusion&, const run_conclusion&) -> bool = default;
+};
 struct contribution_options {
     bool include_dependents = false;
     std::optional<history_filter> history_scope{};
@@ -202,6 +208,8 @@ struct node_request {
     std::string operation_input{};
     std::optional<edit_refusal> refusal{};
     std::optional<search_command> search{};
+    // run_record: the conclusion to keep on the contribution that produced revision.
+    std::optional<run_conclusion> run{};
     contribution_options contributions{};
 };
 struct scope_classification {
@@ -239,6 +247,10 @@ struct history_entry {
     std::optional<bool> active{};
     // The prompt a person gave the agent tree before this contribution, and the direction it was made on.
     std::optional<std::string> prompt{}, direction{};
+    // history: true when an import or export already put the contribution in a directory.
+    std::optional<bool> exported{};
+    // history: the latest conclusion of each target run on the revision this contribution produced.
+    std::optional<std::vector<run_conclusion>> runs{};
 };
 struct coordination_reply {
     std::vector<scope_lock> locks{};

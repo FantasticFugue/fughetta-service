@@ -739,6 +739,11 @@ auto local_node::impl::history(const node_request& in, const std::vector<std::st
     if (!in.contributions.select.empty())
         for (auto& id : selection(in.contributions.select, heads, in.session))
             selected.insert(std::move(id));
+    // A contribution in the frontier a directory last agreed on is already in that directory.
+    std::vector<std::vector<std::string>> exchanged;
+    for (statement q{*db, "SELECT frontier FROM exchanges"}; q.next();)
+        if (auto frontier = json::read<std::vector<std::string>>(q.data(0)))
+            exchanged.push_back(std::move(*frontier));
     std::vector<std::string> matches;
     for (const auto& [number, event] : source.numbered_contributions(heads)) {
         if (number < first || number > last)
@@ -761,6 +766,8 @@ auto local_node::impl::history(const node_request& in, const std::vector<std::st
             const auto changes = source.effect_ids(id);
             entry.active = std::ranges::any_of(changes, [&](const auto& effect) { return source.active(heads, effect); });
         }
+        if (std::ranges::any_of(exchanged, [&](const auto& frontier) { return source.includes(frontier, id); }))
+            entry.exported = true;
         const auto bytes = json::write(entry).size() + 1;
         if (matches.size() > in.limit || bytes > available - used) {
             out.truncated = true;
@@ -811,7 +818,27 @@ auto local_node::impl::entry_of(const std::string& id) -> history_entry {
             entry.prompt = text->at("text").text();
     if (const auto saved = coordination("receipt-direction:" + id))
         entry.direction = saved->at("name").text();
+    if (const auto saved = coordination("run-conclusions:" + id))
+        if (auto runs = json::read<std::vector<run_conclusion>>(saved->at("runs").text()); runs && !runs->empty())
+            entry.runs = std::move(*runs);
     return entry;
+}
+
+auto local_node::impl::record_run(const node_request& in) -> node_reply {
+    if (!in.run || in.run->target.empty() || !in.revision.starts_with('@'))
+        fail("invalid_argument", "a run record names an @N revision and a run conclusion");
+    const auto id = resolve_contribution(in.revision);
+    const auto key = "run-conclusions:" + id;
+    std::vector<run_conclusion> runs;
+    if (const auto saved = coordination(key))
+        if (auto stored = json::read<std::vector<run_conclusion>>(saved->at("runs").text()))
+            runs = std::move(*stored);
+    std::erase_if(runs, [&](const auto& run) { return run.target == in.run->target; });
+    runs.push_back(*in.run);
+    transaction tx{*db};
+    metadata(key, codec::encode(value::map{{"runs", json::write(runs)}}));
+    tx.commit();
+    return identity();
 }
 
 auto local_node::impl::contribution_label(const std::string& id) const -> std::string {

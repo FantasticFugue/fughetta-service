@@ -214,6 +214,14 @@ static constexpr auto cases = [] {
         expect(refused.code == nodes::code::directory_changed);
         expect(refused.paths == std::vector<std::string>{"a.txt"});
         expect(test::slurp(dir / "a.txt") == "edited by hand\n" && !std::filesystem::exists(dir / "d.txt"));
+        // History marks what an exchange already put in the directory.
+        auto exported = [&](std::string_view operation) {
+            for (const auto& entry : call({.action = "history", .max_bytes = 1 << 20, .limit = 100}).history)
+                if (entry.operation == operation)
+                    return entry.exported.value_or(false);
+            throw std::runtime_error("no contribution " + std::string{operation});
+        };
+        expect(exported("create-c") && !exported("create-d"));
         // Importing first takes the hand edit in; the next export writes the merged mainline.
         auto resolved = exchange(jobs::exchange_action::inbound);
         expect((resolved.code == "ok") >> fatal) << resolved.reason;

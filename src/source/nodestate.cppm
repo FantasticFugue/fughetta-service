@@ -247,6 +247,7 @@ struct local_node::impl {
     auto differences(const std::vector<std::string>& before_heads, const std::vector<std::string>& after_heads, std::optional<shown> budget = std::nullopt)
         -> std::vector<source_difference>;
     auto history(const node_request& in, const std::vector<std::string>& heads) -> node_reply;
+    auto record_run(const node_request& in) -> node_reply;
     // The history entry of batch `id`: one committed contribution.
     auto entry_of(const std::string& id) -> history_entry;
     auto contribution_label(const std::string& id) const -> std::string;

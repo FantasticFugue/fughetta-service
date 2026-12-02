@@ -280,6 +280,8 @@ auto local_node::call(const node_request& in) -> node_reply {
             return s.mail(in);
         if (in.action == "content")
             return s.content(in);
+        if (in.action == "run_record")
+            return s.record_run(in);
         if (in.action == "contribution")
             return s.contribution(in);
         if (in.action == "inspect" || in.action == "tree" || in.action == "head" || in.action == "stat" || in.action == "read" || in.action == "compare" ||
