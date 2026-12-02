@@ -47,7 +47,7 @@ jobs:
         with:
           distribution: ${{ fromJSON(steps.settings.outputs.settings).toolchain.java.distribution }}
           java-version: ${{ fromJSON(steps.settings.outputs.settings).toolchain.java.version }}
-      - uses: gradle/actions/setup-gradle@v5
+      - uses: gradle/actions/setup-gradle@v6
         id: gradle
         with:
           gradle-version: ${{ fromJSON(steps.settings.outputs.settings).toolchain.gradle }}
