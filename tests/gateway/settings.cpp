@@ -142,6 +142,9 @@ auto exercise(harness& h, ctx& io) -> coroutine::task<> {
     expect(text(graph).contains("operation prepare: configure, build") && text(graph).contains("run tests: build")) << text(graph);
     auto described = co_await invoke(h, io, "app", "configurations", json::object{{"target", "build"}});
     expect(!described.isError && text(described).starts_with("task build in debug")) << text(described);
+    // What a task runs is shown with it, so its meaning needs no second call.
+    expect(text(graph).contains("\n  runs ") && text(graph).contains("--build")) << text(graph);
+    expect(text(described).contains("runs configure: ") && text(described).contains("runs build: ")) << text(described);
     auto summary = co_await invoke(h, io, "app", "configurations");
     expect(text(summary).contains("debug: operations prepare; tasks build, configure; runs tests")) << text(summary);
 

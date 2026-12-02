@@ -69,7 +69,7 @@ struct observation {
     semantic::place range;
     std::string file{}, version{};
     bool whole = false;
-    // Only the handle's own writes changed the file since this whole read.
+    // Nothing, not even the handle's own writes, changed the file since this whole read.
     bool current = false;
 };
 struct source_excerpt {

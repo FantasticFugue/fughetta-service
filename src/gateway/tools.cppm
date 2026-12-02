@@ -235,10 +235,10 @@ struct start_run : tool<"run",
                 undelivered(file.name, file.delivery_error);
         // Each step's full log and report files are outputs too.
         for (const auto& step : r.steps) {
-            if (step.log && step.log->delivery_error.empty() && !whole(step))
-                out.outputs.push_back({"log/" + step.name, step.name + ".log", step.log->digest.str(), step.log->size});
-            else if (step.log)
+            if (step.log && !step.log->delivery_error.empty())
                 undelivered("log/" + step.name, step.log->delivery_error);
+            else if (step.log && !whole(step))
+                out.outputs.push_back({"log/" + step.name, step.name + ".log", step.log->digest.str(), step.log->size});
             for (const auto& file : step.reports)
                 if (file.delivery_error.empty())
                     out.outputs.push_back({file.name, file.path, file.digest.str(), file.size});
@@ -710,6 +710,8 @@ struct configurations : tool<"configurations",
         std::optional<std::string> operation{};
         std::vector<std::string> after{};
         std::map<std::string, std::string, std::less<>> inputs{};
+        // The command lines the task runs, with the placeholders a worker binds.
+        std::vector<std::string> commands{};
     };
     struct operation_entry {
         std::string name;
@@ -747,6 +749,8 @@ struct configurations : tool<"configurations",
         std::vector<port> inputs{}, outputs{};
         std::vector<std::string> parameters{};
         std::vector<std::string> required_tools{};
+        // What requesting it runs, prerequisites first, each as `task: command line`.
+        std::vector<std::string> commands{};
         // A builder's operations and the schema of its options.
         std::vector<offer> operations{};
         std::optional<json::value> options{};
@@ -764,6 +768,33 @@ struct configurations : tool<"configurations",
             out.inputs.push_back({.name = port, .type = type});
         for (const auto& [port, artifact] : spec.outputs)
             out.outputs.push_back({.name = port, .type = artifact.type, .path = artifact.path});
+        return out;
+    }
+
+    static auto command_line(const builds::step& step) -> std::string {
+        std::string line;
+        for (const auto& arg : step.argv) {
+            if (!line.empty())
+                line += ' ';
+            line += arg.empty() || arg.find_first_of(" \t\"'") != std::string::npos ? json::write(json::value{arg}) : arg;
+        }
+        if (!step.cwd.empty())
+            line += " (in " + step.cwd + ')';
+        return line;
+    }
+    // The command lines requesting `name` runs, each led by its task; only `only`'s when given. Empty when the graph cannot
+    // expand it, as for an analysis task.
+    static auto commands_of(const pipeline::configuration& c, const std::string& name, bool only = false) -> std::vector<std::string> {
+        std::vector<std::string> out;
+        try {
+            const auto plan = builds::prepare(pipeline::build_of(c), {.target = name});
+            for (const auto& task : plan.tasks)
+                if (!only || task.name == name)
+                    for (std::size_t i = task.first_step; i < task.first_step + task.step_count; ++i)
+                        if (!plan.steps[i].argv.empty())
+                            out.push_back(only ? command_line(plan.steps[i]) : task.name + ": " + command_line(plan.steps[i]));
+        } catch (const std::exception&) {
+        }
         return out;
     }
 
@@ -812,6 +843,7 @@ struct configurations : tool<"configurations",
             for (const auto& [port, _] : task->second.inputs)
                 if (!std::ranges::contains(out.inputs, port, &port::name))
                     out.inputs.push_back({.name = port, .type = "", .from = from(port)});
+            out.commands = commands_of(c, name);
             return out;
         }
         if (const auto operation = c.operations.find(name); operation != c.operations.end()) {
@@ -826,6 +858,7 @@ struct configurations : tool<"configurations",
                         for (const auto& [port, artifact] : spec->outputs)
                             out.outputs.push_back({.name = task + '.' + port, .type = artifact.type, .path = artifact.path});
                     }
+            out.commands = commands_of(c, name);
             return out;
         }
         if (const auto named = c.outputs.find(name); named != c.outputs.end()) {
@@ -853,6 +886,7 @@ struct configurations : tool<"configurations",
         if (auto target = describe(c, configuration, chosen.target); target && target->kind != definition_kind::run) {
             out.parameters = std::move(target->parameters);
             out.outputs = std::move(target->outputs);
+            out.commands = std::move(target->commands);
         }
         return out;
     }
@@ -865,6 +899,7 @@ struct configurations : tool<"configurations",
             task_entry entry{.name = id, .builder = t.builder, .operation = t.operation.empty() ? std::nullopt : std::optional{t.operation}, .after = t.after};
             for (const auto& [port, inputs] : t.inputs)
                 entry.inputs.emplace(port, configured::inputs_text(inputs));
+            entry.commands = commands_of(c, id, true);
             out.tasks.push_back(std::move(entry));
         }
         for (const auto& [id, o] : c.operations)
@@ -922,6 +957,8 @@ struct configurations : tool<"configurations",
             text += "parameters: " + files::join(t.parameters) + '\n';
         if (!t.required_tools.empty())
             text += "requires tools: " + files::join(t.required_tools) + '\n';
+        for (const auto& command : t.commands)
+            text += "runs " + command + '\n';
         for (const auto& o : t.operations) {
             text += "operation " + o.name;
             if (!o.parameters.empty())
@@ -952,6 +989,8 @@ struct configurations : tool<"configurations",
                 if (!t.after.empty())
                     text += "; after " + files::join(t.after);
                 text += '\n';
+                for (const auto& command : t.commands)
+                    text += "  runs " + command + '\n';
             }
             for (const auto& o : g->operations)
                 text += std::format("operation {}: {}\n", o.name, files::join(o.tasks));

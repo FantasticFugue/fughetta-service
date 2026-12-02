@@ -1748,8 +1748,7 @@ void local_node::impl::list_observations(const node_request& in, scope_table& ta
         q.text(2, file.id);
         while (q.next()) {
             const bool whole = q.number(5) != 0;
-            const bool current = whole && std::ranges::all_of(source.file_writers(file.id, selected_heads(q.data(4)), head.value()),
-                                                              [&](const auto& event) { return written_by(event, in.session); });
+            const bool current = whole && source.file_writers(file.id, selected_heads(q.data(4)), head.value()).empty();
             out.coordination.get().observations.push_back({{q.data(0), q.number(1), q.number(2)}, q.data(3), q.data(4), whole, current});
         }
         q.reset();

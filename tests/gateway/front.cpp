@@ -278,8 +278,8 @@ auto exercise_project_mcp(harness& h, ctx& io, const std::string& endpoint) -> c
     const auto moved_path = co_await invoke("read", R"({"agent":"reader","path":"src/b.cpp"})");
     const auto shared_path = co_await invoke("read", R"({"path":"src/b.cpp"})");
     expect(mcp_data<reading>(original_path).text == "1\tint f() { return 9; }\n");
-    // The reader wrote the whole file it last read, so reading it again finds nothing new.
-    expect(mcp_data<reading>(moved_path).unchanged_since.has_value()) << moved_path.content.front().text;
+    // The reader's own edit changed the file since its whole read, so reading it again shows the text.
+    expect(mcp_data<reading>(moved_path).text.value_or("").starts_with("1\tint renamed()")) << moved_path.content.front().text;
     expect(mcp_data<reading>(shared_path).text.value_or("").starts_with("1\tint renamed()")) << shared_path.content.front().text;
 }
 
@@ -481,6 +481,8 @@ static constexpr auto front_suite = [] {
                 expect(trial_view.revision.starts_with("@") && trial_view.revision != ran_view.revision && trial_view.conclusion &&
                        trial_view.conclusion->status == "passed")
                     << trial_ran.content.front().text;
+                // A short log shown whole is neither listed again nor reported as undelivered.
+                expect(!trial_ran.content.front().text.contains("not delivered")) << trial_ran.content.front().text;
                 const auto trial_history = tool_result((co_await h.mcp(io, call("history", R"({"project":"app","agent":"lead","select":"trial"})"))).body);
                 expect(fatal(!trial_history.isError)) << trial_history.content.front().text;
                 const auto trial_entries = mcp_data<tools::surface::history::output>(trial_history).contributions;
