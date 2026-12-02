@@ -1297,27 +1297,6 @@ struct source_operations {
     }
 };
 
-struct source_diff : tool<"source_diff", "Compare two project revisions and return a unified diff for changed text.", &read_only_annotations> {
-    // An interim tool stays out of tools/list and stays callable until the surface tool that replaces it is connected.
-    static constexpr bool listed = false;
-    struct revision {
-        json::described<"Recorded revision. Defaults to the current project state.", std::optional<std::string>> version{};
-    };
-    struct input {
-        injected<supplied::project> project{};
-        revision base, head;
-    };
-    using output = source_operations::output;
-    static auto run(services& s, mcp::call_context, input in, mcp::notifier&, const worlds::actor& actor) -> coroutine::task<output> {
-        const auto project = project_of(in);
-        const auto base = in.base.version.value().value_or("");
-        const auto head = in.head.version.value().value_or("");
-        auto out = co_await source_operations::delta(s, project, base, head, actor);
-        out.project = project;
-        co_return out;
-    }
-};
-
 // File operations read a snapshot and submit edits against that observed version.
 auto main_tree(services& s, const std::string& project, const worlds::actor& actor, bool text = false) -> coroutine::task<nodes::node_reply> {
     co_return co_await node_call(s, project, {.action = text ? "inspect" : "tree"}, actor, true);

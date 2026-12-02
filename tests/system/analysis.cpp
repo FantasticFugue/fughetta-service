@@ -787,8 +787,10 @@ static constexpr auto cases = [] {
         };
         expect(!settled.handle);
         expect(settled.base_version == second_draft.revision && paths(settled) == std::vector<std::string>{"settled.txt"});
-        const auto public_diff = as(std::type_identity<tools::source_operations::output>{},
-                                    project_tool("source_diff", std::format(R"({{"base":{{"version":{}}},"head":{{}}}})", json::write(initial))));
+        const auto compare = test::request(port, http::method::POST, "/api/v1/projects/app/source",
+                                           std::format(R"({{"project":"app","action":"compare","observed":{}}})", json::write(initial)));
+        test::require(compare.status == 200, compare.body);
+        const auto public_diff = test::decode<tools::source_operations::output>(compare.body);
         expect(public_diff.version == settled.version && paths(public_diff) == std::vector<std::string>{"draft.txt", "other.txt", "settled.txt"});
         const auto history = as(std::type_identity<tools::surface::history::output>{}, project_tool("history", "{}"));
         expect(history.contributions.size() == 3u && history.revision == settled.version);
@@ -1078,7 +1080,6 @@ static constexpr auto cases = [] {
         save_settings();
         semantic_flow analysis{port};
         auto agent = [&](std::string name, std::string args, bool error = false) { return test::tool(port, name, args, error); };
-        auto line = [&](std::string tool, std::string args) { return test::decode<tools::source_operations::output>(agent(std::move(tool), std::move(args))); };
         auto reading = [&](std::string args) { return test::decode<tools::surface::read::output>(agent("read", std::move(args))); };
         auto changing = [&](std::string args) { return test::decode<tools::surface::files::change_output>(agent("edit", std::move(args))); };
         // A sessionless batch through the source endpoint; its arguments name the observed revision.
@@ -1703,8 +1704,11 @@ static constexpr auto cases = [] {
                reread.text->contains("\tint twice(int x) { int factor = 2; return x * factor; }\n"))
             << json::write(reread);
         expect(std::ranges::any_of(holders(), [&](const auto& moved) { return moved.handle == token && moved.scope == held_scope; }));
-        auto compared = line("source_diff", "{\"project\":\"app\",\"base\":{\"version\":" + json::write(created.version) +
-                                                "},\"head\":{\"version\":" + json::write(edited.version) + "}}");
+        const auto compare = test::request(port, http::method::POST, "/api/v1/projects/app/source",
+                                           "{\"project\":\"app\",\"action\":\"compare\",\"observed\":" + json::write(created.version) +
+                                               ",\"version\":" + json::write(edited.version) + "}");
+        test::require(compare.status == 200, compare.body);
+        auto compared = test::decode<tools::source_operations::output>(compare.body);
         expect(compared.changes && compared.changes->size() == 1u && compared.files && compared.files->size() == 1u);
         expect(compared.diff && compared.diff->starts_with("--- a/main.cpp\n+++ b/main.cpp\n@@ ") && compared.diff->contains("+// concurrent note"));
         expect(edited.files && edited.files->size() == 1u && edited.files->at(0).path == "main.cpp");

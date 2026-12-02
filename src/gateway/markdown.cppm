@@ -210,68 +210,6 @@ void locks(std::string& out, const json::array& locked) {
     }
 }
 
-auto source(std::string_view tool, const json::value& value) -> std::string {
-    auto out = header(value, text(value, "path"));
-    if (out.empty())
-        out = tool;
-    field(out, text(value, "from"), "from ");
-    field(out, text(value, "reach"), "reach ");
-    if (flag(value, "clamped"))
-        out += std::format("\n\nRequested end_line exceeds the file's {} lines.", number(value, "total_lines"));
-    if (const auto* body = std::get_if<std::string>(&get(value, "text").get()); body)
-        block(out, numbered(*body, number(value, "start_line", 1)));
-    else if (flag(value, "unchanged"))
-        out += "\n\nThe file contents match the supplied digest.";
-    else if (text(value, "kind") == "binary")
-        out += std::format("\n\nBinary file ({} bytes).", number(value, "size"));
-    if (const auto diff = text(value, "diff"); !diff.empty())
-        block(out, diff, "diff");
-    if (!rows(value, "entries").empty()) {
-        out += "\n\n| Contribution | Tool | Intent |\n| --- | --- | --- |";
-        for (const auto& row : rows(value, "entries"))
-            out += std::format("\n| {} | {} | {} |", text(row, "id"), text(row, "tool"), one_line(text(row, "intent"), true));
-    }
-    const auto& overview = get(value, "history_overview");
-    if (flag(value, "truncated") && std::holds_alternative<json::object>(overview.get())) {
-        out += std::format("\n\n{} contributions in the selected history", number(overview, "matches"));
-        for (const auto& group : rows(overview, "groups")) {
-            auto filter = get(value, "filter").to_object().value_or(json::object{});
-            filter["first"] = text(group, "first");
-            filter["last"] = text(group, "last");
-            const json::object next{{"action", "history"}, {"version", text(value, "version")}, {"filter", filter}};
-            out += std::format("\n- {} contributions · {}", number(group, "matches"), json::write(next));
-        }
-    }
-    if (text(value, "diff").empty())
-        for (const auto& change : rows(value, "changes")) {
-            auto path = text(get(change, "after"), "path");
-            if (path.empty())
-                path = text(get(change, "before"), "path");
-            out += std::format("\n- {} {}", text(change, "type"), one_line(path));
-        }
-    if (flag(value, "no_changes"))
-        out += "\n\nNo changes to publish.";
-    if (flag(value, "truncated"))
-        out += "\n\nThe response was limited. Narrow the requested range to read more.";
-    const auto& validation = get(value, "validation");
-    if (const auto status = text(validation, "status"); !status.empty()) {
-        out += "\n\nValidation " + one_line(status);
-        field(out, text(validation, "revision"));
-        field(out, text(validation, "contribution"));
-        field(out, text(validation, "message"));
-        for (const auto& row : rows(validation, "diagnostics")) {
-            const auto& location = get(row, "location");
-            out += std::format("\n{}:{}: {}: {}", one_line(position(location)), number(get(location, "position"), "column"), text(row, "severity"),
-                               one_line(text(row, "message")));
-        }
-        for (const auto& row : rows(validation, "build_diagnostics"))
-            out += std::format("\n{}:{}:{}: {}: {}", one_line(text(row, "file")), number(row, "line"), number(row, "column"), text(row, "severity"),
-                               one_line(text(row, "message")));
-    }
-    locks(out, rows(value, "active_locks"));
-    return out;
-}
-
 auto semantic_group_line(const json::value& group) -> std::string {
     if (const auto within = text(group, "within"); !within.empty())
         return std::format("\n- {} records · {}", number(group, "matches"), within);
@@ -460,7 +398,6 @@ auto failure(const json::value& value) -> std::string {
     return out;
 }
 
-auto source_change(std::string_view tool, const json::value& value) -> std::string { return source(tool, value); }
 auto symbol_inspect(const json::value& value, std::string_view tool = "symbol_inspect") -> std::string { return semantic<true>(tool, value); }
 auto symbol_query(std::string_view tool, const json::value& value) -> std::string { return semantic<false>(tool, value); }
 auto symbol_group(const json::value& group) -> std::string { return semantic_group_line(group); }
