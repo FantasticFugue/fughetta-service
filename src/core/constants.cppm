@@ -29,6 +29,8 @@ inline constexpr char managed_source_directory[] = "source";
 inline constexpr char repositories_directory[] = ".nodes";
 inline constexpr char repository_database[] = "repository.sqlite";
 inline constexpr auto client_sync_limit = std::chrono::hours{24};
+// The longest prompt a plugin sends into the history.
+inline constexpr std::size_t prompt_limit = 32768;
 inline constexpr auto mcp_heartbeat = std::chrono::seconds{15};
 inline constexpr auto mcp_execution_wait = std::chrono::seconds{15};
 // How long run waits for its job before it answers with the job name, and how much of a step's output it returns.

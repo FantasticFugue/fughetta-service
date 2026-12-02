@@ -662,6 +662,7 @@ struct source_operations {
         std::optional<std::string> handle{};
         std::optional<bool> active{};
         std::string revision{};
+        std::optional<std::string> prompt{}, direction{};
     };
     // One side of a changed file. Text is included up to the project's read limit; binary content never is.
     struct file_side {
@@ -1210,7 +1211,8 @@ struct source_operations {
                                         actor, true);
             std::vector<history_entry> entries;
             for (auto& h : r.history)
-                entries.push_back({h.contribution, h.operation, h.intent, h.tool, h.parent_contributions, h.session, h.active, h.revision});
+                entries.push_back(
+                    {h.contribution, h.operation, h.intent, h.tool, h.parent_contributions, h.session, h.active, h.revision, h.prompt, h.direction});
             out.project = project;
             out.version = revision_name(r.labels.get().revision_name, r.version);
             out.entries = std::move(entries);
@@ -1272,7 +1274,8 @@ struct source_operations {
                 changes.push_back({c.type, c.before ? std::optional{side(*c.before)} : std::nullopt, c.after ? std::optional{side(*c.after)} : std::nullopt});
             std::vector<history_entry> entries;
             for (auto& h : r.history)
-                entries.push_back({h.contribution, h.operation, h.intent, h.tool, h.parent_contributions, h.session, h.active, h.revision});
+                entries.push_back(
+                    {h.contribution, h.operation, h.intent, h.tool, h.parent_contributions, h.session, h.active, h.revision, h.prompt, h.direction});
 
             if (!r.labels.get().revision_name.empty())
                 out.version = r.labels.get().revision_name;

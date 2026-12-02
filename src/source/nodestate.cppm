@@ -360,6 +360,9 @@ struct local_node::impl {
     void number_directions();
     void leave_direction();
     auto session_direction(std::string_view session) -> std::string;
+    void record_prompt(const std::string& session, const std::string& text);
+    // The digest of the prompt the session's agent tree last received, or empty.
+    auto session_prompt(const std::string& session) -> std::string;
     // The direction whose handle wrote contribution `id`; empty for main.
     auto contribution_direction(const std::string& id) -> std::string;
     auto fork(const node_request& in) -> node_reply;

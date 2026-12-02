@@ -180,6 +180,7 @@ template <class... Tools> struct toolbox {
                 request.parent_agent = agent_key(who, context.parent);
             if (!context.direction.empty())
                 request.worldline = context.direction;
+            request.prompt = context.prompt;
             auto reply = co_await s.files.node(s.core, project, std::move(request), who, false);
             if (reply.code != "ok")
                 throw tool_error(reply.code, std::move(reply.reason));

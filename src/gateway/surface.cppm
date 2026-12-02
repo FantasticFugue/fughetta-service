@@ -1206,16 +1206,19 @@ struct undo : tool<"undo", "Deactivate contributions on the main line or on dire
 };
 
 struct history : tool<"history",
-                      "Contributions with revision, intent, handle, whether active and the contributions they build on. "
+                      "Contributions with revision, intent, handle, direction, whether active, the contributions they build on and the "
+                      "prompt that led to them. "
                       "Omit select for the latest; path keeps those touching that location.",
                       &read_only_annotations> {
     static constexpr bool main_agent_only = true;
     using input = history_input;
     struct entry {
         std::string revision;
-        std::optional<std::string> handle{}, intent{}, tool{};
+        std::optional<std::string> handle{}, intent{}, tool{}, direction{};
         std::optional<bool> active{};
         std::vector<std::string> builds_on{};
+        // The person's prompt that led to this contribution, given where it differs from the entry before.
+        std::optional<std::string> prompt{};
     };
     struct output {
         std::string revision;
@@ -1226,11 +1229,17 @@ struct history : tool<"history",
     static auto present(const output& out) -> std::string {
         auto text = out.revision + '\n';
         for (const auto& item : out.contributions) {
+            if (item.prompt) {
+                const auto line = item.prompt->substr(0, item.prompt->find('\n'));
+                text += "prompt: " + line.substr(0, lines::cut(line, 160)) + (line.size() < item.prompt->size() || line.size() > 160 ? " …" : "") + '\n';
+            }
             text += item.revision;
             if (item.handle)
                 text += ' ' + *item.handle;
             if (item.tool)
                 text += ' ' + *item.tool;
+            if (item.direction)
+                text += " on " + *item.direction;
             if (item.active && !*item.active)
                 text += " (undone)";
             if (item.intent)
@@ -1249,13 +1258,19 @@ struct history : tool<"history",
     static auto run(services& s, mcp::call_context context, input in, mcp::notifier& note, const worlds::actor& actor) -> coroutine::task<output> {
         auto listed = co_await versions::entries(s, context, in.project.value(), in.handle.value(), in.select.value(), in.path.value(), note, actor);
         output out{.revision = listed.version.value_or("")};
-        for (auto& item : listed.entries.value_or(std::vector<source_operations::history_entry>{}))
+        std::optional<std::string> last_prompt;
+        for (auto& item : listed.entries.value_or(std::vector<source_operations::history_entry>{})) {
+            auto prompt = item.prompt != last_prompt ? item.prompt : std::nullopt;
+            last_prompt = std::move(item.prompt);
             out.contributions.push_back({.revision = std::move(item.revision),
                                          .handle = std::move(item.handle),
                                          .intent = item.intent.empty() ? std::nullopt : std::optional{std::move(item.intent)},
                                          .tool = item.tool.empty() ? std::nullopt : std::optional{std::move(item.tool)},
+                                         .direction = std::move(item.direction),
                                          .active = item.active,
-                                         .builds_on = std::move(item.parents)});
+                                         .builds_on = std::move(item.parents),
+                                         .prompt = std::move(prompt)});
+        }
         if (listed.truncated.value_or(false) && listed.history_overview) {
             out.matches = listed.history_overview->matches;
             out.groups = std::move(listed.history_overview->groups);

@@ -112,8 +112,9 @@ auto call(std::string_view tool, std::string_view args, std::string_view meta = 
     auto supplied = meta.empty() ? json::object{} : json::read<json::value>(meta).value().to_object().value();
     supplied["fughetta/structured"] = true;
     if (auto* fields = std::get_if<json::object>(&arguments.data))
-        for (auto [key, name] : {std::pair{"project", "fughetta/project"}, std::pair{"agent", "fughetta/agent"}, std::pair{"parent", "fughetta/parent"},
-                                 std::pair{"direction", "fughetta/direction"}, std::pair{"operation_id", "fughetta/operation"}})
+        for (auto [key, name] :
+             {std::pair{"project", "fughetta/project"}, std::pair{"agent", "fughetta/agent"}, std::pair{"parent", "fughetta/parent"},
+              std::pair{"direction", "fughetta/direction"}, std::pair{"operation_id", "fughetta/operation"}, std::pair{"prompt", "fughetta/prompt"}})
             if (auto found = fields->find(key); found != fields->end()) {
                 supplied[name] = found->second;
                 fields->erase(found);
@@ -191,7 +192,8 @@ auto exercise_project_mcp(harness& h, ctx& io, const std::string& endpoint) -> c
         const auto listed = co_await invoke("history", std::format(R"({{"select":"{}"}})", written));
         expect(!listed.isError >> fatal) << listed.content.front().text;
         const auto entries = mcp_data<tools::surface::history::output>(listed).contributions;
-        expect(entries.size() == 1u && entries.front().revision == written && entries.front().handle.has_value()) << listed.content.front().text;
+        expect(entries.size() == 1u && entries.front().revision == written && entries.front().handle.has_value() && !entries.front().prompt)
+            << listed.content.front().text;
         const auto undone = co_await invoke("undo", std::format(R"({{"agent":"undoer","operation_id":"undo-note","select":"{}"}})", written));
         expect(!undone.isError >> fatal) << undone.content.front().text;
         expect((co_await invoke("read", R"({"path":"note.txt"})")).isError);
@@ -204,7 +206,9 @@ auto exercise_project_mcp(harness& h, ctx& io, const std::string& endpoint) -> c
     }
     {
         // The main agent opens a direction; its sub-agent writes there off the main line, and redo with the name adopts it.
-        const auto opened = co_await invoke("fork", R"({"agent":"lead","operation_id":"fork-try","in":"try"})");
+        // The plugin sends the person's prompt with the main agent's next call; the contributions below it refer to it.
+        const auto opened =
+            co_await invoke("fork", R"({"agent":"lead","operation_id":"fork-try","in":"try","prompt":"Try the other approach.\nKeep it small."})");
         expect(!opened.isError >> fatal) << opened.content.front().text;
         expect(opened.content.front().text.contains("Fughetta direction: try")) << opened.content.front().text;
         const auto again = co_await invoke("fork", R"({"agent":"lead","operation_id":"fork-try-again","in":"try"})");
@@ -212,6 +216,13 @@ auto exercise_project_mcp(harness& h, ctx& io, const std::string& endpoint) -> c
         const auto tried = co_await invoke(
             "write", R"({"agent":"helper","parent":"lead","direction":"try","operation_id":"try-note","path":"tried.txt","content":"tried\n"})");
         expect(!tried.isError >> fatal) << tried.content.front().text;
+        const auto traced = co_await invoke("history", R"({"agent":"lead","select":"try"})");
+        expect(!traced.isError >> fatal) << traced.content.front().text;
+        const auto traced_entries = mcp_data<tools::surface::history::output>(traced).contributions;
+        expect(traced_entries.size() == 1u && traced_entries.front().prompt == "Try the other approach.\nKeep it small." &&
+               traced_entries.front().direction == "try")
+            << traced.content.front().text;
+        expect(traced.content.front().text.contains("prompt: Try the other approach. …")) << traced.content.front().text;
         expect((co_await invoke("read", R"({"path":"tried.txt"})")).isError);
         // Another sub-agent sent to the direction reads it there.
         const auto seen = co_await invoke("read", R"({"agent":"reviewer","parent":"lead","direction":"try","path":"tried.txt"})");

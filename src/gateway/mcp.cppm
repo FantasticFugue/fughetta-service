@@ -119,6 +119,8 @@ struct call_context {
     std::string project{}, agent{}, parent{}, operation{};
     // The direction the plugin read from the line the main agent put in a sub-agent's prompt. It binds the sub-agent's handle there.
     std::string direction{};
+    // The prompt a person last submitted to the agent tree, sent once after it was submitted. Contributions refer to it.
+    std::string prompt{};
     // The client's Mcp-Session-Id. A call whose agent the plugin does not name uses the connection's default handle.
     std::string connection{};
     bool bounded_execution = false;
@@ -288,6 +290,12 @@ public:
                                 co_return fail(*req.id, code::invalid_params, std::format("_meta {} exceeds 256 characters", key));
                             context.*field = std::string{*text};
                         }
+                if (auto value = meta->get("fughetta/prompt"))
+                    if (auto text = value->to_string(); text && !text->empty()) {
+                        if (text->size() > constants::prompt_limit)
+                            co_return fail(*req.id, code::invalid_params, std::format("_meta fughetta/prompt exceeds {} bytes", constants::prompt_limit));
+                        context.prompt = std::string{*text};
+                    }
                 if (auto value = meta->get("fughetta/structured"))
                     context.structured = value->to_bool().value_or(false);
             }

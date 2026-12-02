@@ -703,9 +703,15 @@ static auto contribution_number(std::string_view label) -> std::uint64_t {
     return *result;
 }
 
-auto local_node::impl::history(const node_request& in, const std::vector<std::string>& heads) -> node_reply {
+auto local_node::impl::history(const node_request& in, const std::vector<std::string>& read) -> node_reply {
     if (!in.target.empty() || in.after)
         fail("invalid_argument", "Use an inclusive contribution range to narrow history.");
+    // A direction named in select is looked at with the projection read, the way a handle sent there reads it.
+    auto heads = read;
+    if (auto named = direction_head(in.contributions.select)) {
+        std::ranges::copy(*named, std::back_inserter(heads));
+        heads = source.frontier(std::move(heads));
+    }
     const auto filter = in.contributions.history_scope.value_or(history_filter{});
     // Bounds come as #N or as the @N an overview group names.
     const auto bound = [&](const std::string& label) {
@@ -830,6 +836,11 @@ auto local_node::impl::entry_of(const std::string& id) -> history_entry {
     entry.revision = selection_label(id);
     if (const auto member = coordination("receipt-session:" + id))
         entry.session = member->at("id").text();
+    if (const auto prompt = coordination("receipt-prompt:" + id))
+        if (const auto text = coordination("prompt:" + prompt->at("digest").text()))
+            entry.prompt = text->at("text").text();
+    if (const auto saved = coordination("receipt-direction:" + id))
+        entry.direction = saved->at("name").text();
     return entry;
 }
 
@@ -1066,8 +1077,11 @@ auto local_node::impl::commit(const node_request& in, const std::string& request
     record.text(8, version(frontier));
     record.text(9, version(prior));
     record.next();
-    if (!in.session.empty())
+    if (!in.session.empty()) {
         metadata("receipt-session:" + id, codec::encode(value::map{{"id", in.session}}));
+        if (auto prompt = session_prompt(in.session); !prompt.empty())
+            metadata("receipt-prompt:" + id, codec::encode(value::map{{"digest", prompt}}));
+    }
     if (!direction.empty())
         metadata("receipt-direction:" + id, codec::encode(value::map{{"name", direction}}));
     binding(in.operation, request_digest, id);

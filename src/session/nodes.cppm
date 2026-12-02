@@ -156,6 +156,8 @@ struct node_request {
     std::string session{};
     // session_bind and session_close: the key of the agent the plugin names, and of its parent agent for a sub-agent's first call.
     std::string agent{}, parent_agent{};
+    // session_bind: the prompt a person last gave the agent tree, sent once by the plugin after it was submitted.
+    std::string prompt{};
     std::uint64_t session_idle = 0;
     // apply/reverse/redo: the write holds the scopes it edits for its session.
     bool hold = false;
@@ -235,6 +237,8 @@ struct history_entry {
     std::optional<std::string> session{};
     // history: whether the contribution's changes are active in the projection read; absent for one that only reversed others.
     std::optional<bool> active{};
+    // The prompt a person gave the agent tree before this contribution, and the direction it was made on.
+    std::optional<std::string> prompt{}, direction{};
 };
 struct coordination_reply {
     std::vector<scope_lock> locks{};

@@ -273,6 +273,23 @@ auto local_node::impl::bind_session(const node_request& in, scope_table& table) 
     return *bound;
 }
 
+// A person's prompt belongs to the root of the agent tree; every handle below it refers to it until the next one.
+void local_node::impl::record_prompt(const std::string& session, const std::string& text) {
+    auto root = session;
+    while (auto parent = session_parent(root))
+        root = *parent;
+    const auto digest = digest_of(text);
+    metadata("prompt:" + digest, codec::encode(value::map{{"text", text}}));
+    metadata("session-prompt:" + root, codec::encode(value::map{{"digest", digest}}));
+}
+
+auto local_node::impl::session_prompt(const std::string& session) -> std::string {
+    for (std::optional<std::string> at = session; at; at = session_parent(*at))
+        if (const auto saved = coordination("session-prompt:" + *at))
+            return saved->at("digest").text();
+    return {};
+}
+
 auto local_node::impl::writing_session(const node_request& in) -> std::string {
     auto live = sessions();
     if (in.session.empty())
@@ -1589,7 +1606,7 @@ auto local_node::impl::scope_call(const node_request& in) -> node_reply {
     if (in.action == "session_notices")
         return session_notices(in);
     auto out = identity();
-    if (in.action == "session_bind") {
+    if (in.action == "session_bind" && in.prompt.empty()) {
         if (in.agent.empty())
             fail(nodes::code::invalid_record, "bind names the agent");
         // A bound handle is only read; its use counts toward its idle limit without a write. A handle that does not follow its
@@ -1610,9 +1627,13 @@ auto local_node::impl::scope_call(const node_request& in) -> node_reply {
     }
     ensure_kernel();
     scope_table table{.live = sessions(), .locks = scope_locks(), .now = clock_now()};
-    if (in.action == "session_bind")
+    if (in.action == "session_bind") {
+        if (in.agent.empty())
+            fail(nodes::code::invalid_record, "bind names the agent");
         out.coordination.get().session = bind_session(in, table);
-    else if (in.action == "session_observations") {
+        if (!in.prompt.empty())
+            record_prompt(out.coordination.get().session, in.prompt);
+    } else if (in.action == "session_observations") {
         list_observations(in, table, out);
         return out;
     } else if (in.action == "session_observe")
