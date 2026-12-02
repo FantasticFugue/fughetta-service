@@ -692,8 +692,9 @@ inline auto kind_text(definition_kind kind) -> std::string_view {
 } // namespace configured
 
 struct configurations : tool<"configurations",
-                             "List build configurations and their operations and run configurations; with configuration, its builders, tasks, "
-                             "operations and outputs; with target, its definition, inputs, outputs, parameters and the fields its builder accepts.",
+                             "List build configurations and their operations and run configurations (a project with one configuration shows it "
+                             "whole); with configuration, its builders, tasks, operations and outputs; with target, its definition, inputs, outputs, "
+                             "parameters and the fields its builder accepts.",
                              &read_only_annotations> {
     using input = configurations_input;
     struct summary {
@@ -1042,6 +1043,9 @@ struct configurations : tool<"configurations",
                 throw tool_error("unknown_target", std::format("No configuration defines {}. Configured: {}.", *target,
                                                                config::effective::configured_names(saved.configurations)));
         }
+        // A single configuration is shown whole, so its commands need no second call.
+        if (!named && saved.configurations.size() == 1)
+            named = saved.configurations.begin()->first;
         if (!named) {
             for (const auto& [name, c] : saved.configurations) {
                 summary entry{.name = name, .is_default = is_default(name), .enabled = c.enabled};

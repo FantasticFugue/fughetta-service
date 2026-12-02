@@ -146,7 +146,7 @@ auto exercise(harness& h, ctx& io) -> coroutine::task<> {
     expect(text(graph).contains("\n  runs ") && text(graph).contains("--build")) << text(graph);
     expect(text(described).contains("runs configure: ") && text(described).contains("runs build: ")) << text(described);
     auto summary = co_await invoke(h, io, "app", "configurations");
-    expect(text(summary).contains("debug: operations prepare; tasks build, configure; runs tests")) << text(summary);
+    expect(text(summary).starts_with("debug") && text(summary).contains("\n  runs ")) << text(summary);
 
     auto saved = co_await h.ask(io, GET, "/api/v1/projects/app");
     expect(saved.body.contains(R"("build_dir":"build/debug")") && saved.body.contains(R"("prepare")")) << saved.body;
