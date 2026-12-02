@@ -166,9 +166,9 @@ template <class... Tools> struct toolbox {
             constexpr auto name = T::name;
             if constexpr (name == "source_diff")
                 return markdown::source_change(name, data);
-            else if constexpr (name == "symbol_inspect")
-                return markdown::symbol_inspect(data);
-            else if constexpr (name.starts_with("symbol_"))
+            else if constexpr (name == "symbol_inspect" || name == "symbol")
+                return markdown::symbol_inspect(data, name);
+            else if constexpr (name.starts_with("symbol_") || name == "usages" || name == "impact")
                 return markdown::symbol_query(name, data);
             else
                 return json::write(data);

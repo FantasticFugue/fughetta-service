@@ -213,11 +213,11 @@ static constexpr auto meta_suite = [] {
         native::context context;
         mcp::notifier drop;
         const worlds::actor someone{.issuer = "token", .user = "tester", .caller = "test-suite", .role = "owner"};
-        const auto pending = *cores::run(context, standard.call("symbol", json::object{{"path", "a.cpp#parse"}}, drop, someone));
-        expect(pending.error && pending.text.starts_with("error not_implemented:") && pending.text.contains("symbol_inspect")) << pending.text;
+        const auto pending = *cores::run(context, standard.call("fork", json::object{{"in", "probe"}}, drop, someone));
+        expect(pending.error && pending.text.starts_with("error not_implemented:") && pending.text.contains("Directions")) << pending.text;
         // Only tools that answer are listed, so a client pays no context for the others.
         const auto& listed = standard.list();
-        expect(std::ranges::none_of(listed, [](const mcp::tool& tool) { return tool.name == "symbol"; }));
+        expect(std::ranges::none_of(listed, [](const mcp::tool& tool) { return tool.name == "fork"; }));
         expect(std::ranges::any_of(listed, [](const mcp::tool& tool) { return tool.name == "read"; }));
         // A misspelled argument is refused instead of writing an empty file.
         const auto misspelled = *cores::run(context, standard.call("write", json::object{{"path", "notes.txt"}, {"new_text", "kept"}}, drop, someone));

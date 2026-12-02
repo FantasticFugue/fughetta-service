@@ -394,6 +394,19 @@ auto split(const distribution& counts) -> std::vector<partition> {
 inline constexpr std::array<std::string_view, 9> compact_fields{
     "worldline", "version", "configuration", "status", "code", "handle", "parent", "overview", "artifact",
 };
+// Where a group of records lies: a line span of one file, else the directory both ends share.
+inline auto within(const bounds& range) -> std::string {
+    const auto& [first, last] = range;
+    if (first.path == last.path)
+        return first.line == last.line ? std::format("{}:{}", first.path, first.line) : std::format("{}:{}-{}", first.path, first.line, last.line);
+    std::size_t shared = 0;
+    for (std::size_t at = 0; at < std::min(first.path.size(), last.path.size()) && first.path[at] == last.path[at]; ++at)
+        if (first.path[at] == '/')
+            shared = at + 1;
+    if (shared == 0)
+        return std::format("{} .. {}", first.path, last.path);
+    return first.path.substr(0, shared);
+}
 } // namespace detail
 
 auto wire_bytes(const json::value& value, std::string_view tool, std::uint64_t stop_after = std::numeric_limits<std::uint64_t>::max()) -> std::size_t {
@@ -402,7 +415,7 @@ auto wire_bytes(const json::value& value, std::string_view tool, std::uint64_t s
     const auto structured = wrapper + json::write(value).size();
     if (structured > stop_after)
         return structured;
-    const auto text = tool == "symbol_inspect" ? markdown::symbol_inspect(value) : markdown::symbol_query(tool, value);
+    const auto text = tool == "symbol_inspect" || tool == "symbol" ? markdown::symbol_inspect(value, tool) : markdown::symbol_query(tool, value);
     return structured + json::write(text).size();
 }
 
@@ -452,13 +465,18 @@ auto present(json::value& result, std::string_view project, std::string_view too
             for (auto* anchor : {&reduced.first, &reduced.last})
                 if (!anchor->context)
                     anchor->context.emplace();
-            auto query = follow;
-            query["range"] = json::to_value(reduced);
             const auto hits = std::accumulate(partitions.begin() + first, partitions.begin() + end, std::uint64_t{0},
                                               [](auto n, const auto& entry) { return n + entry.second; });
             if (hits >= total)
                 continue;
-            json::value suggestion = json::object{{"matches", hits}, {"select", std::move(query)}};
+            json::value suggestion;
+            if (follow.empty()) {
+                suggestion = json::object{{"matches", hits}, {"within", detail::within(reduced)}};
+            } else {
+                auto query = follow;
+                query["range"] = json::to_value(reduced);
+                suggestion = json::object{{"matches", hits}, {"select", std::move(query)}};
+            }
             const auto encoded = json::write(suggestion).size() + json::write(markdown::symbol_group(suggestion)).size() - 2;
             suggestions.emplace_back(std::move(suggestion), encoded);
         }

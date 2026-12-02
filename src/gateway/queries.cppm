@@ -1905,10 +1905,15 @@ auto wire_observations(const json::value& value, const std::string& project) -> 
     return shown;
 }
 
+using inspect_action = json::literal<"inspect", "definitions", "symbols", "scopes">;
+using relation_action = json::literal<"references", "relations">;
+using check_action = json::literal<"diagnostics", "impact">;
+
+// The surface tools name themselves; the interim tools take their name from the actions they accept.
 template <class Action>
 auto query_symbol(services& s, mcp::call_context context, language_query::input query, std::optional<std::string> target, std::optional<Action> action,
-                  const worlds::actor& actor, bool remember = false) -> coroutine::task<language_query::output> {
-    constexpr auto tool = [] {
+                  const worlds::actor& actor, bool remember = false, std::string_view named = {}) -> coroutine::task<language_query::output> {
+    const auto tool = !named.empty() ? named : [] {
         if constexpr (std::ranges::contains(Action::names, std::string_view{"inspect"}))
             return std::string_view{"symbol_inspect"};
         else if constexpr (std::ranges::contains(Action::names, std::string_view{"relations"}))
@@ -1926,8 +1931,9 @@ auto query_symbol(services& s, mcp::call_context context, language_query::input 
     const auto range = query.range;
     if (range && !range->ordered())
         throw tool_error(nodes::code::invalid_record, "Choose an ordered source anchor range.");
+    // The surface tools narrow with their own arguments; their overview groups name where records lie instead of a follow-up query.
     json::object follow;
-    if (!export_all) {
+    if (!export_all && named.empty()) {
         static constexpr std::array<std::string_view, 14> fields{
             "version",   "configuration", "action",    "scope", "selector", "outputs", "include", "execution_receipts",
             "relations", "changes",       "direction", "depth", "from",     "to",
@@ -1992,18 +1998,20 @@ auto query_symbol(services& s, mcp::call_context context, language_query::input 
     if (export_all)
         co_return co_await export_symbol_query(s, project, tool, requested_action, range, std::move(out));
     if (out.version && out.revision_labels.value().contains(project)) {
-        if (!out.configuration.empty())
-            follow["configuration"] = out.configuration;
         const auto revision = out.revision_labels.value().at(project);
-        if (const auto& comparison = out.source.value().compared) {
-            follow["from"] = comparison->from;
-            follow["to"] = comparison->to;
-            std::erase_if(follow, [](const auto& entry) { return entry.first == "version"; });
-        } else if (requested_action != "impact")
-            follow["version"] = revision;
+        if (named.empty()) {
+            if (!out.configuration.empty())
+                follow["configuration"] = out.configuration;
+            if (const auto& comparison = out.source.value().compared) {
+                follow["from"] = comparison->from;
+                follow["to"] = comparison->to;
+                std::erase_if(follow, [](const auto& entry) { return entry.first == "version"; });
+            } else if (requested_action != "impact")
+                follow["version"] = revision;
+        }
         language_query::output observed{.worldline = out.worldline, .version = out.version, .revision_labels = out.revision_labels};
         const auto budget = config::resolve(*s.snapshot(), project).limits.read_max_bytes;
-        const auto can_export = out.status != "failed";
+        const auto can_export = out.status != "failed" && named.empty();
         auto wire = language_query::mcp_data(std::move(out));
         auto& root = std::get<json::object>(wire.get());
         const auto primary = detail::projections[requested_action.value()].field;
@@ -2017,6 +2025,9 @@ auto query_symbol(services& s, mcp::call_context context, language_query::input 
             if (!shown.empty())
                 root["observed"] = revision;
         }
+        // The surface tools head their answer with the revision name alone.
+        if (!named.empty())
+            root["version"] = revision;
         const auto presentation = overview::present(wire, project, tool, primary, follow, budget, can_export);
         if (presentation == overview::presentation::too_small)
             throw tool_error(nodes::code::resource_limit, "The semantic overview cannot fit the response budget.");
@@ -2045,7 +2056,7 @@ struct symbol_inspect : tool<"symbol_inspect",
     struct input {
         injected<supplied::project> project{};
         injected<supplied::handle> handle{};
-        std::optional<json::literal<"inspect", "definitions", "symbols", "scopes">> action{};
+        std::optional<inspect_action> action{};
         json::flatten<symbol_selection> selection;
     };
     using output = language_query::output;
@@ -2068,7 +2079,7 @@ struct symbol_relations
     struct input {
         injected<supplied::project> project{};
         injected<supplied::handle> handle{};
-        std::optional<json::literal<"references", "relations">> action{};
+        std::optional<relation_action> action{};
         json::flatten<symbol_selection> selection;
         std::optional<std::vector<semantic::relation_kind>> relations{};
         std::optional<relation_direction> direction{};
@@ -2095,7 +2106,7 @@ struct symbol_check
     struct input {
         injected<supplied::project> project{};
         injected<supplied::handle> handle{};
-        std::optional<json::literal<"diagnostics", "impact">> action{};
+        std::optional<check_action> action{};
         json::flatten<symbol_selection> selection;
         json::described<"Impact base revision, such as @14. Omit when this agent has a unique observation of this target", std::optional<std::string>> from{};
         json::described<"Impact target revision, such as @15. Omit to use the current revision", std::optional<std::string>> to{};

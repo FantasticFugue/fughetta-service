@@ -273,12 +273,23 @@ auto source(std::string_view tool, const json::value& value) -> std::string {
 }
 
 auto semantic_group_line(const json::value& group) -> std::string {
+    if (const auto within = text(group, "within"); !within.empty())
+        return std::format("\n- {} records · {}", number(group, "matches"), within);
     return std::format("\n- {} records · {}", number(group, "matches"), json::write(get(group, "select")));
+}
+// The surface tools take one location and narrow with their own arguments, so an overview names where the records lie.
+constexpr auto surface_tool(std::string_view tool) { return tool == "symbol" || tool == "usages" || tool == "impact"; }
+constexpr auto narrowing(std::string_view tool) -> std::string_view {
+    if (tool == "usages")
+        return "Name a kind, or a narrower path#symbol, to see the records.";
+    if (tool == "impact")
+        return "Name a changed path to see the records.";
+    return "Name path#symbol or path:line to see the records.";
 }
 inline constexpr std::string_view covered_prefix = "\n- Covered ";
 
 template <bool Inspect> auto semantic(std::string_view tool, const json::value& value) -> std::string {
-    auto out = header(value);
+    auto out = surface_tool(tool) ? std::string{text(value, "version")} : header(value);
     if (out.empty())
         out = tool;
     field(out, text(value, "status"));
@@ -295,6 +306,8 @@ template <bool Inspect> auto semantic(std::string_view tool, const json::value& 
             out += semantic_group_line(group);
         if (flag(overview, "export_available"))
             out += "\nUse export_all to retrieve the full matching records.";
+        else if (surface_tool(tool))
+            out += std::format("\n{}", narrowing(tool));
         return out;
     }
     if (const auto& artifact = get(value, "artifact"); std::holds_alternative<json::object>(artifact.get())) {
@@ -448,7 +461,7 @@ auto failure(const json::value& value) -> std::string {
 }
 
 auto source_change(std::string_view tool, const json::value& value) -> std::string { return source(tool, value); }
-auto symbol_inspect(const json::value& value) -> std::string { return semantic<true>("symbol_inspect", value); }
+auto symbol_inspect(const json::value& value, std::string_view tool = "symbol_inspect") -> std::string { return semantic<true>(tool, value); }
 auto symbol_query(std::string_view tool, const json::value& value) -> std::string { return semantic<false>(tool, value); }
 auto symbol_group(const json::value& group) -> std::string { return semantic_group_line(group); }
 auto symbol_coverage_cost(const json::value& scope) -> std::size_t {

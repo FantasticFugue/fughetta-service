@@ -983,19 +983,6 @@ inline auto on(services& s, const std::string& project, const std::string& handl
 
 } // namespace locks
 
-using symbol = pending<"symbol",
-                       "What a symbol is and how to use it: resolved signature, type behind aliases, how to build its parameters "
-                       "and use its result, producers and consumers, inferred local types and its definition.",
-                       symbol_input, "Use symbol_inspect meanwhile.", &read_only_annotations>;
-using usages = pending<"usages",
-                       "Who depends on a symbol: path:line grouped by kind, with the role and the enclosing symbol. "
-                       "direction callees follows what it uses instead.",
-                       usages_input, "Use symbol_relations meanwhile.", &read_only_annotations>;
-using impact = pending<"impact",
-                       "What a change breaks: invalidated units, affected call sites, and the targets and test filters to rerun. "
-                       "Omit path for every write of this handle.",
-                       impact_input, "Use symbol_check with action impact meanwhile.", &read_only_annotations>;
-
 // Version tools: a contribution is one handle's batch of writes for one intent, named by the revision it produced.
 namespace versions {
 // Directions arrive with fork; until then every handle works on the main line.
@@ -1060,6 +1047,77 @@ inline auto activate(services& s, mcp::call_context context, const activation_in
     co_return out;
 }
 } // namespace versions
+
+// Semantic tools: facts only a compiler front end gives, at the handle's current revision. Without analysis results they say why.
+struct symbol : tool<"symbol",
+                     "What a symbol is and how to use it: resolved signature, type behind aliases, how to build its parameters "
+                     "and use its result, producers and consumers, inferred local types and its definition.",
+                     &read_only_annotations> {
+    using input = symbol_input;
+    using output = language_query::output;
+    static auto mcp_data(output out) -> json::value { return language_query::mcp_data(std::move(out)); }
+    static auto run(services& s, mcp::call_context context, input in, mcp::notifier&, const worlds::actor& actor) -> coroutine::task<output> {
+        language_query::input query{.project = std::move(in.project.value()), .session = std::move(in.handle.value()), .action = "inspect"};
+        co_return co_await query_symbol(s, context, std::move(query), std::move(in.path.value()), std::optional<inspect_action>{"inspect"}, actor, true, name);
+    }
+};
+
+struct usages : tool<"usages",
+                     "Who depends on a symbol: path:line grouped by kind, with the role and the enclosing symbol. "
+                     "direction callees follows what it uses instead.",
+                     &read_only_annotations> {
+    using input = usages_input;
+    using output = language_query::output;
+    static auto mcp_data(output out) -> json::value { return language_query::mcp_data(std::move(out)); }
+    static auto run(services& s, mcp::call_context context, input in, mcp::notifier&, const worlds::actor& actor) -> coroutine::task<output> {
+        const auto& kind = in.kind.value();
+        // References are read and write sites; every other kind is one relation of the dependency graph.
+        const relation_action action{kind && *kind == "references" ? "references" : "relations"};
+        language_query::input query{.project = std::move(in.project.value()), .session = std::move(in.handle.value()), .action = action.str()};
+        if (kind && *kind != "references")
+            query.relations = std::vector{semantic::relation_kind{kind->str()}};
+        if (action == "relations") {
+            const auto& direction = in.direction.value();
+            query.direction = relation_direction{direction && *direction == "callees" ? "outgoing" : "incoming"};
+            query.depth = in.depth.value().value_or(1);
+        } else if (in.direction.value() || in.depth.value())
+            throw tool_error("invalid_argument", "direction and depth follow relations; omit them for kind references.");
+        co_return co_await query_symbol(s, context, std::move(query), std::move(in.path.value()), std::optional{action}, actor, false, name);
+    }
+};
+
+struct impact : tool<"impact",
+                     "What a change breaks: invalidated units, affected call sites, and the targets and test filters to rerun. "
+                     "Omit path for every write of this handle.",
+                     &read_only_annotations> {
+    using input = impact_input;
+    using output = language_query::output;
+    static auto mcp_data(output out) -> json::value { return language_query::mcp_data(std::move(out)); }
+    static auto run(services& s, mcp::call_context context, input in, mcp::notifier& note, const worlds::actor& actor) -> coroutine::task<output> {
+        auto& project = in.project.value();
+        auto& handle = in.handle.value();
+        auto& path = in.path.value();
+        // The comparison runs from before this handle's first contribution to the current revision.
+        std::vector<source_operations::history_entry> entries;
+        try {
+            auto listed = co_await versions::entries(s, context, project, handle, handle, std::nullopt, note, actor);
+            if (listed.truncated.value_or(false))
+                throw tool_error("invalid_argument", "This handle has more contributions than one comparison covers; name the changed path.");
+            entries = std::move(listed.entries).value_or(std::vector<source_operations::history_entry>{});
+        } catch (const tool_error& error) {
+            if (error.code != "not_found")
+                throw;
+        }
+        std::optional<std::string> from;
+        if (!entries.empty())
+            from = (co_await source_operations::run(s, context, {.project = project, .action = "contribution", .target = entries.front().id}, note, actor))
+                       .base_version;
+        else if (!path)
+            throw tool_error("invalid_argument", "This handle has no writes; name the changed path.");
+        language_query::input query{.project = std::move(project), .session = std::move(handle), .action = "impact", .from = std::move(from)};
+        co_return co_await query_symbol(s, context, std::move(query), std::move(path), std::optional<check_action>{"impact"}, actor, false, name);
+    }
+};
 
 struct diff : tool<"diff",
                    "Unified diff of the selected contributions: one range @8..@12 as a whole, a handle's contributions one by one. "

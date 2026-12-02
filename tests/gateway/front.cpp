@@ -1454,13 +1454,13 @@ static constexpr auto front_suite = [] {
         expect(a[0].status == 200 && !a[0].body.contains("outputSchema"));
         expect(!a[0].body.contains(R"("name":"task")"));
         for (auto name : {"read", "grep", "edit", "write", "move", "remove", "run", "wait_for", "query", "cancel", "diff", "undo", "redo", "history",
-                          "configurations", "configure"})
+                          "configurations", "configure", "symbol", "usages", "impact"})
             expect(a[0].body.contains(std::format(R"("name":"{}")", name)));
         // Surface tools that are not connected yet, and the interim tools, stay out of the list.
-        for (auto name : {"fork", "symbol", "symbol_inspect", "symbol_relations", "symbol_check", "project_info", "contributions", "source_diff"})
+        for (auto name : {"fork", "symbol_inspect", "symbol_relations", "symbol_check", "project_info", "contributions", "source_diff"})
             expect(!a[0].body.contains(std::format(R"("name":"{}")", name))) << name;
         const auto catalog = json::read<json::value>(a[0].body)->to_object()->get("result")->to_object()->get("tools")->to_array().value();
-        expect(catalog.size() == 16u);
+        expect(catalog.size() == 19u);
         std::println("tools/list bytes: {}", a[0].body.size());
         for (auto name : {"source_read", "source_search", "source_edit"})
             expect(!a[0].body.contains(std::format(R"("name":"{}")", name)));

@@ -24,6 +24,7 @@ import json;
 import knowledge;
 import launch;
 import overview;
+import markdown;
 namespace {
 using namespace boost::ut;
 using namespace std::chrono_literals;
@@ -736,6 +737,17 @@ auto published_calls(tools::services& services, mcp::notifier& note, const world
         "symbol_check", json::object{{"configuration", configuration}, {"action", "impact"}, {"from", from}, {"to", to}, {"direction", "incoming"}}, note,
         actor, {.project = project});
     expect(!impact.error && impact.text.contains("caller → callee (call-site.c:3)") && impact.text.contains("caller → callee (call-site.c:5)")) << impact.text;
+    // The surface tools answer the same facts for one symbol, under the bare revision. The published symbols carry no definition, so they
+    // are named without a path.
+    const auto callers = co_await query.call("usages", json::object{{"path", "callee"}}, note, actor, {.project = project});
+    expect(!callers.error && callers.text.starts_with("@") && callers.text.contains("caller → callee (call-site.c:5)")) << callers.text;
+    const auto callees =
+        co_await query.call("usages", json::object{{"path", "caller"}, {"kind", "calls"}, {"direction", "callees"}}, note, actor, {.project = project});
+    expect(!callees.error && callees.text.contains("caller → callee (call-site.c:5)")) << callees.text;
+    const auto described = co_await query.call("symbol", json::object{{"path", "callee"}}, note, actor, {.project = project});
+    expect(!described.error && described.text.starts_with("@") && described.text.contains("callee")) << described.text;
+    const auto unwritten = co_await query.call("impact", json::object{}, note, actor, {.project = project});
+    expect(unwritten.error && unwritten.text.contains("no writes")) << unwritten.text;
     co_await fixture::remove_file(services, {.project = project, .path = path, .operation_id = "cleanup-call-site"}, note, actor);
 }
 auto worker_loop(ctx& io, std::uint16_t port, replica::service& worker) -> coroutine::task<> {
@@ -806,6 +818,11 @@ static constexpr auto cases = [] {
                    coverage.available.front().contexts == std::vector<std::string>{*range.first.context})
                 << json::write(coverage);
         }
+        // A surface tool narrows with its own arguments: the groups say where the records lie and the text names the argument.
+        auto surface = original;
+        expect(overview::present(surface, "app", "usages", "diagnostics", json::object{}, budget, false) == overview::presentation::overview);
+        const auto text = markdown::symbol_query("usages", surface);
+        expect(text.starts_with("@1") && text.contains("records · shared.h:3") && text.contains("Name a kind") && !text.contains("export_all")) << text;
     };
     "gateway source tools and builds share project revisions"_test = [] {
         test::scratch tmp{"source"};
@@ -1760,7 +1777,13 @@ while True:
                                                    .operation_id = "search-long-"
                                                                    "cleanup"},
                                                   note, tester);
+                    // The surface tools read the default analysis, so the project names one.
+                    const auto before_default = config.current(0);
+                    auto with_default = *before_default;
+                    with_default.projects.at("app").default_configurations = {"Query"};
+                    config.set(0, std::make_shared<const config::document>(std::move(with_default)));
                     co_await published_calls(services, note, tester);
+                    config.set(0, before_default);
                     for (const auto* action : {"prepare", "receipt"}) {
                         const auto request = "{\"project\":"
                                              "\"app\","
