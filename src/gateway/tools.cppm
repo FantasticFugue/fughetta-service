@@ -158,6 +158,58 @@ struct start_run : tool<"run",
         return text;
     }
 
+    // Terminal output as text: escape sequences dropped, a line redrawn after a carriage return kept as last drawn,
+    // and a line repeated more than twice in a row written once with its count.
+    static auto terminal(std::string_view raw) -> std::string {
+        std::string drawn;
+        drawn.reserve(raw.size());
+        std::size_t line = 0;
+        for (std::size_t i = 0; i < raw.size(); ++i) {
+            const char c = raw[i];
+            if (c == '\x1b' && i + 1 < raw.size()) {
+                const char kind = raw[++i];
+                if (kind == '[') {
+                    while (i + 1 < raw.size() && !(raw[i + 1] >= 0x40 && raw[i + 1] <= 0x7e))
+                        ++i;
+                    ++i;
+                } else if (kind == ']') {
+                    while (i + 1 < raw.size() && raw[i + 1] != '\a' && !(raw[i + 1] == '\x1b' && i + 2 < raw.size() && raw[i + 2] == '\\'))
+                        ++i;
+                    i += i + 1 < raw.size() && raw[i + 1] == '\x1b' ? 2 : 1;
+                } else if (std::string_view{"()*+"}.contains(kind)) {
+                    ++i;
+                }
+                continue;
+            }
+            if (c == '\r') {
+                if (i + 1 < raw.size() && raw[i + 1] == '\n')
+                    continue;
+                drawn.resize(line);
+                continue;
+            }
+            drawn += c;
+            if (c == '\n')
+                line = drawn.size();
+        }
+        std::string text;
+        text.reserve(drawn.size());
+        std::string_view rest = drawn;
+        while (!rest.empty()) {
+            const auto end = rest.find('\n');
+            const auto row = rest.substr(0, end == std::string_view::npos ? rest.size() : end + 1);
+            std::size_t repeats = 1;
+            while (row.ends_with('\n') && rest.substr(repeats * row.size()).starts_with(row))
+                ++repeats;
+            text += row;
+            if (repeats > 2)
+                text += std::format("... the line above {} more times\n", repeats - 1);
+            else if (repeats == 2)
+                text += row;
+            rest.remove_prefix(repeats * row.size());
+        }
+        return text;
+    }
+
     // The part of a failed step's output that explains it: from a little before the first error line, at most
     // run_log_tail bytes cut at line ends, or the end of the output when no line reads as an error.
     static auto excerpt(std::string_view log) -> std::string {
@@ -221,7 +273,7 @@ struct start_run : tool<"run",
         else if (!r.steps.empty() && (program || r.steps.back().output.size() <= constants::run_passed_output))
             shown = std::prev(r.steps.end());
         if (shown != r.steps.end())
-            out.log = excerpt(shown->output);
+            out.log = excerpt(terminal(shown->output));
         // A step log shown whole needs no separate output.
         const auto whole = [&](const step_result& step) { return shown != r.steps.end() && &step == &*shown && !step.truncated && out.log == step.output; };
         // An output whose bytes never reached the service is named in the error instead of listed.
@@ -558,8 +610,9 @@ struct query : tool<"query",
                 const auto& part = read.parts.at(0);
                 bytes.assign(reinterpret_cast<const char*>(part.bytes.data()), part.bytes.size());
             }
-            if (readable(bytes)) {
-                out.text = std::move(bytes);
+            // A step's log is written as the text its terminal showed; other outputs keep their bytes.
+            if (auto text = name.starts_with("log/") ? start_run::terminal(bytes) : std::move(bytes); readable(text)) {
+                out.text = std::move(text);
                 co_return out;
             }
         }

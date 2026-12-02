@@ -460,6 +460,11 @@ static constexpr auto front_suite = [] {
                 expect(excerpt.starts_with("...\n") && excerpt.contains("clang++ -c a.cpp\nFAILED: a.o\na.cpp:3:1: error: boom") &&
                        excerpt.contains("more bytes in the step's log output") && excerpt.size() <= constants::run_log_tail + 64)
                     << excerpt;
+                // Colors, redrawn progress lines and repeated lines are shown as a terminal would leave them.
+                const auto drawn = tools::surface::start_run::terminal(
+                    "\x1b[1m\x1b[31ma.cpp:3:1: error:\x1b[0m boom\r\n[1/3] cc a\r[2/3] cc b\r[3/3] link\n\x1b]8;;file:///a\x1b\\a\x1b]8;;\a\x1b(B\n"
+                    "warn\nwarn\nwarn\nwarn\nok\nok\n");
+                expect(drawn == "a.cpp:3:1: error: boom\n[3/3] link\na\nwarn\n... the line above 3 more times\nok\nok\n") << drawn;
                 // History keeps the conclusion on the contribution that produced the revision.
                 const auto recorded =
                     tool_result((co_await h.mcp(io, call("history", std::format(R"({{"project":"app","select":"{}"}})", ran_view.revision)))).body);
