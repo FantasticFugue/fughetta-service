@@ -98,7 +98,7 @@ struct query_input {
     injected<supplied::handle> handle{};
     optional_job job{};
     json::described<"Scope whose lock to read", std::optional<std::string>> path{};
-    json::described<"Output of the job to fetch", std::optional<std::string>> output{};
+    json::described<"Output of the job to fetch; NAME:START-END for some lines of a long text", std::optional<std::string>> output{};
 };
 struct cancel_input {
     injected<supplied::project> project{};

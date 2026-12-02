@@ -195,19 +195,31 @@ public:
         }
         auto progress() const -> std::string {
             std::lock_guard guard{progress_mutex_};
-            return progress_;
+            return stages_.back();
         }
         // The stages the job has left behind, oldest first.
         auto stages() const -> std::vector<std::string> {
             std::lock_guard guard{progress_mutex_};
-            return stages_;
+            return {stages_.begin(), stages_.end() - 1};
+        }
+        // How many stages the job has entered, the current one included.
+        auto entered() const -> std::size_t {
+            std::lock_guard guard{progress_mutex_};
+            return stages_.size();
+        }
+        // The stages entered since `seen`, in order, which moves past them.
+        auto stages_since(std::size_t& seen) const -> std::vector<std::string> {
+            std::lock_guard guard{progress_mutex_};
+            std::vector<std::string> out(stages_.begin() + static_cast<std::ptrdiff_t>(std::min(seen, stages_.size())), stages_.end());
+            seen = stages_.size();
+            return out;
         }
 
     private:
         friend class backlog;
         mutable std::mutex progress_mutex_;
-        std::string progress_ = "Preparing execution inputs";
-        std::vector<std::string> stages_;
+        // Every stage entered, the current one last.
+        std::vector<std::string> stages_{"Preparing execution inputs"};
         std::optional<results> result_;
         std::exception_ptr error_;
         std::atomic<bool> finished_{false};

@@ -501,6 +501,25 @@ static constexpr auto front_suite = [] {
                 const auto fetched_log =
                     co_await h.mcp(io, call("query", std::format(R"({{"project":"app","job":"{}","output":"log/compile"}})", ran_view.job)));
                 expect(mcp_data<tools::surface::query::output>(tool_result(fetched_log.body)).fetched->text == log) << fetched_log.body;
+                // A line range picks lines of a text output; one past its end is refused with the line count.
+                const auto ranged = tool_result(
+                    (co_await h.mcp(io, call("query", std::format(R"({{"project":"app","job":"{}","output":"log/compile:1-3"}})", ran_view.job)))).body);
+                const auto ranged_view = mcp_data<tools::surface::query::output>(ranged).fetched;
+                expect(ranged_view && ranged_view->text == log && ranged_view->lines == std::optional<std::string>{"lines 1-1 of 1"} &&
+                       ranged.content.front().text.contains("name other lines as log/compile:START-END"))
+                    << ranged.content.front().text;
+                const auto past = co_await h.mcp(io, call("query", std::format(R"({{"project":"app","job":"{}","output":"log/compile:2"}})", ran_view.job)));
+                expect(tool_result(past.body).isError && past.body.contains("ends at line 1")) << past.body;
+                // A long text is cut at a line end to the inline budget, and says which lines it shows.
+                std::string numbered;
+                for (int n = 1; n <= 5000; ++n)
+                    numbered += std::format("line {}\n", n);
+                const auto [cut, cut_lines] = tools::surface::query::slice(numbered, 10, 5000);
+                expect(cut.starts_with("line 10\n") && cut.ends_with("\n") && cut.size() <= constants::output_inline_bytes &&
+                       cut_lines == std::format("lines 10-{} of 5000", 9 + std::ranges::count(cut, '\n')))
+                    << cut_lines;
+                expect(tools::surface::query::parse_output("report/a:b.txt").name == "report/a:b.txt" &&
+                       tools::surface::query::parse_output("log/build:7").lines == std::optional{std::pair<std::size_t, std::size_t>{7, 7}});
                 const auto missing = co_await h.mcp(io, call("query", std::format(R"({{"project":"app","job":"{}","output":"nope"}})", ran_view.job)));
                 expect(tool_result(missing.body).isError && missing.body.contains("unknown_output") && missing.body.contains("log/compile")) << missing.body;
                 // A download link needs no bearer token; its signature binds the project, the digest and the expiry.
@@ -744,7 +763,8 @@ static constexpr auto front_suite = [] {
                 expect(fatal(bound.code == "ok")) << bound.reason;
                 const auto handle = bound.coordination.get().session;
                 auto slow = [&io](tools::services&, mcp::notifier& note) -> coroutine::task<tools::results> {
-                    note({.method = "notifications/progress", .params = json::object{{"message", "Testing"}}});
+                    for (const auto* stage : {"Checking", "Building", "Checking", "Testing"})
+                        note({.method = "notifications/progress", .params = json::object{{"message", stage}}});
                     co_await execution::schedule_after(io, 30s);
                     co_return tools::results{.ok = true};
                 };
@@ -764,6 +784,10 @@ static constexpr auto front_suite = [] {
                 expect(listed.size() == 1u && listed.front().job == name && listed.front().stage == std::optional<std::string>{"Testing"})
                     << mine.content.front().text;
                 expect(mine.content.front().text.contains(std::format("job {} runs test, now: Testing", name))) << mine.content.front().text;
+                // Every stage entered is kept in order, a stage entered again included, so a follower passes each one on.
+                std::size_t seen = 0;
+                expect(running->stages_since(seen) == std::vector<std::string>{"Preparing execution inputs", "Checking", "Building", "Checking", "Testing"});
+                expect(running->stages_since(seen).empty() && running->entered() == 5u);
                 const auto others = co_await ask("query", R"({"project":"app","agent":"other"})");
                 expect(mcp_data<tools::surface::query::output>(others).jobs.empty()) << others.content.front().text;
                 const auto state = co_await ask("query", std::format(R"({{"project":"app","job":"{}"}})", name));

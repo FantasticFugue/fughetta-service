@@ -212,20 +212,22 @@ struct start_run : tool<"run",
 
     // The part of a failed step's output that explains it: from a little before the first error line, at most
     // run_log_tail bytes cut at line ends, or the end of the output when no line reads as an error.
-    static auto excerpt(std::string_view log) -> std::string {
+    // Where the excerpt of a long log lies: from three lines before the first error mark, or the tail when there is none, up to
+    // run_log_tail bytes cut at a line end.
+    static auto excerpt_bounds(std::string_view log) -> std::pair<std::size_t, std::size_t> {
         static constexpr std::array marks{std::string_view{"FAILED:"},   std::string_view{"error:"},   std::string_view{"Error:"},
                                           std::string_view{"ERROR"},     std::string_view{"fatal:"},   std::string_view{"Segmentation fault"},
                                           std::string_view{"Assertion"}, std::string_view{"panicked"}, std::string_view{"Traceback"}};
         if (log.size() <= constants::run_log_tail)
-            return std::string{log};
+            return {0, log.size()};
         auto first = std::string_view::npos;
         for (const auto mark : marks)
             first = std::min(first, log.find(mark));
         if (first == std::string_view::npos) {
-            auto rest = log.substr(log.size() - constants::run_log_tail);
-            if (const auto line = rest.find('\n'); line != std::string_view::npos)
-                rest.remove_prefix(line + 1);
-            return std::string{rest};
+            auto begin = log.size() - constants::run_log_tail;
+            if (const auto line = log.find('\n', begin); line != std::string_view::npos)
+                begin = line + 1;
+            return {begin, log.size()};
         }
         // Up to three lines of lead-in, so the command that failed shows with its error.
         auto begin = log.rfind('\n', first);
@@ -238,6 +240,11 @@ struct start_run : tool<"run",
         if (end < log.size())
             if (const auto line = log.rfind('\n', end); line != std::string_view::npos && line > first)
                 end = line + 1;
+        return {begin, end};
+    }
+
+    static auto excerpt(std::string_view log) -> std::string {
+        const auto [begin, end] = excerpt_bounds(log);
         auto text = std::string{log.substr(begin, end - begin)};
         if (begin > 0)
             text.insert(0, "...\n");
@@ -399,23 +406,26 @@ struct start_run : tool<"run",
                                                    backlog::execution_request{project, line, out.revision, worlds::identity_key(actor), in.handle.value(),
                                                                               target, std::holds_alternative<builds::run_target>(resolved)},
                                                    std::move(perform));
-        co_await follow(s, *work, std::chrono::steady_clock::now() + constants::run_budget, note);
+        co_await follow(s, *work, std::chrono::steady_clock::now() + constants::run_budget, note, 0);
         co_return observed(*work);
     }
 
-    // Waits until the job finishes or the deadline passes, passing its progress on.
-    static auto follow(services& s, const backlog::execution_ticket& work, std::chrono::steady_clock::time_point deadline, mcp::notifier& note)
-        -> coroutine::task<> {
+    // Waits until the job finishes or the deadline passes, passing on each stage it enters after the first `seen`, in order. A
+    // caller that joins a running job starts from the stage it is in.
+    static auto follow(services& s, const backlog::execution_ticket& work, std::chrono::steady_clock::time_point deadline, mcp::notifier& note,
+                       std::optional<std::size_t> seen = std::nullopt) -> coroutine::task<> {
         auto io = s.workers.io_context().get_scheduler(s.core);
-        std::string last;
+        auto from = seen.value_or(work.entered() - 1);
+        auto pass = [&] {
+            for (auto& stage : work.stages_since(from))
+                note({.method = "notifications/progress", .params = json::object{{"message", std::move(stage)}}});
+        };
         while (!work.done() && std::chrono::steady_clock::now() < deadline) {
-            if (auto progress = work.progress(); progress != last) {
-                last = std::move(progress);
-                note({.method = "notifications/progress", .params = json::object{{"message", last}}});
-            }
+            pass();
             co_await execution::schedule_after(
                 io, std::min<std::chrono::steady_clock::duration>(std::chrono::milliseconds{50}, deadline - std::chrono::steady_clock::now()));
         }
+        pass();
     }
 
     // A job as run reports it: its result once finished, else the stages it has passed.
@@ -543,6 +553,8 @@ struct query : tool<"query",
             std::string name, digest;
             std::uint64_t size = 0;
             std::optional<std::string> text{};
+            // Which lines of a long text the text is, as "lines A-B of N".
+            std::optional<std::string> lines{};
             std::optional<std::string> url{};
             std::optional<std::string> expires{};
         };
@@ -554,6 +566,8 @@ struct query : tool<"query",
             const auto& f = *out.fetched;
             auto text =
                 std::format("{} job {} output {} ({} bytes, sha256 {})", out.revision, out.job ? out.job->job : std::string{}, f.name, f.size, f.digest);
+            if (f.lines)
+                text += std::format("\n{}; name other lines as {}:START-END", *f.lines, f.name);
             if (f.text)
                 return text + "\n```\n" + *f.text + (f.text->ends_with('\n') || f.text->empty() ? "" : "\n") + "```";
             return text + std::format("\ndownload: {}\nThe link expires at {}.", *f.url, *f.expires);
@@ -587,8 +601,67 @@ struct query : tool<"query",
         return true;
     }
 
-    static auto fetch(services& s, const mcp::call_context& context, const std::string& project, const start_run::output& job, const std::string& name)
+    // An output named with a line range, as a path is: log/build:120-220 or log/build:120.
+    struct named_output {
+        std::string_view name;
+        std::optional<std::pair<std::size_t, std::size_t>> lines{};
+    };
+    static auto parse_output(std::string_view text) -> named_output {
+        const auto colon = text.rfind(':');
+        if (colon == std::string_view::npos)
+            return {text};
+        const auto range = text.substr(colon + 1);
+        const auto number = [](std::string_view digits) -> std::optional<std::size_t> {
+            std::size_t value = 0;
+            const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), value);
+            if (digits.empty() || error != std::errc{} || end != digits.data() + digits.size())
+                return std::nullopt;
+            return value;
+        };
+        const auto dash = range.find('-');
+        const auto first = number(range.substr(0, dash));
+        const auto last = dash == std::string_view::npos ? first : number(range.substr(dash + 1));
+        if (!first || !last)
+            return {text};
+        if (*first == 0 || *last < *first)
+            throw tool_error("invalid_argument", std::format("'{}' is not a line range; lines count from 1, as START-END", range));
+        return {text.substr(0, colon), std::pair{*first, *last}};
+    }
+
+    // The offset where line `line` (counted from 1) starts, or the end of `text` when it has fewer lines.
+    static auto line_start(std::string_view text, std::size_t line) -> std::size_t {
+        std::size_t at = 0;
+        for (std::size_t n = 1; n < line && at < text.size(); ++n) {
+            const auto end = text.find('\n', at);
+            at = end == std::string_view::npos ? text.size() : end + 1;
+        }
+        return at;
+    }
+
+    // Lines `first` to `last` of a text, cut at a line end to the inline budget, and the "lines A-B of N" they are.
+    static auto slice(std::string_view text, std::size_t first, std::size_t last) -> std::pair<std::string, std::string> {
+        const auto total = static_cast<std::size_t>(std::ranges::count(text, '\n')) + (text.empty() || text.ends_with('\n') ? 0 : 1);
+        if (first > total)
+            throw tool_error("invalid_argument", std::format("the output ends at line {}", total));
+        last = std::min(last, total);
+        const auto begin = line_start(text, first);
+        auto end = line_start(text, last + 1);
+        if (end - begin > constants::output_inline_bytes) {
+            end = begin + constants::output_inline_bytes;
+            if (const auto line = text.rfind('\n', end - 1); line != std::string_view::npos && line >= begin)
+                end = line + 1;
+            // A single line longer than the budget is shown cut.
+            last = std::max(first, first +
+                                       static_cast<std::size_t>(std::count(text.begin() + static_cast<std::ptrdiff_t>(begin),
+                                                                           text.begin() + static_cast<std::ptrdiff_t>(end), '\n')) -
+                                       1);
+        }
+        return {std::string{text.substr(begin, end - begin)}, std::format("lines {}-{} of {}", first, last, total)};
+    }
+
+    static auto fetch(services& s, const mcp::call_context& context, const std::string& project, const start_run::output& job, const std::string& asked)
         -> coroutine::task<output::fetched_view> {
+        const auto [name, lines] = parse_output(asked);
         const auto found = std::ranges::find(job.outputs, name, &start_run::output_view::name);
         if (found == job.outputs.end()) {
             std::string names;
@@ -598,24 +671,52 @@ struct query : tool<"query",
                                                              : std::format("job {} has no output '{}'; its outputs are {}", job.job, name, names));
         }
         output::fetched_view out{.name = found->name, .digest = found->digest, .size = found->size};
-        if (found->size <= constants::output_inline_bytes) {
+        const auto read = [&](std::uint64_t length) -> coroutine::task<std::string> {
             std::string bytes;
-            if (found->size) {
-                jobs::source_bytes read;
-                try {
-                    read = co_await s.files.read_export(s.core, project, {found->digest, 0, found->size});
-                } catch (const delivery::export_not_found&) {
-                    throw tool_error("unknown_output", std::format("output '{}' of job {} is no longer stored; run the target again", name, job.job));
-                }
-                const auto& part = read.parts.at(0);
-                bytes.assign(reinterpret_cast<const char*>(part.bytes.data()), part.bytes.size());
+            if (!length)
+                co_return bytes;
+            jobs::source_bytes part;
+            try {
+                part = co_await s.files.read_export(s.core, project, {found->digest, 0, length});
+            } catch (const delivery::export_not_found&) {
+                throw tool_error("unknown_output", std::format("output '{}' of job {} is no longer stored; run the target again", found->name, job.job));
             }
-            // A step's log is written as the text its terminal showed; other outputs keep their bytes.
-            if (auto text = name.starts_with("log/") ? start_run::terminal(bytes) : std::move(bytes); readable(text)) {
-                out.text = std::move(text);
-                co_return out;
+            const auto& first = part.parts.at(0);
+            bytes.assign(reinterpret_cast<const char*>(first.bytes.data()), first.bytes.size());
+            co_return bytes;
+        };
+        // A text no larger than a step's log is read whole: shown inline when it fits, else as the lines asked for or its excerpt.
+        // A larger output, or one whose first bytes are not text, gets a link.
+        if (found->size <= constants::log_bytes) {
+            const bool small = found->size <= constants::output_inline_bytes;
+            auto head = small ? std::string{} : co_await read(std::min<std::uint64_t>(found->size, 4096));
+            // The head may end inside a UTF-8 sequence.
+            while (!head.empty() && (static_cast<unsigned char>(head.back()) & 0xc0) == 0x80)
+                head.pop_back();
+            if (!head.empty() && (static_cast<unsigned char>(head.back()) & 0xc0) == 0xc0)
+                head.pop_back();
+            if (small || readable(head)) {
+                auto bytes = co_await read(found->size);
+                // A step's log is written as the text its terminal showed; other outputs keep their bytes.
+                if (auto text = name.starts_with("log/") ? start_run::terminal(bytes) : std::move(bytes); readable(text)) {
+                    if (lines) {
+                        std::tie(out.text, out.lines) = slice(text, lines->first, lines->second);
+                    } else if (text.size() <= constants::output_inline_bytes) {
+                        out.text = std::move(text);
+                    } else {
+                        const auto [begin, end] = start_run::excerpt_bounds(text);
+                        const auto first = static_cast<std::size_t>(std::count(text.begin(), text.begin() + static_cast<std::ptrdiff_t>(begin), '\n')) + 1;
+                        // The excerpt's last line is the one its final byte lies on.
+                        const auto last = first + static_cast<std::size_t>(std::count(text.begin() + static_cast<std::ptrdiff_t>(begin),
+                                                                                      text.begin() + static_cast<std::ptrdiff_t>(end) - 1, '\n'));
+                        std::tie(out.text, out.lines) = slice(text, first, last);
+                    }
+                    co_return out;
+                }
             }
         }
+        if (lines)
+            throw tool_error("invalid_argument", std::format("output '{}' is not text, so it has no lines; fetch it whole for a link", found->name));
         if (context.address.empty())
             throw tool_error("unavailable", "this connection has no address to build a download link on");
         const auto expires = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now() + constants::download_lifetime);
