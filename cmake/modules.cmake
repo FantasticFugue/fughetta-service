@@ -31,7 +31,7 @@ endfunction()
 
 # core: the execution model, wire codecs and runtime constants
 add_layer(core)
-add_modules(core core async coroutine difference fields meta constants mnemonic number utility mpmc value json xml)
+add_modules(core core async coroutine difference fields meta constants mnemonic selector number utility mpmc value json xml)
 
 # platform: operating system providers
 add_layer(platform)

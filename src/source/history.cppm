@@ -12,6 +12,7 @@ import kernel;
 import durability;
 import archive;
 import json;
+import selector;
 import nodestore;
 import host;
 import linepattern;
@@ -725,37 +726,6 @@ auto local_node::impl::history(const node_request& in, const std::vector<std::st
     if (!prefix.empty())
         checked_path(prefix.ends_with('/') ? prefix.substr(0, prefix.size() - 1) : prefix);
 
-    auto touches = [&](const std::string& id) {
-        const auto& batch = get(id, "batch");
-        auto parents = string_list(batch.at("parents"));
-        std::set<std::string, std::less<>> files;
-        for (const auto& effect : batch.at("effects").list()) {
-            const auto& kind = effect.at("type").text();
-            if (kind == "activate") {
-                for (const auto& target : effect.at("selections").list()) {
-                    statement file{*db, "SELECT file_id FROM file_effects WHERE effect_id=?1"};
-                    file.text(1, target.text());
-                    while (file.next())
-                        files.insert(file.data(0));
-                }
-            } else if (kind != "resolve") {
-                if (kind == "path" && effect.at("value").text().starts_with(prefix))
-                    return true;
-                files.insert(effect.at("file").text());
-            }
-        }
-        if (files.empty())
-            return false;
-        const auto before = source.projection(parents);
-        return std::ranges::any_of(files, [&](const auto& identity) {
-            if (auto file = before->files.find(identity); file != before->files.end())
-                return file->second->path.starts_with(prefix);
-            if (auto file = before->hidden.find(identity); file != before->hidden.end())
-                return file->second->path.starts_with(prefix);
-            return false;
-        });
-    };
-
     auto out = identity();
     out.worldline = in.worldline;
     out.frontier = source.frontier(heads);
@@ -781,7 +751,7 @@ auto local_node::impl::history(const node_request& in, const std::vector<std::st
             if (!member || member->at("id").text() != *filter.handle)
                 continue;
         }
-        if (!prefix.empty() && !touches(id))
+        if (!prefix.empty() && !touches(id, prefix))
             continue;
         matches.push_back(id);
         if (out.truncated)
@@ -880,25 +850,60 @@ auto local_node::impl::resolve_contribution(const std::string& target) const -> 
     return row.data(0);
 }
 
-auto local_node::impl::selection(const std::string& select, const std::vector<std::string>& heads, const std::string& caller) -> std::vector<std::string> {
+auto local_node::impl::touches(const std::string& id, std::string_view prefix) -> bool {
+    const auto& batch = get(id, "batch");
+    auto parents = string_list(batch.at("parents"));
+    std::set<std::string, std::less<>> files;
+    for (const auto& effect : batch.at("effects").list()) {
+        const auto& kind = effect.at("type").text();
+        if (kind == "activate") {
+            for (const auto& target : effect.at("selections").list()) {
+                statement file{*db, "SELECT file_id FROM file_effects WHERE effect_id=?1"};
+                file.text(1, target.text());
+                while (file.next())
+                    files.insert(file.data(0));
+            }
+        } else if (kind != "resolve") {
+            if (kind == "path" && effect.at("value").text().starts_with(prefix))
+                return true;
+            files.insert(effect.at("file").text());
+        }
+    }
+    if (files.empty())
+        return false;
+    const auto before = source.projection(parents);
+    return std::ranges::any_of(files, [&](const auto& identity) {
+        if (auto file = before->files.find(identity); file != before->files.end())
+            return file->second->path.starts_with(prefix);
+        if (auto file = before->hidden.find(identity); file != before->hidden.end())
+            return file->second->path.starts_with(prefix);
+        return false;
+    });
+}
+
+auto local_node::impl::selection(const std::string& select, const std::vector<std::string>& heads, const std::string& caller, std::string_view path)
+    -> std::vector<std::string> {
     ensure_kernel();
+    selector::parsed parsed;
+    try {
+        parsed = selector::parse(select);
+    } catch (const std::invalid_argument& error) {
+        fail("invalid_argument", error.what());
+    }
     std::vector<std::string> out;
-    if (select.starts_with('@')) {
-        const auto dots = select.find("..");
-        const auto first = numbered_revision(std::string_view{select}.substr(0, dots));
-        const auto last = dots == std::string::npos ? first : numbered_revision(std::string_view{select}.substr(dots + 2));
-        if (last < first)
-            fail("invalid_argument", "The last revision of a range must follow the first.");
+    if (const auto* range = std::get_if<selector::revisions>(&parsed)) {
         statement rows{*db, "SELECT r.id FROM receipts r JOIN revision_numbers n ON n.version=r.version JOIN events e ON e.event_id=r.id "
                             "WHERE n.number BETWEEN ?1 AND ?2 ORDER BY e.seq"};
-        rows.number(1, first);
-        rows.number(2, last);
+        rows.number(1, range->first);
+        rows.number(2, range->last);
         while (rows.next())
             if (source.includes(heads, rows.data(0)))
                 out.push_back(rows.data(0));
         if (out.empty())
-            fail("not_found", first == last ? select + " names no contribution" : "no contribution produced a revision in " + select);
-    } else if (direction_head(select)) {
+            fail("not_found", range->first == range->last ? select + " names no contribution" : "no contribution produced a revision in " + select);
+    } else if (const auto* named = std::get_if<selector::direction>(&parsed)) {
+        if (!direction_head(named->name))
+            fail("not_found", "no direction named " + select);
         for (const auto& [number, event] : source.numbered_contributions(heads))
             if (const std::string id{event}; contribution_direction(id) == select)
                 out.push_back(id);
@@ -911,7 +916,13 @@ auto local_node::impl::selection(const std::string& select, const std::vector<st
                 out.push_back(id);
         }
         if (out.empty())
-            fail("not_found", "no handle or direction named " + select + " has contributions");
+            fail("not_found", "handle " + select + " has no contributions here");
+    }
+    if (!path.empty()) {
+        checked_path(path.ends_with('/') ? path.substr(0, path.size() - 1) : path);
+        std::erase_if(out, [&](const std::string& id) { return !touches(id, path); });
+        if (out.empty())
+            fail("not_found", "no contribution in " + select + " touches " + std::string{path});
     }
     if (session_parent(caller)) {
         // A sub-agent's handle reaches its own contributions and those of its descendants.

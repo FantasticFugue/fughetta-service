@@ -143,7 +143,7 @@ struct history_summary {
 struct contribution_options {
     bool include_dependents = false;
     std::optional<history_filter> history_scope{};
-    // reverse, redo and history: a set of contributions, as @N, @a..@b or a handle name.
+    // reverse, redo and history: a set of contributions, as @N, @a..@b, a handle name or a direction name (see selector).
     std::string select{};
 };
 struct node_request {

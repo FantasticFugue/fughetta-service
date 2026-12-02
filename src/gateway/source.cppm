@@ -646,11 +646,13 @@ struct source_operations {
         json::described<"export/restore: package name, shared by the workspace's projects", std::optional<std::string>> package{};
         json::described<"reverse/redo/contribution: the history entry to undo, restore or describe", std::optional<std::string>> target{};
         json::described<"Reverse dependent contributions with the selected contribution", std::optional<bool>> include_dependents{};
-        // reverse, redo and history from the tool surface: @N, @a..@b or a handle name.
+        // reverse, redo and history from the tool surface: @N, @a..@b, a handle name or a direction name.
         json::skip<std::optional<std::string>> select{};
         // reverse and redo: the direction to act on instead of the handle's own projection.
         json::skip<std::optional<std::string>> in{};
-        json::described<"History scope by path prefix, handle or inclusive first and last contribution numbers", std::optional<nodes::history_filter>> filter{};
+        json::described<"History scope by path prefix, handle or inclusive first and last contribution numbers; reverse and redo take only the path prefix",
+                        std::optional<nodes::history_filter>>
+            filter{};
         // The tool and version history shows for the write, such as edit/1.
         json::skip<std::optional<std::string>> tool{};
         // The digest of the file tool call that made the batch. A retry matches its receipt by it before deriving a batch again.
@@ -1052,8 +1054,11 @@ struct source_operations {
             validate_observed(*in.observed.value());
         if (in.include_dependents.value() && action != "reverse")
             throw tool_error("invalid_argument", "include_dependents belongs to reverse");
-        if (in.filter.value() && action != "history")
-            throw tool_error("invalid_argument", "filter belongs to history");
+        if (const auto& filter = in.filter.value(); filter && action != "history") {
+            const bool path_only = !filter->handle && !filter->first && !filter->last;
+            if (!path_only || (action != "reverse" && action != "redo"))
+                throw tool_error("invalid_argument", "filter belongs to history; reverse and redo take only a path prefix");
+        }
         if (action == "apply" && in.changes.value())
             for (const auto& change : *in.changes.value())
                 validate_change(change);
@@ -1160,20 +1165,21 @@ struct source_operations {
             const auto worldline = in.in.value().value_or("main");
             auto observed = co_await node_call(
                 s, project, {.action = "head", .worldline = worldline, .revision = in.observed.value().value_or(""), .session = session}, actor, true);
-            nodes::node_request request{
-                .action = action,
-                .worldline = worldline,
-                .session = session,
-                .hold = mode == session_mode::agent && !session.empty(),
-                .note = in.intent.value().value_or("").substr(0, 200),
-                .operation = operation,
-                .caller_operation = std::string{in.operation_id.value().value_or("")},
-                .expected = observed.frontier,
-                .target = in.target.value().value_or(""),
-                .intent = in.intent.value().value_or(""),
-                .tool = in.tool.value().value_or(""),
-                .operation_input = operation_input,
-                .contributions = {.include_dependents = in.include_dependents.value().value_or(false), .select = in.select.value().value_or("")}};
+            nodes::node_request request{.action = action,
+                                        .worldline = worldline,
+                                        .session = session,
+                                        .hold = mode == session_mode::agent && !session.empty(),
+                                        .note = in.intent.value().value_or("").substr(0, 200),
+                                        .operation = operation,
+                                        .caller_operation = std::string{in.operation_id.value().value_or("")},
+                                        .expected = observed.frontier,
+                                        .target = in.target.value().value_or(""),
+                                        .intent = in.intent.value().value_or(""),
+                                        .tool = in.tool.value().value_or(""),
+                                        .operation_input = operation_input,
+                                        .contributions = {.include_dependents = in.include_dependents.value().value_or(false),
+                                                          .history_scope = in.filter.value(),
+                                                          .select = in.select.value().value_or("")}};
             if (action == "apply") {
                 try {
                     const auto located = co_await load_edit_sources(s, project, observed, changes, actor);

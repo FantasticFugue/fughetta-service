@@ -6,6 +6,7 @@ import std;
 import number;
 import constants;
 import mnemonic;
+import selector;
 import content;
 import codec;
 import kernel;
@@ -120,11 +121,16 @@ void local_node::impl::leave_direction() {
     direction.clear();
 }
 
+// The path prefix an undo or redo narrows its selection to.
+static auto selected_path(const node_request& in) -> std::string_view {
+    const auto& scope = in.contributions.history_scope;
+    return scope && scope->path_prefix ? std::string_view{*scope->path_prefix} : std::string_view{};
+}
+
 auto local_node::impl::fork(const node_request& in) -> node_reply {
     const auto& name = in.target;
-    if (name.empty() || name.size() > 64 || name == "main" || name.starts_with('@') || name.starts_with('#') ||
-        std::ranges::any_of(name, [](char c) { return !std::isalnum(static_cast<unsigned char>(c)) && c != '-' && c != '_' && c != '.'; }))
-        fail("invalid_argument", "A direction name is 1 through 64 letters, digits, '-', '_' or '.', and not main.");
+    if (const auto refusal = selector::direction_refusal(name))
+        fail("invalid_argument", std::string{*refusal});
     transaction tx{*db};
     refresh_external();
     if (direction_head(name))
@@ -212,7 +218,7 @@ auto local_node::impl::effects(const node_request& in, const std::vector<std::st
                 fail("not_found", "the contribution is outside the observed revision");
             targets.push_back(in.target);
         } else
-            targets = selection(in.contributions.select, heads, in.session);
+            targets = selection(in.contributions.select, heads, in.session, selected_path(in));
         // A contribution's own changes; a contribution that reversed others has none of its own, and redoing it restores the changes it
         // reversed.
         std::vector<std::string> selected;
@@ -531,7 +537,7 @@ auto local_node::impl::publish(const node_request& given) -> node_reply {
             std::ranges::copy(frontier, std::back_inserter(widened));
         widened = source.frontier(std::move(widened));
         auto expected = in.expected;
-        for (auto& id : selection(in.contributions.select, widened, in.session))
+        for (auto& id : selection(in.contributions.select, widened, in.session, selected_path(in)))
             if (!source.includes(prior, id))
                 expected.push_back(std::move(id));
         if (expected.size() != in.expected.size()) {

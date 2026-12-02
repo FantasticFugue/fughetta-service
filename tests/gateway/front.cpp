@@ -213,6 +213,9 @@ auto exercise_project_mcp(harness& h, ctx& io, const std::string& endpoint) -> c
         expect(opened.content.front().text.contains("Fughetta direction: try")) << opened.content.front().text;
         const auto again = co_await invoke("fork", R"({"agent":"lead","operation_id":"fork-try-again","in":"try"})");
         expect(again.isError && again.content.front().text.contains("name_conflict")) << again.content.front().text;
+        // Three listed words name a handle, so a direction may not take such a name.
+        const auto shaped = co_await invoke("fork", R"({"agent":"lead","operation_id":"fork-shaped","in":"abandon-ability-able"})");
+        expect(shaped.isError && shaped.content.front().text.contains("name a handle")) << shaped.content.front().text;
         const auto tried = co_await invoke(
             "write", R"({"agent":"helper","parent":"lead","direction":"try","operation_id":"try-note","path":"tried.txt","content":"tried\n"})");
         expect(!tried.isError >> fatal) << tried.content.front().text;
@@ -229,11 +232,18 @@ auto exercise_project_mcp(harness& h, ctx& io, const std::string& endpoint) -> c
         expect(!seen.isError && mcp_data<reading>(seen).text == "1\ttried\n") << seen.content.front().text;
         const auto refused = co_await invoke("fork", R"({"agent":"helper","parent":"lead","operation_id":"fork-nested","in":"nested"})");
         expect(refused.isError) << refused.content.front().text;
-        const auto adopted = co_await invoke("redo", R"({"agent":"lead","operation_id":"adopt-try","select":"try"})");
+        // A path narrows the selection: adopting the direction's contributions to tried.txt leaves the other one there.
+        const auto skipped = co_await invoke(
+            "write", R"({"agent":"helper","parent":"lead","direction":"try","operation_id":"try-skip","path":"extra/skip.txt","content":"skip\n"})");
+        expect(!skipped.isError >> fatal) << skipped.content.front().text;
+        const auto nowhere = co_await invoke("redo", R"({"agent":"lead","operation_id":"adopt-nowhere","select":"try","path":"docs/"})");
+        expect(nowhere.isError && nowhere.content.front().text.contains("touches docs/")) << nowhere.content.front().text;
+        const auto adopted = co_await invoke("redo", R"({"agent":"lead","operation_id":"adopt-try","select":"try","path":"tried.txt"})");
         expect(!adopted.isError >> fatal) << adopted.content.front().text;
         const auto landed = co_await invoke("read", R"({"path":"tried.txt"})");
         expect(!landed.isError && mcp_data<reading>(landed).text == "1\ttried\n") << landed.content.front().text;
-        const auto withdrawn = co_await invoke("undo", R"({"agent":"lead","operation_id":"withdraw-try","select":"try"})");
+        expect((co_await invoke("read", R"({"path":"extra/skip.txt"})")).isError);
+        const auto withdrawn = co_await invoke("undo", R"({"agent":"lead","operation_id":"withdraw-try","select":"try","path":"tried.txt"})");
         expect(!withdrawn.isError >> fatal) << withdrawn.content.front().text;
         expect((co_await invoke("read", R"({"path":"tried.txt"})")).isError);
         for (const auto* agent : {"helper", "reviewer", "lead"}) {

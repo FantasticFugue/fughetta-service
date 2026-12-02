@@ -141,6 +141,7 @@ struct activation_input {
     injected<supplied::handle> handle{};
     injected<supplied::operation> operation_id{};
     contributions select{};
+    json::described<"Only the selected contributions that touch this file or directory/", std::optional<std::string>> path{};
     direction in{};
 };
 struct history_input {
@@ -976,15 +977,19 @@ inline auto on(services& s, const std::string& project, const std::string& handl
 // Version tools: a contribution is one handle's batch of writes for one intent, named by the revision it produced.
 namespace versions {
 // The history of a selection, or of the latest contributions, optionally only those touching a location.
+// A path narrowing a selection: a file, or a directory/ and everything under it.
+inline auto path_filter(const std::optional<std::string>& path) -> std::optional<nodes::history_filter> {
+    if (!path)
+        return std::nullopt;
+    const auto where = locations::parse(*path);
+    if (where.kind != locations::form::file && where.kind != locations::form::directory)
+        locations::refuse(where.spelled(), "name a file or a directory/");
+    return nodes::history_filter{.path_prefix = where.kind == locations::form::directory && !where.path.empty() ? where.path + '/' : where.path};
+}
+
 inline auto entries(services& s, mcp::call_context context, const std::string& project, const std::string& handle, std::optional<std::string> select,
                     const std::optional<std::string>& path, mcp::notifier& note, const worlds::actor& actor) -> coroutine::task<source_operations::output> {
-    std::optional<nodes::history_filter> filter;
-    if (path) {
-        const auto where = locations::parse(*path);
-        if (where.kind != locations::form::file && where.kind != locations::form::directory)
-            locations::refuse(where.spelled(), "name a file or a directory/");
-        filter = nodes::history_filter{.path_prefix = where.kind == locations::form::directory && !where.path.empty() ? where.path + '/' : where.path};
-    }
+    auto filter = path_filter(path);
     co_return co_await source_operations::run(
         s, context, {.project = project, .action = "history", .session = handle, .select = std::move(select), .filter = std::move(filter)}, note, actor);
 }
@@ -1020,7 +1025,8 @@ inline auto activate(services& s, mcp::call_context context, const activation_in
                                               .observed = observed,
                                               .operation_id = in.operation_id.value(),
                                               .select = in.select.value(),
-                                              .in = where},
+                                              .in = where,
+                                              .filter = path_filter(in.path.value())},
                                              note, actor);
     activation_output out{.revision = r.version.value_or(""), .selection = in.select.value(), .conflicts = std::move(r.conflicts), .replayed = r.replayed};
     if (r.changes)

@@ -253,7 +253,11 @@ struct local_node::impl {
     auto resolve_contribution(const std::string& target) const -> std::string;
     // The contributions `select` names within `heads`, oldest first. A handle with a parent may select only its own and its
     // descendants' contributions.
-    auto selection(const std::string& select, const std::vector<std::string>& heads, const std::string& caller) -> std::vector<std::string>;
+    // The contributions a selection names in a projection, only those touching a path prefix when one is given.
+    auto selection(const std::string& select, const std::vector<std::string>& heads, const std::string& caller, std::string_view path = {})
+        -> std::vector<std::string>;
+    // Whether a contribution changed a file whose path starts with a prefix, or moved one there.
+    auto touches(const std::string& id, std::string_view prefix) -> bool;
     // The revision label of the state contribution `id` produced, or its #N label when it named none.
     auto selection_label(const std::string& id) const -> std::string;
     // One batch as a contribution: its history entry, what it changed against its parents.
