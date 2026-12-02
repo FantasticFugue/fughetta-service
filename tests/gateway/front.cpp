@@ -997,20 +997,9 @@ static constexpr auto front_suite = [] {
                         for (auto field : {"project", "worldline", "handle", "parent"})
                             expect(!schema.get("properties")->to_object()->get(field)) << field;
                     }
-                    auto bound = co_await h.ask(io, http::method::POST, endpoint,
-                                                call("proj"
-                                                     "ect_"
-                                                     "inf"
-                                                     "o",
-                                                     "{"
-                                                     "}"));
+                    auto bound = co_await h.ask(io, http::method::POST, endpoint, call("configurations", "{}"));
                     expect(bound.status == 200 && bound.body.contains(R"("isError":false)")) << bound.body;
-                    auto redirected = co_await h.ask(io, http::method::POST, endpoint,
-                                                     call("proj"
-                                                          "ect_"
-                                                          "inf"
-                                                          "o",
-                                                          R"({"project":"other"})"));
+                    auto redirected = co_await h.ask(io, http::method::POST, endpoint, call("configurations", R"({"project":"other"})"));
                     expect(redirected.body.contains(R"("isError":true)")) << redirected.body;
                     co_await exercise_project_mcp(h, io, endpoint);
                     a.push_back(co_await h.ask(io, GET,
@@ -1430,7 +1419,7 @@ static constexpr auto front_suite = [] {
                     a.push_back(co_await h.mcp(io, R"({"jsonrpc":"2.0","id":1,"method":"ping"})", {{"origin", "http://evil.example"}}));
                     a.push_back(co_await h.mcp(io, R"({"jsonrpc":"2.0","id":1,"method":"ping"})", {{"origin", "http://ok.example"}}));
                     a.push_back(co_await h.mcp(io, std::string(5000, ' ')));
-                    a.push_back(co_await h.mcp(io, call("project_info", R"({"project":"app"})", R"({"progressToken":"p1"})"),
+                    a.push_back(co_await h.mcp(io, call("configurations", R"({"project":"app"})", R"({"progressToken":"p1"})"),
                                                {{"accept", "application/json, text/event-stream"}}));
                     const auto endpoint = "/api/v1/projects/app/source";
                     const auto inspected = co_await h.ask(io, http::method::POST, endpoint, R"({"project":"app","action":"inspect"})");
@@ -1460,14 +1449,15 @@ static constexpr auto front_suite = [] {
         expect(a[0].session.empty());
         expect(a[0].status == 200 && !a[0].body.contains("outputSchema"));
         expect(!a[0].body.contains(R"("name":"task")"));
-        for (auto name : {"read", "grep", "edit", "write", "move", "remove", "run", "wait_for", "query", "cancel", "diff", "undo", "redo", "history"})
+        for (auto name : {"read", "grep", "edit", "write", "move", "remove", "run", "wait_for", "query", "cancel", "diff", "undo", "redo", "history",
+                          "configurations", "configure"})
             expect(a[0].body.contains(std::format(R"("name":"{}")", name)));
         // Surface tools that are not connected yet, and the interim tools, stay out of the list.
         for (auto name :
              {"fork", "symbol", "symbol_inspect", "symbol_relations", "symbol_check", "project_info", "execute", "contributions", "artifact", "source_diff"})
             expect(!a[0].body.contains(std::format(R"("name":"{}")", name))) << name;
         const auto catalog = json::read<json::value>(a[0].body)->to_object()->get("result")->to_object()->get("tools")->to_array().value();
-        expect(catalog.size() == 14u);
+        expect(catalog.size() == 16u);
         std::println("tools/list bytes: {}", a[0].body.size());
         for (auto name : {"source_read", "source_search", "source_edit"})
             expect(!a[0].body.contains(std::format(R"("name":"{}")", name)));

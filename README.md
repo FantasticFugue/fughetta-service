@@ -587,7 +587,7 @@ enrollment and tunnel configuration.
 Agent plugins connect to the Core over Streamable HTTP.
 
 * **Workspace prefix.** `{origin}/w/{workspace}/...` reaches `/...` on that
-  workspace's core: `/api/v1`, `/mcp`, `/mcp/config` and `/healthz`. A core
+  workspace's core: `/api/v1`, `/mcp` and `/healthz`. A core
   reached directly has no prefix.
 * **Bearer tokens.** Every request sends `Authorization: Bearer sk_...`.
   A core issues its own tokens (`fughetta-service token`); a host issues
@@ -1975,8 +1975,8 @@ MCP replies carry one text block for the model. A client that reads the
 structured value sets `_meta` `fughetta/structured` to `true` on the call and
 also gets `structuredContent`; model clients leave it out, because several of
 them render it into the context next to the text. `tools/list` shows only the
-connected surface tools; the interim tools (`execute`, `project_info`,
-`artifact`, `source_diff` and `symbol_*`) stay callable but unlisted.
+connected surface tools; the interim tools (`execute`, `artifact`,
+`source_diff` and `symbol_*`) stay callable but unlisted.
 `history` lists contributions by `@N` revision with the revisions each builds
 on; `diff`, `undo` and `redo` take the same revisions in `select`. `read` numbers each line as `N<tab>text`, and revision
 comparisons show a unified text diff when the changed text fits the read limit.

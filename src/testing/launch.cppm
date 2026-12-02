@@ -253,7 +253,7 @@ auto plugin_meta(std::string& args) -> json::object {
 }
 auto tool(std::uint16_t port, std::string name, std::string args, bool error = false, std::string credential = "sk_test",
           std::chrono::seconds timeout = request_timeout) -> std::string {
-    const auto endpoint = name == "project_configure" || name == "schema" ? "/mcp/config" : "/mcp";
+    const auto endpoint = "/mcp";
     struct payload {
         struct block {
             std::string text;

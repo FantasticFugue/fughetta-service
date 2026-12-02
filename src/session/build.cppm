@@ -140,6 +140,8 @@ struct request {
 auto adapter_of(const builder& b) -> std::string_view;
 // The option schema of every build system, by name.
 auto schemas() -> const std::map<std::string, json::value, std::less<>>&;
+// The operations a builder offers, each with the parameters, inputs and outputs it declares; refuses invalid options.
+auto operations_of(const builder& b) -> std::map<std::string, operation_spec, std::less<>>;
 void validate(const configuration& c);
 // What `name` selects in `c`, if anything.
 auto find(const configuration& c, std::string_view name) -> std::optional<target>;

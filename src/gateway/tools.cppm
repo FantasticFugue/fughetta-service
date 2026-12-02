@@ -27,62 +27,6 @@ export import :analysis;
 export import :surface;
 
 export namespace tools {
-struct project_info
-    : tool<"project_info", "Read project settings, the effective configuration and the available build and run operations.", &read_only_annotations> {
-    // An interim tool stays out of tools/list and stays callable until the surface tool that replaces it is connected.
-    static constexpr bool listed = false;
-    struct input {
-        injected<supplied::project> project{};
-    };
-    struct config_view {
-        std::string name;
-        std::vector<std::string> adapters{};
-        std::vector<std::string> operations{};
-        bool enabled = true;
-        bool is_default = false;
-    };
-    // A run configuration of one configuration, saved or found by a build of it.
-    struct run_view {
-        std::string name;
-        std::string configuration;
-        std::string target;
-    };
-    struct settings_view {
-        std::uint64_t revision;
-        config::settings value;
-    };
-    struct output {
-        std::vector<config_view> configurations{};
-        std::vector<run_view> run_configurations{};
-        settings_view settings;
-        config::effective effective;
-        std::uint32_t session_idle_seconds = 0;
-    };
-    static auto run(services& s, mcp::call_context, input in, mcp::notifier&, const worlds::actor&) -> coroutine::task<output> {
-        const auto project = project_of(in);
-        const auto snapshot = s.snapshot();
-        const auto settings = snapshot->projects.find(project);
-        if (settings == snapshot->projects.end())
-            throw config::not_found(std::format("unknown project '{}'", project));
-        output out{.settings = {config::revision_of(*snapshot, project), settings->second},
-                   .effective = co_await detail::with_discovered(s, config::resolve(*snapshot, project))};
-        const auto& e = out.effective;
-        out.session_idle_seconds = e.limits.session_idle_seconds;
-        for (auto& [name, c] : e.configs) {
-            config_view v{.name = name, .enabled = c.enabled, .is_default = std::ranges::contains(e.default_configurations, name)};
-            for (auto& [_, b] : c.build.builders)
-                if (auto adapter = builds::adapter_of(b); !std::ranges::contains(v.adapters, adapter))
-                    v.adapters.emplace_back(adapter);
-            for (auto& [op, _] : c.build.operations)
-                v.operations.push_back(op);
-            for (auto& [run, r] : c.build.runs)
-                out.run_configurations.push_back({run, name, r.target});
-            out.configurations.push_back(std::move(v));
-        }
-        co_return out;
-    }
-};
-
 struct operation_call : tool<"execute", "Run an operation on a fixed project revision with one or more configurations: send its files to an "
                                         "eligible worker for each configuration, execute the operation and the tasks it depends on, and "
                                         "return each configuration's steps, output and diagnostics, plus a test summary when the runner is "
@@ -799,6 +743,592 @@ struct cancel : tool<"cancel", "Cancel a job. Returns its state afterwards.", &w
     }
 };
 
+// What a name of a build configuration defines.
+enum class definition_kind : std::uint8_t { builder, task, operation, output, run };
+
+namespace configured {
+inline auto input_text(const pipeline::input& in) -> std::string {
+    if (const auto* local = std::get_if<builds::reference>(&in))
+        return local->task + '.' + local->output;
+    const auto& other = std::get<builds::project_reference>(in);
+    return std::format("{}/{}.{}", other.project, other.configuration, other.output);
+}
+inline auto inputs_text(const json::some<pipeline::input>& inputs) -> std::string {
+    std::vector<std::string> parts;
+    for (const auto& in : inputs)
+        parts.push_back(input_text(in));
+    return files::join(parts);
+}
+inline auto fields_of(const json::value& schema) -> std::vector<std::string> {
+    std::vector<std::string> out;
+    if (const auto object = schema.to_object())
+        if (const auto properties = object->get("properties"))
+            if (const auto names = properties->to_object())
+                for (const auto& [name, _] : *names)
+                    out.push_back(name);
+    return out;
+}
+inline auto builder_name(const pipeline::builder& b) -> std::string {
+    return std::visit([](const auto& chosen) { return std::string{chosen.visit([](const auto& w) { return std::remove_cvref_t<decltype(w)>::name; })}; }, b);
+}
+inline auto provider_description(std::string_view provider) -> std::optional<language::description> {
+    for (auto& description : language::providers::describe())
+        if (description.id == provider)
+            return std::move(description);
+    return std::nullopt;
+}
+// The fields a builder of `adapter`, or of `provider`, accepts; empty for a name no build system or provider has.
+template <class Tagged> auto builder_fields(std::string_view name) -> std::vector<std::string> {
+    std::vector<std::string> out;
+    [&]<class... W>(std::type_identity<std::tuple<W...>>) {
+        (void)((name == W::name && (out = fields_of(json::schema<W, json::defaults, json::strict>()), true)) || ...);
+    }(std::type_identity<typename Tagged::alternatives>{});
+    return out;
+}
+inline auto spec_of(const pipeline::configuration& c, const pipeline::task& t) -> std::optional<builds::operation_spec> {
+    const auto builder = c.builders.find(t.builder);
+    if (builder == c.builders.end())
+        return std::nullopt;
+    const auto* build = std::get_if<builds::builder>(&builder->second);
+    if (!build)
+        return std::nullopt;
+    try {
+        auto operations = builds::operations_of(*build);
+        if (auto found = operations.find(t.operation); found != operations.end())
+            return std::move(found->second);
+    } catch (const std::invalid_argument&) {
+    }
+    return std::nullopt;
+}
+inline auto kind_text(definition_kind kind) -> std::string_view {
+    constexpr std::array names{"builder", "task", "operation", "output", "run configuration"};
+    return names[std::to_underlying(kind)];
+}
+} // namespace configured
+
+struct configurations : tool<"configurations",
+                             "List build configurations and their operations and run configurations; with configuration, its builders, tasks, "
+                             "operations and outputs; with target, its definition, inputs, outputs, parameters and the fields its builder accepts.",
+                             &read_only_annotations> {
+    using input = configurations_input;
+    struct summary {
+        std::string name;
+        bool is_default = false, enabled = true;
+        std::vector<std::string> operations{}, runs{};
+    };
+    struct builder_entry {
+        std::string name, uses;
+        bool analyzes = false;
+    };
+    struct task_entry {
+        std::string name, builder;
+        std::optional<std::string> operation{};
+        std::vector<std::string> after{};
+        std::map<std::string, std::string, std::less<>> inputs{};
+    };
+    struct operation_entry {
+        std::string name;
+        std::vector<std::string> tasks{};
+    };
+    struct output_entry {
+        std::string name, from;
+    };
+    struct run_entry {
+        std::string name, target;
+        bool discovered = false;
+    };
+    struct graph {
+        std::string name;
+        bool is_default = false, enabled = true;
+        std::vector<builder_entry> builders{};
+        std::vector<task_entry> tasks{};
+        std::vector<operation_entry> operations{};
+        std::vector<output_entry> outputs{};
+        std::vector<run_entry> runs{};
+    };
+    struct port {
+        std::string name, type;
+        std::optional<std::string> path{}, from{};
+    };
+    struct offer {
+        std::string name;
+        std::vector<std::string> parameters{};
+        std::vector<port> inputs{}, outputs{};
+    };
+    struct target_entry {
+        std::string configuration, name;
+        definition_kind kind = definition_kind::task;
+        json::value definition{};
+        std::vector<port> inputs{}, outputs{};
+        std::vector<std::string> parameters{};
+        std::vector<std::string> required_tools{};
+        // A builder's operations and the schema of its options.
+        std::vector<offer> operations{};
+        std::optional<json::value> options{};
+    };
+    struct output {
+        std::vector<summary> configurations{};
+        std::optional<graph> configuration{};
+        std::optional<target_entry> target{};
+    };
+    using discovered_runs = std::map<std::string, builds::run, std::less<>>;
+
+    static auto offer_of(std::string name, const builds::operation_spec& spec) -> offer {
+        offer out{.name = std::move(name), .parameters = {spec.parameters.begin(), spec.parameters.end()}};
+        for (const auto& [port, type] : spec.inputs)
+            out.inputs.push_back({.name = port, .type = type});
+        for (const auto& [port, artifact] : spec.outputs)
+            out.outputs.push_back({.name = port, .type = artifact.type, .path = artifact.path});
+        return out;
+    }
+
+    // What `name` defines in configuration `configuration`, if anything.
+    static auto describe(const pipeline::configuration& c, const std::string& configuration, const std::string& name, const discovered_runs& discovered = {})
+        -> std::optional<target_entry> {
+        target_entry out{.configuration = configuration, .name = name};
+        if (const auto builder = c.builders.find(name); builder != c.builders.end()) {
+            out.kind = definition_kind::builder;
+            out.definition = json::to_value(builder->second);
+            if (const auto* build = std::get_if<builds::builder>(&builder->second)) {
+                out.options = builds::schemas().at(std::string{builds::adapter_of(*build)});
+                try {
+                    for (const auto& [operation, spec] : builds::operations_of(*build))
+                        out.operations.push_back(offer_of(operation, spec));
+                } catch (const std::invalid_argument&) {
+                }
+            } else if (auto description = configured::provider_description(configured::builder_name(builder->second))) {
+                out.options = std::move(description->configuration_schema);
+                for (const auto& p : description->ports)
+                    (p.direction == language::port_direction::output ? out.outputs : out.inputs).push_back({.name = p.name, .type = p.type});
+            }
+            return out;
+        }
+        if (const auto task = c.tasks.find(name); task != c.tasks.end()) {
+            out.kind = definition_kind::task;
+            out.definition = json::to_value(task->second);
+            auto from = [&](const std::string& port) -> std::optional<std::string> {
+                if (const auto connected = task->second.inputs.find(port); connected != task->second.inputs.end())
+                    return configured::inputs_text(connected->second);
+                return std::nullopt;
+            };
+            if (const auto spec = configured::spec_of(c, task->second)) {
+                auto offered = offer_of(name, *spec);
+                out.parameters = std::move(offered.parameters);
+                out.outputs = std::move(offered.outputs);
+                out.inputs = std::move(offered.inputs);
+                out.required_tools = spec->needs.tools;
+            } else if (const auto builder = c.builders.find(task->second.builder); builder != c.builders.end()) {
+                if (auto description = configured::provider_description(configured::builder_name(builder->second)))
+                    for (const auto& p : description->ports)
+                        (p.direction == language::port_direction::output ? out.outputs : out.inputs).push_back({.name = p.name, .type = p.type});
+            }
+            for (auto& p : out.inputs)
+                p.from = from(p.name);
+            for (const auto& [port, _] : task->second.inputs)
+                if (!std::ranges::contains(out.inputs, port, &port::name))
+                    out.inputs.push_back({.name = port, .type = "", .from = from(port)});
+            return out;
+        }
+        if (const auto operation = c.operations.find(name); operation != c.operations.end()) {
+            out.kind = definition_kind::operation;
+            out.definition = json::to_value(operation->second);
+            for (const auto& task : operation->second.tasks)
+                if (const auto found = c.tasks.find(task); found != c.tasks.end())
+                    if (const auto spec = configured::spec_of(c, found->second)) {
+                        for (const auto& parameter : spec->parameters)
+                            if (!std::ranges::contains(out.parameters, parameter))
+                                out.parameters.push_back(parameter);
+                        for (const auto& [port, artifact] : spec->outputs)
+                            out.outputs.push_back({.name = task + '.' + port, .type = artifact.type, .path = artifact.path});
+                    }
+            return out;
+        }
+        if (const auto named = c.outputs.find(name); named != c.outputs.end()) {
+            out.kind = definition_kind::output;
+            out.definition = json::to_value(named->second);
+            for (const auto& reference : named->second) {
+                port produced{.name = reference.task + '.' + reference.output, .type = ""};
+                if (const auto task = c.tasks.find(reference.task); task != c.tasks.end())
+                    if (const auto spec = configured::spec_of(c, task->second))
+                        if (const auto artifact = spec->outputs.find(reference.output); artifact != spec->outputs.end()) {
+                            produced.type = artifact->second.type;
+                            produced.path = artifact->second.path;
+                        }
+                out.outputs.push_back(std::move(produced));
+            }
+            return out;
+        }
+        const auto run = c.runs.find(name);
+        const auto found = discovered.find(name);
+        if (run == c.runs.end() && found == discovered.end())
+            return std::nullopt;
+        const auto& chosen = run != c.runs.end() ? run->second : found->second;
+        out.kind = definition_kind::run;
+        out.definition = json::to_value(chosen);
+        if (auto target = describe(c, configuration, chosen.target); target && target->kind != definition_kind::run) {
+            out.parameters = std::move(target->parameters);
+            out.outputs = std::move(target->outputs);
+        }
+        return out;
+    }
+
+    static auto graph_of(const pipeline::configuration& c, std::string name, bool is_default, const discovered_runs& discovered) -> graph {
+        graph out{.name = std::move(name), .is_default = is_default, .enabled = c.enabled};
+        for (const auto& [id, b] : c.builders)
+            out.builders.push_back({.name = id, .uses = configured::builder_name(b), .analyzes = std::holds_alternative<language::provider>(b)});
+        for (const auto& [id, t] : c.tasks) {
+            task_entry entry{.name = id, .builder = t.builder, .operation = t.operation.empty() ? std::nullopt : std::optional{t.operation}, .after = t.after};
+            for (const auto& [port, inputs] : t.inputs)
+                entry.inputs.emplace(port, configured::inputs_text(inputs));
+            out.tasks.push_back(std::move(entry));
+        }
+        for (const auto& [id, o] : c.operations)
+            out.operations.push_back({.name = id, .tasks = o.tasks});
+        for (const auto& [id, references] : c.outputs) {
+            std::vector<std::string> parts;
+            for (const auto& r : references)
+                parts.push_back(r.task + '.' + r.output);
+            out.outputs.push_back({.name = id, .from = files::join(parts)});
+        }
+        for (const auto& [id, r] : c.runs)
+            out.runs.push_back({.name = id, .target = r.target});
+        for (const auto& [id, r] : discovered)
+            if (!c.runs.contains(id))
+                out.runs.push_back({.name = id, .target = r.target, .discovered = true});
+        return out;
+    }
+
+    static auto present_target(const target_entry& t) -> std::string {
+        auto ports = [](const std::vector<port>& list) {
+            std::vector<std::string> parts;
+            for (const auto& p : list) {
+                auto text = p.name;
+                if (!p.type.empty())
+                    text += ": " + p.type;
+                if (p.path)
+                    text += " at " + *p.path;
+                if (p.from)
+                    text += " <- " + *p.from;
+                parts.push_back(std::move(text));
+            }
+            return files::join(parts);
+        };
+        auto text = std::format("{} {} in {}\n{}\n", configured::kind_text(t.kind), t.name, t.configuration, json::write(t.definition));
+        if (!t.inputs.empty())
+            text += "inputs: " + ports(t.inputs) + '\n';
+        if (!t.outputs.empty())
+            text += "outputs: " + ports(t.outputs) + '\n';
+        if (!t.parameters.empty())
+            text += "parameters: " + files::join(t.parameters) + '\n';
+        if (!t.required_tools.empty())
+            text += "requires tools: " + files::join(t.required_tools) + '\n';
+        for (const auto& o : t.operations) {
+            text += "operation " + o.name;
+            if (!o.parameters.empty())
+                text += " (" + files::join(o.parameters) + ')';
+            if (!o.inputs.empty())
+                text += "; inputs " + ports(o.inputs);
+            if (!o.outputs.empty())
+                text += "; outputs " + ports(o.outputs);
+            text += '\n';
+        }
+        if (t.options)
+            text += "options: " + json::write(*t.options) + '\n';
+        return text;
+    }
+
+    static auto present(const output& out) -> std::string {
+        if (out.target)
+            return present_target(*out.target);
+        std::string text;
+        if (const auto& g = out.configuration) {
+            text = g->name + (g->is_default ? " (default)" : "") + (g->enabled ? "" : " (disabled)") + '\n';
+            for (const auto& b : g->builders)
+                text += std::format("builder {}: {}{}\n", b.name, b.uses, b.analyzes ? " (analysis)" : "");
+            for (const auto& t : g->tasks) {
+                text += std::format("task {}: {}{}", t.name, t.builder, t.operation ? '.' + *t.operation : std::string{});
+                for (const auto& [port, from] : t.inputs)
+                    text += std::format("; {} <- {}", port, from);
+                if (!t.after.empty())
+                    text += "; after " + files::join(t.after);
+                text += '\n';
+            }
+            for (const auto& o : g->operations)
+                text += std::format("operation {}: {}\n", o.name, files::join(o.tasks));
+            for (const auto& o : g->outputs)
+                text += std::format("output {}: {}\n", o.name, o.from);
+            for (const auto& r : g->runs)
+                text += std::format("run {}: {}{}\n", r.name, r.target, r.discovered ? " (found by a build)" : "");
+            return text;
+        }
+        if (out.configurations.empty())
+            return "No build configurations. Define one with configure.\n";
+        for (const auto& c : out.configurations) {
+            text += c.name + (c.is_default ? " (default)" : "") + (c.enabled ? "" : " (disabled)");
+            text += ": operations " + (c.operations.empty() ? std::string{"none"} : files::join(c.operations));
+            if (!c.runs.empty())
+                text += "; runs " + files::join(c.runs);
+            text += '\n';
+        }
+        return text;
+    }
+
+    static auto run(services& s, mcp::call_context, input in, mcp::notifier&, const worlds::actor&) -> coroutine::task<output> {
+        const auto project = project_of(in);
+        const auto snapshot = s.snapshot();
+        const auto saved = config::expanded(*snapshot, project);
+        const auto effective = co_await detail::with_discovered(s, config::resolve(*snapshot, project));
+        auto discovered = [&](const std::string& name) -> discovered_runs {
+            const auto found = effective.configs.find(name);
+            return found == effective.configs.end() ? discovered_runs{} : found->second.build.runs;
+        };
+        const auto is_default = [&](const std::string& name) { return std::ranges::contains(effective.default_configurations, name); };
+        output out;
+        const auto& target = in.target.value();
+        auto named = in.configuration.value();
+        if (!named && target) {
+            const auto defines = [&](const std::string& name) {
+                const auto c = saved.configurations.find(name);
+                return c != saved.configurations.end() && describe(c->second, name, *target, discovered(name)).has_value();
+            };
+            for (const auto& name : effective.default_configurations)
+                if (!named && defines(name))
+                    named = name;
+            for (const auto& [name, _] : saved.configurations)
+                if (!named && defines(name))
+                    named = name;
+            if (!named)
+                throw tool_error("unknown_target", std::format("No configuration defines {}. Configured: {}.", *target,
+                                                               config::effective::configured_names(saved.configurations)));
+        }
+        if (!named) {
+            for (const auto& [name, c] : saved.configurations) {
+                summary entry{.name = name, .is_default = is_default(name), .enabled = c.enabled};
+                for (const auto& [operation, _] : c.operations)
+                    entry.operations.push_back(operation);
+                for (const auto& [run, _] : discovered(name))
+                    entry.runs.push_back(run);
+                out.configurations.push_back(std::move(entry));
+            }
+            co_return out;
+        }
+        const auto c = saved.configurations.find(*named);
+        if (c == saved.configurations.end())
+            throw tool_error("unknown_configuration",
+                             std::format("No build configuration {}. Configured: {}.", *named, config::effective::configured_names(saved.configurations)));
+        if (!target) {
+            out.configuration = graph_of(c->second, *named, is_default(*named), discovered(*named));
+            co_return out;
+        }
+        out.target = describe(c->second, *named, *target, discovered(*named));
+        if (!out.target) {
+            const auto g = graph_of(c->second, *named, false, discovered(*named));
+            std::vector<std::string> names;
+            for (const auto& b : g.builders)
+                names.push_back(b.name);
+            for (const auto& t : g.tasks)
+                names.push_back(t.name);
+            for (const auto& o : g.operations)
+                names.push_back(o.name);
+            for (const auto& o : g.outputs)
+                names.push_back(o.name);
+            for (const auto& r : g.runs)
+                names.push_back(r.name);
+            throw tool_error("unknown_target", std::format("{} defines no {}. Defined: {}.", *named, *target, names.empty() ? "nothing" : files::join(names)));
+        }
+        co_return out;
+    }
+};
+
+struct configure : tool<"configure",
+                        "Define a task, operation, builder, output or run configuration in a build configuration, creating the configuration "
+                        "when needed. Omit value to delete the target.",
+                        &write_annotations> {
+    static constexpr bool main_agent_only = true;
+    using input = configure_input;
+    struct output {
+        std::uint64_t revision = 0;
+        std::string configuration, target;
+        definition_kind kind = definition_kind::task;
+        bool deleted = false, created_configuration = false;
+        std::optional<configurations::target_entry> definition{};
+    };
+
+    static auto present(const output& out) -> std::string {
+        auto text = std::format("{} {} {} in {}{} (settings revision {})\n", out.deleted ? "Deleted" : "Defined", configured::kind_text(out.kind), out.target,
+                                out.configuration, out.created_configuration ? ", a new configuration" : "", out.revision);
+        if (out.definition)
+            text += configurations::present_target(*out.definition);
+        return text;
+    }
+
+    static auto kind_of(const pipeline::configuration& c, const std::string& target, const std::optional<json::value>& value) -> definition_kind {
+        if (c.builders.contains(target))
+            return definition_kind::builder;
+        if (c.tasks.contains(target))
+            return definition_kind::task;
+        if (c.operations.contains(target))
+            return definition_kind::operation;
+        if (c.outputs.contains(target))
+            return definition_kind::output;
+        if (c.runs.contains(target))
+            return definition_kind::run;
+        if (!value)
+            throw tool_error("unknown_target", std::format("Nothing named {} is defined.", target));
+        const auto object = value->to_object();
+        if (!object)
+            throw tool_error("invalid", "value is a JSON object: a builder names adapter or provider, a task builder, an operation tasks, an output "
+                                        "task and output, a run configuration target.");
+        const auto has = [&](std::string_view field) { return object->find(field) != object->end(); };
+        if (has("adapter") || has("provider"))
+            return definition_kind::builder;
+        if (has("builder"))
+            return definition_kind::task;
+        if (has("tasks"))
+            return definition_kind::operation;
+        if (has("target"))
+            return definition_kind::run;
+        if (has("task") && has("output"))
+            return definition_kind::output;
+        throw tool_error("invalid", std::format("{} is new and its value names none of: adapter or provider (a builder), builder (a task), tasks (an "
+                                                "operation), task and output (an output), target (a run configuration).",
+                                                target));
+    }
+
+    template <class T> static auto decode(const json::value& value, definition_kind kind, const std::string& target, std::vector<std::string> accepted) -> T {
+        auto decoded = json::from_value<T, json::defaults, json::strict>(value);
+        if (!decoded)
+            throw tool_error(
+                "invalid", std::format("{} {}: {}. Accepted fields: {}.", configured::kind_text(kind), target, decoded.error().what(), files::join(accepted)));
+        return std::move(*decoded);
+    }
+
+    static auto builder_of(const json::value& value, const std::string& target) -> pipeline::builder {
+        const auto object = value.to_object().value_or(json::object{});
+        const auto named = [&](std::string_view field) -> std::string {
+            const auto found = object.find(field);
+            return found == object.end() ? std::string{} : found->second.to_string().value_or("");
+        };
+        if (object.find("adapter") != object.end()) {
+            const auto adapter = named("adapter");
+            auto fields = configured::builder_fields<builds::builder>(adapter);
+            if (fields.empty()) {
+                std::vector<std::string> known;
+                for (const auto& [name, _] : builds::schemas())
+                    known.push_back(name);
+                throw tool_error("invalid", std::format("builder {}: unknown adapter '{}'. Adapters: {}.", target, adapter, files::join(known)));
+            }
+            const auto options = configured::fields_of(builds::schemas().at(adapter));
+            if (!options.empty())
+                std::ranges::replace(fields, std::string{"options"}, "options (" + files::join(options) + ')');
+            return decode<builds::builder>(value, definition_kind::builder, target, std::move(fields));
+        }
+        const auto provider = named("provider");
+        auto fields = configured::builder_fields<language::provider>(provider);
+        if (fields.empty()) {
+            std::vector<std::string> known;
+            for (const auto& description : language::providers::describe())
+                known.push_back(description.id);
+            throw tool_error("invalid", std::format("builder {}: unknown provider '{}'. Providers: {}.", target, provider, files::join(known)));
+        }
+        if (auto description = configured::provider_description(provider))
+            if (const auto options = configured::fields_of(description->configuration_schema); !options.empty())
+                std::ranges::replace(fields, std::string{"options"}, "options (" + files::join(options) + ')');
+        return decode<language::provider>(value, definition_kind::builder, target, std::move(fields));
+    }
+
+    // Defines or deletes `target` of `c`.
+    static void place(pipeline::configuration& c, definition_kind kind, const std::string& target, const std::optional<json::value>& value) {
+        auto set = [&]<class T>(auto& map) {
+            if (!value) {
+                map.erase(target);
+                return;
+            }
+            map.insert_or_assign(target, decode<T>(*value, kind, target, configured::fields_of(json::schema<T, json::defaults, json::strict>())));
+        };
+        switch (kind) {
+        case definition_kind::builder:
+            if (value)
+                c.builders.insert_or_assign(target, builder_of(*value, target));
+            else
+                c.builders.erase(target);
+            break;
+        case definition_kind::task:
+            set.template operator()<pipeline::task>(c.tasks);
+            break;
+        case definition_kind::operation:
+            set.template operator()<builds::operation>(c.operations);
+            break;
+        case definition_kind::output:
+            set.template operator()<builds::reference>(c.outputs);
+            break;
+        case definition_kind::run:
+            set.template operator()<builds::run>(c.runs);
+            break;
+        }
+    }
+
+    // `saved` with configuration `name` of a preset written out, the defaults the presets gave kept.
+    static auto materialized(config::settings saved, const std::string& name) -> config::settings {
+        if (!saved.presets)
+            return saved;
+        const auto preset = saved.presets->find(name);
+        if (preset == saved.presets->end())
+            return saved;
+        if (saved.default_configurations.empty())
+            saved.default_configurations = config::expanded(saved).default_configurations;
+        saved.configurations.emplace(name, recipes::expand(name, preset->second));
+        saved.presets->erase(preset);
+        if (saved.presets->empty())
+            saved.presets.reset();
+        return saved;
+    }
+
+    static auto run(services& s, mcp::call_context, input in, mcp::notifier&, const worlds::actor&) -> coroutine::task<output> {
+        if (!s.edit_settings)
+            throw tool_error("unavailable", "This service cannot change settings.");
+        const auto project = project_of(in);
+        output out{.configuration = in.configuration.value(), .target = in.target.value()};
+        const auto& value = in.value.value();
+        try {
+            config::check_name("configuration", out.configuration);
+            config::check_name("target", out.target);
+            co_await s.edit_settings([&](config::store& st) {
+                const auto doc = st.current();
+                const auto* saved = doc->find(project);
+                if (!saved)
+                    throw config::not_found(std::format("unknown project '{}'", project));
+                auto next = materialized(*saved, out.configuration);
+                auto existing = next.configurations.find(out.configuration);
+                if (existing == next.configurations.end()) {
+                    if (!value)
+                        throw tool_error("unknown_configuration", std::format("No build configuration {}.", out.configuration));
+                    existing = next.configurations.emplace(out.configuration, pipeline::configuration{}).first;
+                    out.created_configuration = true;
+                }
+                auto& c = existing->second;
+                out.kind = kind_of(c, out.target, value);
+                place(c, out.kind, out.target, value);
+                out.deleted = !value;
+                config::validate(next, std::format("configurations.{}", out.configuration));
+                if (value)
+                    out.definition = configurations::describe(c, out.configuration, out.target);
+                st.put_project(project, std::move(next), config::revision_of(*doc, project));
+                out.revision = config::revision_of(*st.current(), project);
+            });
+        } catch (const tool_error&) {
+            throw;
+        } catch (const builds::name_conflict& e) {
+            throw tool_error("name_conflict", e.what());
+        } catch (const config::not_found&) {
+            throw;
+        } catch (const std::invalid_argument& e) {
+            const std::string_view message = e.what();
+            throw tool_error(message.starts_with("build task dependency cycle") ? "cycle" : "invalid", std::string{message});
+        }
+        co_return out;
+    }
+};
 } // namespace tools::surface
 
 export namespace tools {
@@ -813,8 +1343,8 @@ inline constexpr std::string_view guidance =
     "diff, undo and redo look at and reverse your own contributions.";
 
 // The twenty tools of the surface, then the interim tools that answer until each surface tool is connected.
-using standard = toolbox<surface::read, surface::grep, surface::edit, surface::write, surface::move, surface::remove, surface::start_run, surface::wait_for,
-                         surface::query, surface::cancel, surface::configurations, surface::symbol, surface::usages, surface::impact, surface::diff,
-                         surface::undo, surface::redo, surface::history, surface::fork, surface::configure, source_diff, symbol_inspect, symbol_relations,
-                         symbol_check, project_info, operation_call, artifact>;
+using standard =
+    toolbox<surface::read, surface::grep, surface::edit, surface::write, surface::move, surface::remove, surface::start_run, surface::wait_for, surface::query,
+            surface::cancel, surface::configurations, surface::symbol, surface::usages, surface::impact, surface::diff, surface::undo, surface::redo,
+            surface::history, surface::fork, surface::configure, source_diff, symbol_inspect, symbol_relations, symbol_check, operation_call, artifact>;
 } // namespace tools

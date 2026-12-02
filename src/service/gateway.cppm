@@ -140,8 +140,10 @@ public:
         for (std::size_t c = 0; c < rt.size(); ++c)
             cores_.push_back(std::make_unique<per_core>(*this, c));
         queue_ = std::make_unique<tools::backlog>(rt, cores_[0]->services);
-        for (auto& c : cores_)
-            c->services.queue = *queue_;
+        for (std::size_t c = 0; c < cores_.size(); ++c) {
+            cores_[c]->services.queue = *queue_;
+            cores_[c]->services.edit_settings = [this, c](std::function<void(config::store&)> edit) { return hub_.edit(c, std::move(edit)); };
+        }
     }
 
     auto run(native::scheduler& io, std::size_t core) -> coroutine::task<> {

@@ -14,7 +14,6 @@ import fixture;
 import commands;
 import fleet;
 import front;
-import settings;
 import keyring;
 import usage;
 import support;
@@ -56,7 +55,10 @@ struct harness {
     tools::services services{hub.slot(0), router, files, 0};
     tools::backlog queue{rt, services};
     front::server server{front::context{hub, files, router, rt, 0, nullptr, nullptr, nullptr, services}};
-    harness() { services.queue = queue; }
+    harness() {
+        services.queue = queue;
+        services.edit_settings = [this](auto edit) { return hub.edit(0, std::move(edit)); };
+    }
     std::uint16_t port = 0;
 
     auto ask(ctx& io, http::method method, std::string target, std::string body = {}, std::vector<http::header> fields = {}, bool authenticated = true)
@@ -84,11 +86,6 @@ struct harness {
         auto revision = at == std::string::npos ? std::uint64_t{0} : std::stoull(current.body.substr(at + 11));
         co_return co_await ask(io, PUT, std::move(path), std::format(R"({{"revision":{},"value":{}}})", revision, value));
     }
-
-    auto mcp(ctx& io, std::string_view json, std::vector<http::header> fields = {}) -> coroutine::task<answer> {
-        fields.push_back({"content-type", "application/json"});
-        co_return co_await ask(io, http::method::POST, "/mcp", std::string{json}, std::move(fields));
-    }
 };
 
 struct rpc_result {
@@ -99,117 +96,84 @@ auto result(const answer& response) -> mcp::tool_result {
     auto rpc = json::read<rpc_result>(response.body).value();
     return json::from_value<mcp::tool_result>(rpc.result).value();
 }
-auto arguments(std::string_view project, json::value body) -> json::value {
-    return json::object({{"project", std::string{project}}, {"body", std::move(body)}});
+auto invoke(harness& h, ctx& io, std::string project, std::string name, json::value args = json::object{}) -> coroutine::task<mcp::tool_result> {
+    auto rpc = json::write(mcp::request{
+        .jsonrpc = "2.0", .method = "tools/call", .id = 1, .params = json::to_value(mcp::call_params{.name = std::move(name), .arguments = std::move(args)})});
+    co_return result(co_await h.ask(io, http::method::POST, "/mcp/p/" + project, std::move(rpc), {{"content-type", "application/json"}}));
 }
-auto invoke(harness& h, ctx& io, std::string name, json::value args = json::object{}, std::string token = "sk_test", std::string path = "/mcp/config")
-    -> coroutine::task<answer> {
-    auto rpc = json::write(mcp::request{.jsonrpc = "2.0",
-                                        .method = "tools/call",
-                                        .id = 1,
-                                        .params = json::to_value(mcp::call_params{
-                                            .name = std::move(name), .arguments = std::move(args), ._meta = json::object{{"fughetta/structured", true}}})});
-    co_return co_await h.ask(io, http::method::POST, std::move(path), std::move(rpc), {{"authorization", "Bearer " + token}}, false);
-}
-auto rest(harness& h, ctx& io, http::method method, std::string path, std::string body = "", std::string token = "sk_test") -> coroutine::task<answer> {
-    co_return co_await h.ask(io, method, std::move(path), std::move(body), {{"authorization", "Bearer " + token}}, false);
-}
-template <class T> auto body(std::uint64_t revision, const T& value) -> json::value {
-    return json::object({{"revision", json::to_value(revision)}, {"value", json::to_value(value)}});
+auto text(const mcp::tool_result& r) -> std::string { return r.content.empty() ? std::string{} : r.content.front().text; }
+auto value(std::string_view json) -> json::value { return json::read<json::value>(json).value(); }
+auto define(std::string configuration, std::string target, std::optional<std::string_view> definition = std::nullopt) -> json::value {
+    json::object args{{"configuration", std::move(configuration)}, {"target", std::move(target)}};
+    if (definition)
+        args.emplace_back("value", value(*definition));
+    return args;
 }
 
+// An agent defines a buildable CMake configuration in an empty project from what each answer tells it, without reading a schema.
 auto exercise(harness& h, ctx& io) -> coroutine::task<> {
-    const std::string project = "/api/v1/projects/app";
-    const std::string list = R"({"jsonrpc":"2.0","id":1,"method":"tools/list"})";
-    auto business = co_await h.ask(io, http::method::POST, "/mcp", list);
-    auto configuration = co_await h.ask(io, http::method::POST, "/mcp/config", list);
-    auto extract = [](const answer& a) {
-        auto rpc = json::read<rpc_result>(a.body).value();
-        struct listing {
-            std::vector<mcp::tool> tools;
-        };
-        return json::from_value<listing>(rpc.result).value().tools;
-    };
-    auto business_tools = extract(business);
-    auto config_tools = extract(configuration);
-    expect(config_tools.size() == 2u);
-    for (const auto& tool : config_tools) {
-        expect(!std::ranges::contains(business_tools, tool.name, &mcp::tool::name)) << tool.name;
-        const bool write = tool.name == "project_configure";
-        expect(tool.annotations && tool.annotations->readOnlyHint == !write && tool.annotations->destructiveHint == write) << tool.name;
-        if (tool.name == "project_configure") {
-            auto schema = json::write(tool.inputSchema);
-            expect(schema.contains("default_configurations") && schema.contains("Revision returned") && schema.size() < 2000) << schema.size();
-        }
-    }
-    expect(!std::ranges::contains(business_tools, std::string{"project_info"}, &mcp::tool::name));
-    expect(result(co_await invoke(h, io, "project_configure", {}, "sk_test", "/mcp")).isError);
-    expect(result(co_await invoke(h, io, "read")).isError);
+    auto created = co_await h.save(io, "/api/v1/projects/app", "{}");
+    expect(created.status == 200) << created.body;
+    auto listed = co_await invoke(h, io, "app", "configurations");
+    expect(!listed.isError && text(listed).contains("No build configurations")) << text(listed);
 
-    auto compare = [&](std::string tool, json::value args, std::string path, std::string token = "sk_test") -> coroutine::task<> {
-        auto via_mcp = result(co_await invoke(h, io, std::move(tool), std::move(args), token));
-        auto via_rest = co_await rest(h, io, GET, std::move(path), "", token);
-        expect(!via_mcp.isError && via_rest.status == 200) << via_mcp.content.front().text;
-        expect(via_mcp.content.front().text == via_rest.body);
-    };
-    co_await compare("schema", json::object{}, "/api/v1/settings-schema");
-    co_await compare("schema", json::object{{"name", "adapter.cmake"}}, "/api/v1/settings-schema?name=adapter.cmake");
-    co_await compare("schema", json::object{{"name", "provider.clice"}}, "/api/v1/settings-schema?name=provider.clice");
-    expect(result(co_await invoke(h, io, "schema", json::object{{"name", "adapter.absent"}})).isError);
+    auto builder = co_await invoke(h, io, "app", "configure", define("debug", "main", R"({"adapter":"cmake","options":{"build_dir":"build/debug"}})"));
+    expect(!builder.isError) << text(builder);
+    expect(text(builder).contains("Defined builder main in debug, a new configuration")) << text(builder);
+    expect(text(builder).contains("operation configure") && text(builder).contains("operation build")) << text(builder);
+    expect(text(builder).contains("options:")) << text(builder);
 
-    config::settings settings;
-    settings.ignore = {"generated", "*.o"};
-    settings.env = {{"CC", "clang"}};
-    auto debug = fixture::cmake("build/debug");
-    debug.runs["tests"] = {.target = "test", .parameters = {.filter = "unit"}};
-    settings.default_configurations = {"Debug"};
-    fixture::options<"cmake">(debug.builders.at("main")).export_compile_commands = true;
-    settings.configurations["Debug"] =
-        fixture::graph(std::move(debug), {.server = fixture::clice("clice"),
-                                          .build_configuration = "Debug",
-                                          .inputs = {{"compilation_database", {language::build_input{"configure", "compilation_database"}}}}});
-    std::uint64_t revision = 0;
-    auto input = arguments("app", body(revision, settings));
-    auto saved = result(co_await invoke(h, io, "project_configure", input, "sk_member"));
-    expect(!saved.isError) << saved.content.front().text;
-    auto read = co_await rest(h, io, GET, project, "", "sk_member");
-    expect(saved.content.front().text == read.body);
-    auto decoded = json::read<front::api::section_view<config::settings>>(read.body).value();
-    expect(config::write(decoded.value) == config::write(settings));
-    auto info = result(co_await invoke(h, io, "project_info", json::object{}, "sk_member", "/mcp/p/app"));
-    expect(!info.isError) << info.content.front().text;
-    auto project_info = json::read<json::value>(info.content.front().text)->to_object().value();
-    expect(project_info.get("settings").value() == json::read<json::value>(read.body).value());
-    auto effective = co_await rest(h, io, GET, project + "/effective", "", "sk_member");
-    expect(project_info.get("effective").value() == json::read<json::value>(effective.body).value());
-    // Reusing an old revision returns the same complete error as REST.
-    saved = result(co_await invoke(h, io, "project_configure", input));
-    auto failed = co_await rest(h, io, PUT, project, json::write(body(revision, settings)));
-    expect(saved.isError && failed.status == 409 && json::write(*saved.structuredContent) == failed.body);
+    auto configure = co_await invoke(h, io, "app", "configure", define("debug", "configure", R"({"builder":"main","operation":"configure"})"));
+    expect(!configure.isError && text(configure).contains("Defined task configure in debug (settings")) << text(configure);
+    auto build = co_await invoke(h, io, "app", "configure", define("debug", "build", R"({"builder":"main","operation":"build","after":["configure"]})"));
+    expect(!build.isError && text(build).contains("outputs:")) << text(build);
+    auto operation = co_await invoke(h, io, "app", "configure", define("debug", "prepare", R"({"tasks":["configure","build"]})"));
+    expect(!operation.isError && text(operation).contains("Defined operation prepare")) << text(operation);
+    auto run = co_await invoke(h, io, "app", "configure", define("debug", "tests", R"({"target":"build"})"));
+    expect(!run.isError && text(run).contains("Defined run configuration tests")) << text(run);
 
-    auto invalid = settings;
-    std::get<builds::reference>(invalid.configurations.at("Debug").tasks.at("analysis").inputs.at("compilation_database").front()).task = "missing";
-    auto payload = body(decoded.revision, invalid);
-    auto rejected = result(co_await invoke(h, io, "project_configure", arguments("app", payload), "sk_member"));
-    auto denied = co_await rest(h, io, PUT, project, json::write(payload), "sk_member");
-    expect(rejected.isError && denied.status == 400 && json::write(*rejected.structuredContent) == denied.body);
-    expect(denied.body.contains("missing"));
-    auto clashing = settings;
-    clashing.configurations.at("Debug").runs["configure"] = {.target = "test"};
-    payload = body(decoded.revision, clashing);
-    rejected = result(co_await invoke(h, io, "project_configure", arguments("app", payload), "sk_member"));
-    denied = co_await rest(h, io, PUT, project, json::write(payload), "sk_member");
-    expect(rejected.isError && denied.status == 409 && json::write(*rejected.structuredContent) == denied.body) << denied.body;
-    expect(denied.body.contains("name_conflict"));
+    auto graph = co_await invoke(h, io, "app", "configurations", json::object{{"configuration", "debug"}});
+    expect(!graph.isError) << text(graph);
+    expect(text(graph).contains("builder main: cmake") && text(graph).contains("task build: main.build; after configure")) << text(graph);
+    expect(text(graph).contains("operation prepare: configure, build") && text(graph).contains("run tests: build")) << text(graph);
+    auto described = co_await invoke(h, io, "app", "configurations", json::object{{"target", "build"}});
+    expect(!described.isError && text(described).starts_with("task build in debug")) << text(described);
+    auto summary = co_await invoke(h, io, "app", "configurations");
+    expect(text(summary).contains("operations prepare; runs tests")) << text(summary);
 
-    auto method = co_await h.ask(io, GET, "/mcp/config");
-    expect(method.status == 405);
-    auto bad_json = co_await h.ask(io, http::method::POST, "/mcp/config", "{");
-    expect(bad_json.status == 400 && bad_json.body.contains("-32700"));
-    auto origin = co_await h.ask(io, http::method::POST, "/mcp/config", list, {{"origin", "http://ok.example"}});
-    expect(origin.status == 200 && origin.allow_origin == "http://ok.example");
-    auto blocked = co_await h.ask(io, http::method::POST, "/mcp/config", list, {{"origin", "http://bad.example"}});
-    expect(blocked.status == 403);
+    auto saved = co_await h.ask(io, GET, "/api/v1/projects/app");
+    expect(saved.body.contains(R"("build_dir":"build/debug")") && saved.body.contains(R"("prepare")")) << saved.body;
+    auto effective = co_await h.ask(io, GET, "/api/v1/projects/app/effective");
+    expect(effective.status == 200 && effective.body.contains(R"("prepare")")) << effective.body;
+
+    auto unknown_field = co_await invoke(h, io, "app", "configure", define("debug", "link", R"({"builder":"main","operation":"build","bogus":1})"));
+    expect(unknown_field.isError && text(unknown_field).starts_with("error invalid:") && text(unknown_field).contains("Accepted fields") &&
+           text(unknown_field).contains("after"))
+        << text(unknown_field);
+    auto unknown_adapter = co_await invoke(h, io, "app", "configure", define("debug", "other", R"({"adapter":"nope"})"));
+    expect(unknown_adapter.isError && text(unknown_adapter).contains("Adapters:") && text(unknown_adapter).contains("cmake")) << text(unknown_adapter);
+    auto shapeless = co_await invoke(h, io, "app", "configure", define("debug", "other", R"({"name":"x"})"));
+    expect(shapeless.isError && text(shapeless).starts_with("error invalid:")) << text(shapeless);
+    auto cycle = co_await invoke(h, io, "app", "configure", define("debug", "configure", R"({"builder":"main","operation":"configure","after":["build"]})"));
+    expect(cycle.isError && text(cycle).starts_with("error cycle:")) << text(cycle);
+    auto unknown = co_await invoke(h, io, "app", "configurations", json::object{{"configuration", "debug"}, {"target", "missing"}});
+    expect(unknown.isError && text(unknown).starts_with("error unknown_target:") && text(unknown).contains("prepare")) << text(unknown);
+    auto absent = co_await invoke(h, io, "app", "configure", define("debug", "missing"));
+    expect(absent.isError && text(absent).starts_with("error unknown_target:")) << text(absent);
+
+    auto deleted = co_await invoke(h, io, "app", "configure", define("debug", "prepare"));
+    expect(!deleted.isError && text(deleted).starts_with("Deleted operation prepare in debug")) << text(deleted);
+    saved = co_await h.ask(io, GET, "/api/v1/projects/app");
+    expect(!saved.body.contains(R"("prepare")")) << saved.body;
+
+    // A configuration a preset defines is written out in full the first time it is changed, keeping the default it gave.
+    created = co_await h.save(io, "/api/v1/projects/lib", R"({"presets":{"debug":{"recipe":"cpp-cmake"}}})");
+    expect(created.status == 200) << created.body;
+    auto preset = co_await invoke(h, io, "lib", "configure", define("debug", "unit", R"({"target":"test","parameters":{"filter":"unit"}})"));
+    expect(!preset.isError && !text(preset).contains("a new configuration")) << text(preset);
+    saved = co_await h.ask(io, GET, "/api/v1/projects/lib");
+    expect(!saved.body.contains(R"("presets")") && saved.body.contains(R"("default_configurations":["debug"])") && saved.body.contains(R"("unit")"))
+        << saved.body;
 }
 const auto cases = [] {
     "project preset overlays named build fields and replaces arrays before appending CMake arguments"_test = [] {
@@ -247,25 +211,7 @@ const auto cases = [] {
         expect(language::pinned_clice_database(selected.server.initialization)->path == "compile_commands.json");
     };
 
-    "a configuration tool answers a non-JSON core response as an MCP error"_test = [] {
-        // The dispatch stands for a REST route that failed before framing JSON.
-        static constexpr auto run_operation = [](const worlds::actor&, std::string, std::string, std::string) -> coroutine::task<web::reply> {
-            co_return web::reply{.head = {.status = 200}, .body = "<html>gateway busy</html>"};
-        };
-        settings::bound bound{run_operation};
-        cores::io_context<native::context> rt{1};
-        auto run_core = [&](ctx&, std::size_t) -> coroutine::task<> {
-            mcp::notifier drop;
-            const worlds::actor who{.issuer = "token", .user = "tester", .caller = "settings-suite", .role = "owner"};
-            auto outcome = co_await bound.call("schema", json::object{}, drop, who);
-            expect(outcome.error);
-            expect(outcome.text.starts_with("error invalid_response:")) << outcome.text;
-            expect(outcome.data && outcome.data->to_object()->get("code").value_or(nullptr) == json::value{"invalid_response"});
-        };
-        rt.run(std::move(run_core));
-    };
-
-    "configuration MCP shares REST operations and joins the workspace tool catalog"_test = [] {
+    "configure defines a CMake build graph step by step and configurations reads it back"_test = [] {
         harness h;
         auto run_core = [&](ctx& io, std::size_t) -> coroutine::task<> {
             static constexpr auto run_operation = [](harness& h, ctx& io) -> coroutine::task<> {

@@ -7,7 +7,6 @@ import json;
 import coroutine;
 import http;
 import mcp;
-import settings;
 import configuration;
 import registry;
 import fleet;
@@ -224,19 +223,8 @@ inline auto coded_reply(const coded_error& e) -> web::reply {
                                        json::write(std::string{e.what()}), json::write(e.missing), json::write(e.conflicts), json::write(e.frontier)));
 }
 
-// Answers one REST request; the configuration MCP answers through it too.
+// Answers one REST request.
 auto route(context& c, std::string_view method, const web::target& target, std::string_view body) -> coroutine::task<web::reply>;
-
-// Answers a configuration tool as the REST route it mirrors.
-struct dispatch {
-    context ctx;
-    auto operator()(const worlds::actor& who, std::string method, std::string path, std::string body) const -> coroutine::task<web::reply> {
-        auto c = ctx;
-        c.who = &who;
-        auto target = web::target::parse(path);
-        co_return co_await route(c, method, target, body);
-    }
-};
 
 // A peer that aborts mid-request reaches here too; the log line is how a silent drop gets distinguished from a gateway fault.
 void unhandled(const std::string& serving, const std::exception& e) {
@@ -250,8 +238,7 @@ public:
 
     server(context ctx, std::chrono::milliseconds heartbeat = constants::mcp_heartbeat)
         : ctx_(ctx), heartbeat_(heartbeat), mcp_{std::string{constants::mcp_server_name}, "0.1.0", toolset{ctx.services}, std::string{tools::guidance}},
-          project_{"Fughetta project", "0.1.0", toolset{ctx.services}, std::string{tools::guidance}},
-          settings_{"Fughetta configuration", "0.1.0", settings::bound{dispatch{ctx}}} {}
+          project_{"Fughetta project", "0.1.0", toolset{ctx.services}, std::string{tools::guidance}} {}
 
     auto serve(socket peer) -> coroutine::task<> {
         web::stream<socket> transport{peer};
@@ -269,8 +256,7 @@ public:
 
                 auto method = in.head.method.token();
                 const std::string_view endpoint{t.path};
-                const bool mcp_endpoint =
-                    endpoint == "/mcp" || endpoint == "/mcp/config" || (endpoint.starts_with("/mcp/p/") && config::valid_name(endpoint.substr(7)));
+                const bool mcp_endpoint = endpoint == "/mcp" || (endpoint.starts_with("/mcp/p/") && config::valid_name(endpoint.substr(7)));
                 // A download link carries its own signature, checked by the route.
                 const bool health = method == "GET" && (t.path == "/healthz" || t.path.starts_with("/downloads/"));
                 const bool preflight = method == "OPTIONS" && origin;
@@ -632,8 +618,6 @@ private:
             base.project = std::string{endpoint.substr(7)};
             co_return co_await project_.handle(rpc, out, who, std::move(base));
         }
-        if (endpoint == "/mcp/config")
-            co_return co_await settings_.handle(rpc, out, who, std::move(base));
         co_return co_await mcp_.handle(rpc, out, who, std::move(base));
     }
 
@@ -687,6 +671,5 @@ private:
     std::chrono::milliseconds heartbeat_;
     mcp::server<toolset> mcp_;
     mcp::server<toolset> project_;
-    mcp::server<settings::bound<dispatch>> settings_;
 };
 } // namespace front

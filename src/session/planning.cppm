@@ -386,6 +386,8 @@ void replace_all(std::string& text, std::string_view token, std::string_view wit
     }
 }
 } // namespace
+
+auto operations_of(const builder& b) -> std::map<std::string, operation_spec, std::less<>> { return describe(b); }
 void validate(const configuration& c) {
     for (const auto& path : c.relocatable_build_dirs)
         relative(path, false);

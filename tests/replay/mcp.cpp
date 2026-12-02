@@ -607,7 +607,7 @@ public:
 
     using notification = std::function<void(const value&)>;
     auto call(const value& request, std::string path, bool stream = false, const notification& notify = {}) const -> test::response {
-        test::require(path == "/mcp" || path == "/mcp/config" || path == "/mcp/p/app", "invalid replay route");
+        test::require(path == "/mcp" || path == "/mcp/p/app", "invalid replay route");
         auto body = json::write(request);
         if (!stream)
             return test::request(port_, http::method::POST, std::move(path), std::move(body));

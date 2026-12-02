@@ -10,7 +10,6 @@ import configuration;
 import registry;
 import support;
 import tools;
-import settings;
 import fleet;
 import world;
 import json;
@@ -141,8 +140,6 @@ static constexpr auto meta_suite = [] {
         const tools::standard::bound standard{g.services};
         for (const auto& tool : standard.declared())
             check(tool);
-        for (const auto& tool : settings::catalog())
-            check(tool);
     };
     "the twenty surface tools are declared with their specified arguments"_test = [] {
         gateway_parts g;
@@ -216,11 +213,11 @@ static constexpr auto meta_suite = [] {
         native::context context;
         mcp::notifier drop;
         const worlds::actor someone{.issuer = "token", .user = "tester", .caller = "test-suite", .role = "owner"};
-        const auto pending = *cores::run(context, standard.call("configurations", json::object{}, drop, someone));
-        expect(pending.error && pending.text.starts_with("error not_implemented:") && pending.text.contains("project_info")) << pending.text;
+        const auto pending = *cores::run(context, standard.call("symbol", json::object{{"path", "a.cpp#parse"}}, drop, someone));
+        expect(pending.error && pending.text.starts_with("error not_implemented:") && pending.text.contains("symbol_inspect")) << pending.text;
         // Only tools that answer are listed, so a client pays no context for the others.
         const auto& listed = standard.list();
-        expect(std::ranges::none_of(listed, [](const mcp::tool& tool) { return tool.name == "configurations"; }));
+        expect(std::ranges::none_of(listed, [](const mcp::tool& tool) { return tool.name == "symbol"; }));
         expect(std::ranges::any_of(listed, [](const mcp::tool& tool) { return tool.name == "read"; }));
         // A misspelled argument is refused instead of writing an empty file.
         const auto misspelled = *cores::run(context, standard.call("write", json::object{{"path", "notes.txt"}, {"new_text", "kept"}}, drop, someone));

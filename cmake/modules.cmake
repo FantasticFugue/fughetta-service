@@ -72,7 +72,7 @@ add_implementation(session session planning analysis impact comparison reanalysi
 
 # gateway
 add_layer(gateway)
-add_modules(gateway gateway fleet front mcp markdown overview settings tool publication toolbase locations source surface dispatch queries tools registry client keyring templates enrollment publiccache)
+add_modules(gateway gateway fleet front mcp markdown overview tool publication toolbase locations source surface dispatch queries tools registry client keyring templates enrollment publiccache)
 add_implementation(gateway gateway exchange routes broadcast backlog pairing)
 
 # source

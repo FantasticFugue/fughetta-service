@@ -33,8 +33,10 @@ struct pending : tool<Name, Description, Annotations> {
     struct output {};
     static constexpr bool main_agent_only = Callers == callers::main_agent;
     static constexpr bool listed = false;
+    static constexpr bool connected = false;
+    static auto refusal() -> std::string { return std::format("{} is not connected yet. {}", Name.view(), Interim.view()); }
     static auto run(services&, mcp::call_context, input, mcp::notifier&, const worlds::actor&) -> coroutine::task<output> {
-        throw tool_error("not_implemented", std::format("{} is not connected yet. {}", Name.view(), Interim.view()));
+        throw tool_error("not_implemented", refusal());
         co_return {};
     }
 };
@@ -981,11 +983,6 @@ inline auto on(services& s, const std::string& project, const std::string& handl
 
 } // namespace locks
 
-using configurations = pending<"configurations",
-                               "List build configurations and their operations and run configurations; with configuration, its operations, tasks "
-                               "and outputs; with target, its definition, inputs, outputs, requirements and the fields its builder accepts.",
-                               configurations_input, "Use project_info meanwhile.", &read_only_annotations>;
-
 using symbol = pending<"symbol",
                        "What a symbol is and how to use it: resolved signature, type behind aliases, how to build its parameters "
                        "and use its result, producers and consumers, inferred local types and its definition.",
@@ -1226,8 +1223,4 @@ struct history : tool<"history",
 
 using fork = pending<"fork", "Open a direction: a set of contributions kept off the main line. Returns how to name it in a sub-agent's prompt.", fork_input,
                      "Directions are not available yet.", &write_annotations, callers::main_agent>;
-using configure = pending<"configure",
-                          "Define a task, operation, builder or run configuration in a build configuration, creating the configuration "
-                          "when needed. Omit value to delete the target.",
-                          configure_input, "Use project_configure on the configuration endpoint meanwhile.", &write_annotations, callers::main_agent>;
 } // namespace tools::surface

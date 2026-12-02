@@ -49,7 +49,7 @@ struct outcome {
     double both_seconds = 0;
     tools::results command_tested, command_failed, command_ran;
     tools::results catalogued, discovered;
-    tools::project_info::output info;
+    tools::surface::configurations::output primary, alternate;
     bool command_options_rejected = false;
     tools::config_result cached;
     bool slow_stopped = false;
@@ -277,7 +277,8 @@ struct harness {
                 co_await tools::operation_call::run(s, call_context, {.project = "cm", .operation = "hello", .configurations = std::nullopt}, note, tester);
             out.catalogued = co_await tools::operation_call::run(
                 s, call_context, {.project = "cm", .operation = "catalog", .configurations = std::vector<std::string>{"Debug-primary"}}, note, tester);
-            out.info = co_await tools::project_info::run(s, call_context, {.project = "cm"}, note, tester);
+            out.primary = co_await tools::surface::configurations::run(s, call_context, {.project = "cm", .configuration = "Debug-primary"}, note, tester);
+            out.alternate = co_await tools::surface::configurations::run(s, call_context, {.project = "cm", .configuration = "Debug-alternate"}, note, tester);
             out.discovered = co_await tools::operation_call::run(
                 s, call_context, {.project = "cm", .operation = "greets", .configurations = std::vector<std::string>{"Debug-primary"}}, note, tester);
 
@@ -902,14 +903,16 @@ static constexpr auto build_suite = [] {
             << filtered.results[0].error << filtered.results[0].steps.back().output;
 
         expect(h.out.catalogued.ok) << config::write(h.out.catalogued);
-        const auto listed = [&](std::string_view name, std::string_view configuration) {
-            return std::ranges::find_if(h.out.info.run_configurations, [&](const auto& run) { return run.name == name && run.configuration == configuration; });
+        const auto listed = [&](std::string_view name, const tools::surface::configurations::output& graph) {
+            const auto& runs = graph.configuration.value().runs;
+            const auto found = std::ranges::find(runs, name, &tools::surface::configurations::run_entry::name);
+            return found == runs.end() ? std::nullopt : std::optional{*found};
         };
-        expect(listed("greets", "Debug-primary") != h.out.info.run_configurations.end() && listed("greets", "Debug-primary")->target == "test")
+        expect(listed("greets", h.out.primary) && listed("greets", h.out.primary)->target == "test" && listed("greets", h.out.primary)->discovered)
             << "a catalog lists the CTest suites as run configurations";
-        expect(listed("fails", "Debug-primary") != h.out.info.run_configurations.end());
-        expect(listed("greets", "Debug-alternate") == h.out.info.run_configurations.end()) << "only the configuration that found them";
-        expect(listed("hello", "Debug-primary")->target == "run") << "a saved run configuration keeps its name";
+        expect(listed("fails", h.out.primary).has_value());
+        expect(!listed("greets", h.out.alternate)) << "only the configuration that found them";
+        expect(listed("hello", h.out.primary)->target == "run" && !listed("hello", h.out.primary)->discovered) << "a saved run configuration keeps its name";
         expect((h.out.discovered.results.size() == 1u) >> fatal);
         expect(h.out.discovered.ok && h.out.discovered.results[0].tests && h.out.discovered.results[0].tests->total == 1u) << config::write(h.out.discovered);
 

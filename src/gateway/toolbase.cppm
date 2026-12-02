@@ -34,6 +34,8 @@ struct services {
     std::size_t core;
     // The build, test and run queue of the workspace, shared by every core.
     std::optional<std::reference_wrapper<tools::backlog>> queue{};
+    // Applies an edit to the workspace settings and publishes the result to every core.
+    std::function<coroutine::task<>(std::function<void(config::store&)>)> edit_settings{};
 
     auto snapshot() const -> config::store::snapshot { return config; }
     auto job_queue() const -> tools::backlog& { return queue.value().get(); }
@@ -213,6 +215,9 @@ template <class... Tools> struct toolbox {
             if constexpr (requires { requires T::main_agent_only; })
                 if (!context.parent.empty())
                     co_return refuse_tool({"main_agent_only", std::format("{} is open to the main agent only", T::name)});
+            // A tool not connected yet binds no handle and records no use.
+            if constexpr (requires { requires !T::connected; })
+                co_return refuse_tool({"not_implemented", T::refusal()});
             auto in = json::from_value<typename T::input, json::strict>(args);
             if (!in)
                 co_return refuse_tool({"invalid_argument", std::format("{}: bad arguments: {}", T::name, in.error().what())});

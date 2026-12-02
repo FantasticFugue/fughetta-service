@@ -930,16 +930,148 @@ static constexpr auto cases = [] {
                 return workers.status == 200 && json::read<std::vector<json::value>>(workers.body).value().size() == 2;
             },
             std::chrono::seconds{60});
-        // Only MCP requests supply configuration and source; no local source sync or source REST writes.
-        auto current = test::tool(port, "project_info", R"({"project":"app"})");
-        struct project_configuration {
-            struct revision {
+        // MCP requests supply source; the whole settings document is replaced through REST, since configure writes one definition at a time.
+        const auto save_settings = [&] {
+            struct saved {
                 std::uint64_t revision;
-            } settings;
+            };
+            const auto current = test::request(port, http::method::GET, "/api/v1/projects/app");
+            const auto revision = current.status == 200 ? json::read<saved>(current.body).value().revision : std::uint64_t{0};
+            const auto put = test::request(port, http::method::PUT, "/api/v1/projects/app",
+                                           std::format(R"({{"revision":{},"value":{}}})", revision, config::write(project_settings)));
+            test::require(put.status == 200, put.body);
         };
-        test::tool(port, "project_configure",
-                   "{\"project\":\"app\",\"body\":{\"revision\":" + std::to_string(test::decode<project_configuration>(current).settings.revision) +
-                       ",\"value\":" + config::write(project_settings) + "}}");
+        save_settings();
+        semantic_flow analysis{port};
+        const auto cold = test::decode<tools::language_query::output>(analysis(R"({"project":"app","configuration":"cpp","action":"diagnostics"})", false));
+        test::require(cold.version && (cold.code == "analysis_in_progress" || cold.code == "analysis_pending"),
+                      "a cold diagnostic query reports analysis status for a fixed revision");
+        auto contract = test::decode<tools::language_query::output>(analysis(R"({"action":"schema"})"));
+        expect(contract.schema && !contract.analyzed);
+        if (contract.schema)
+            expect(contract.schema->to_object().value().get("shard").has_value());
+        auto described = test::decode<tools::language_query::output>(analysis(R"({"action":"describe","provider":"ruff"})"));
+        test::require(described.providers && described.providers->size() == 1, "provider description missing");
+        expect(described.providers->front().facts == std::vector<semantic::fact_kind>{std::string{"diagnostics"}} && !described.analyzed);
+        expect(!std::filesystem::exists(tmp.dir / "source/.analysis"));
+        expect(gateway.stop() == 0 && source->stop() == 0);
+    };
+
+    "one MCP connection edits, analyzes, builds, tests and retrieves a local executable"_test = [] {
+        const auto clice = host::environment_value("TEST_CLICE");
+        const auto native = host::environment_value("TEST_LLVM_HOST");
+        if (!clice || !native) {
+            skip / "real worker analysis requires TEST_CLICE and TEST_LLVM_HOST"_test = [] {};
+            return;
+        }
+        test::scratch tmp{"worker-analysis"};
+        auto source_port = test::port(), port = test::port();
+        auto source = start_source(tmp.dir, source_port);
+        auto doc = test::document(tmp.dir, port, source_port);
+        doc.limits.builds_per_hour = 300;
+        auto& settings = doc.projects.at("app");
+        auto native_build = fixture::cmake("build/native");
+        auto& cmake = fixture::options<"cmake">(native_build.builders.at("main"));
+        cmake.export_compile_commands = true;
+        cmake.outputs["app"] = {"native-artifact", "build/native/app"};
+        // Every configuration analyzes the native build in the directory the native build uses.
+        const language::stage clice_stage{.server = fixture::clice("clice"),
+                                          .inputs = {{"compilation_database", {language::build_input{"configure", "compilation_database"}}}},
+                                          .execution = {.directory_group = "native"}};
+        settings.configurations["cpp"] = fixture::graph(native_build, clice_stage);
+        auto artifact_profile = fixture::profile(clice_stage);
+        artifact_profile.stages["artifact"] = {
+            .server = language::with<"native-artifact">{.options = {.module = "app"}},
+            .inputs = {{"artifact", {language::build_input{"build", "app"}}}, {"source_facts", {language::reference{"analysis", "facts"}}}},
+            .execution = {.directory_group = "artifacts"}};
+        artifact_profile.outputs = {{"native", {{"artifact", "facts"}}}};
+        settings.configurations["artifact"] = pipeline::compose(native_build, artifact_profile);
+        auto batched = clice_stage;
+        batched.execution.budget.units = 1;
+        settings.configurations["cpp-batched"] = fixture::graph(native_build, std::move(batched));
+        auto without_debug = native_build;
+        auto& release = fixture::options<"cmake">(without_debug.builders.at("main"));
+        release.build_dir = "build/without-debug";
+        release.build_type = "Release";
+        release.outputs.at("app").path = "build/without-debug/app";
+        artifact_profile.stages.at("analysis").execution.directory_group = "without-debug";
+        settings.configurations["artifact-without-debug"] = pipeline::compose(std::move(without_debug), artifact_profile);
+        // Two builds of one source in one graph: `side` reads the alternate build's compilation database.
+        auto paired_build = native_build;
+        paired_build.builders["alternate"] = fixture::cmake("build/alternate").builders.at("main");
+        fixture::options<"cmake">(paired_build.builders.at("alternate")).export_compile_commands = true;
+        paired_build.tasks["alternate-configure"] = {.builder = "alternate", .operation = "configure"};
+        auto paired = fixture::profile(clice_stage);
+        paired.stages["side"] = clice_stage;
+        std::get<language::build_input>(paired.stages.at("side").inputs.at("compilation_database").front()).task = "alternate-configure";
+        paired.stages.at("side").after = {"analysis"};
+        paired.stages["mirror"] = clice_stage;
+        paired.stages.at("mirror").after = {"side"};
+        for (auto& [id, stage] : paired.stages)
+            stage.execution = {.budget = {.units = 1}, .directory_group = "workspace"};
+        paired.outputs = {{"primary", {{"analysis", "facts"}}}, {"combined", {{"analysis", "facts"}, {"mirror", "facts"}}}};
+        settings.configurations["paired"] = pipeline::compose(paired_build, paired);
+        auto isolated = paired;
+        for (auto& [id, stage] : isolated.stages)
+            stage.execution.budget.units = 128;
+        isolated.stages.at("mirror").execution.directory_group = "review";
+        settings.configurations["isolated"] = pipeline::compose(paired_build, isolated);
+        native_build.operations["package"] = {.tasks = {"test"}, .exports = {{"app", "build/native/app"}}};
+        settings.configurations["native"] = fixture::graph(std::move(native_build));
+        settings.default_configurations = {"native"};
+        auto project_settings = settings;
+        settings = {};
+        test::spit(tmp.dir / "config.json", json::write(doc));
+        test::child gateway{test::gateway_command(SERVICE_EXECUTABLE, tmp.dir, {"config.json"})};
+        test::ready(gateway, port);
+        config::worker worker_config;
+        worker_config.gateway = std::format("127.0.0.1:{}", doc.server.worker_port);
+        worker_config.name = "source-reader";
+        worker_config.work_root = (tmp.dir / "worker").string();
+        worker_config.tools["clice"] = *clice;
+        worker_config.tools["fughetta-llvm"] = *native;
+        worker_config.tools["python3"] = host::environment_value("TEST_PYTHON").value_or("/usr/bin/python3");
+        test::spit(tmp.dir / "sdk/include/answer.hpp", "#pragma once\ninline constexpr int expected_answer = 42;\n");
+        test::spit(tmp.dir / "sdk/manifest.json", R"({"name":"test-sdk","release":"one"})");
+        worker_config.sdk_manifests["native-test"] = {.manifest = (tmp.dir / "sdk/manifest.json").string(), .roots = {(tmp.dir / "sdk").string()}};
+        const auto artifact_reads = tmp.dir / "artifact-reads";
+        const auto reader = tmp.dir / "native-reader";
+        test::spit(reader, "#!/bin/sh\nprintf 'native\\n' >> \"$ARTIFACT_READER_LOG\"\nexec \"$TEST_LLVM_HOST\" \"$@\"\n");
+        std::filesystem::permissions(reader, std::filesystem::perms::owner_exec, std::filesystem::perm_options::add);
+        auto artifact_config = worker_config;
+        artifact_config.name = "artifact-reader";
+        artifact_config.work_root = (tmp.dir / "artifact-worker").string();
+        artifact_config.tools["clice"] = (tmp.dir / "uninstalled-clice").string();
+        artifact_config.tools["fughetta-llvm"] = reader.string();
+        artifact_config.tools["unused"] = worker_config.tools.at("python3");
+        artifact_config.env["ARTIFACT_READER_LOG"] = artifact_reads.string();
+        artifact_config.env["TEST_LLVM_HOST"] = *native;
+        worker_config.tools["fughetta-llvm"] = (tmp.dir / "uninstalled-native").string();
+        test::spit(tmp.dir / "artifact-worker.json", json::write(artifact_config));
+        auto artifact_worker = std::make_unique<test::child>(test::worker_command(SERVICE_EXECUTABLE, tmp.dir, {"artifact-worker.json"}));
+        test::spit(tmp.dir / "worker.json", json::write(worker_config));
+        test::child worker{test::worker_command(SERVICE_EXECUTABLE, tmp.dir, {"worker.json"})};
+        // Registration follows toolchain inspection, including the local compiler build.
+        test::eventually(
+            [&] {
+                test::require(!worker.finished(), worker.output());
+                test::require(!artifact_worker->finished(), artifact_worker->output());
+                auto workers = test::request(port, http::method::GET, "/api/v1/workers");
+                return workers.status == 200 && json::read<std::vector<json::value>>(workers.body).value().size() == 2;
+            },
+            std::chrono::seconds{60});
+        // MCP requests supply source; the whole settings document is replaced through REST, since configure writes one definition at a time.
+        const auto save_settings = [&] {
+            struct saved {
+                std::uint64_t revision;
+            };
+            const auto current = test::request(port, http::method::GET, "/api/v1/projects/app");
+            const auto revision = current.status == 200 ? json::read<saved>(current.body).value().revision : std::uint64_t{0};
+            const auto put = test::request(port, http::method::PUT, "/api/v1/projects/app",
+                                           std::format(R"({{"revision":{},"value":{}}})", revision, config::write(project_settings)));
+            test::require(put.status == 200, put.body);
+        };
+        save_settings();
         semantic_flow analysis{port};
         auto agent = [&](std::string name, std::string args, bool error = false) { return test::tool(port, name, args, error); };
         auto line = [&](std::string tool, std::string args) { return test::decode<tools::source_operations::output>(agent(std::move(tool), std::move(args))); };
@@ -1824,10 +1956,7 @@ pathlib.Path(sys.argv[1]).write_text(json.dumps({"files": files}))
             generated_build.tasks["generate"] = {.builder = "generator", .operation = "generate", .generated_manifest = "generated.json"};
             generated_build.tasks.at("configure").after.push_back("generate");
         }
-        auto latest_settings = test::tool(port, "project_info", R"({"project":"app"})");
-        test::tool(port, "project_configure",
-                   "{\"project\":\"app\",\"body\":{\"revision\":" + std::to_string(test::decode<project_configuration>(latest_settings).settings.revision) +
-                       ",\"value\":" + config::write(project_settings) + "}}");
+        save_settings();
         const auto generated_query = R"({"project":"app","configuration":"cpp","action":"symbols","selector":{"name":{"text":"generated_value"}}})";
         auto generated = test::decode<tools::language_query::output>(analysis(generated_query));
         expect(generated.status == "complete" && !generated.items.empty());
@@ -1854,10 +1983,7 @@ pathlib.Path(sys.argv[1]).write_text(json.dumps({"files": files}))
         expect(generated.status == "complete" && !generated.items.empty());
         for (const auto& name : native_directory)
             std::erase(project_settings.configurations.at(name).tasks.at("configure").after, "generate");
-        latest_settings = test::tool(port, "project_info", R"({"project":"app"})");
-        test::tool(port, "project_configure",
-                   "{\"project\":\"app\",\"body\":{\"revision\":" + std::to_string(test::decode<project_configuration>(latest_settings).settings.revision) +
-                       ",\"value\":" + config::write(project_settings) + "}}");
+        save_settings();
         auto retired = test::decode<tools::language_query::output>(analysis(generated_query));
         expect(retired.status == "complete" && retired.items.empty() && last_directory() == generated_directory &&
                !std::filesystem::exists(generated_directory / "generated/value.hpp"))

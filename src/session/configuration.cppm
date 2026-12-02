@@ -403,6 +403,16 @@ inline auto resolve(const document& d, std::string_view project) -> effective {
     return detail::resolve(*s, std::string{project}, resolve_limits(d));
 }
 
+// Settings with their presets expanded into configurations.
+inline auto expanded(const settings& s) -> settings { return detail::expand(s); }
+// A project's settings with its presets expanded into configurations.
+inline auto expanded(const document& d, std::string_view project) -> settings {
+    auto* s = d.find(project);
+    if (!s)
+        throw not_found(std::format("unknown project '{}'", project));
+    return detail::expand(*s);
+}
+
 inline void validate(const run_limits& l, std::string_view where) {
     if (l.timeout_s && *l.timeout_s == 0)
         throw std::invalid_argument(std::format("{}: timeout_s must be positive", where));
