@@ -132,7 +132,9 @@ constexpr long close_range_call = 436;
 } // namespace
 
 auto environment() noexcept -> char**& { return environ; }
-auto executable() -> std::filesystem::path { return std::filesystem::canonical("/proc/self/exe"); }
+// Not resolved: after the binary is replaced on disk the link names a deleted
+// file, yet a forked child can still exec it and so runs the same build.
+auto executable() -> std::filesystem::path { return "/proc/self/exe"; }
 
 auto follow_parent(int parent) noexcept -> bool { return ::prctl(PR_SET_PDEATHSIG, SIGKILL) == 0 && ::getppid() == parent; }
 auto descriptor_bound() noexcept -> int { return 0; }
