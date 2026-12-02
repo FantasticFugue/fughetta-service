@@ -284,7 +284,8 @@ struct local_node::impl {
     // Ended sessions no longer own observations or read activity.
     void forget_sessions(const std::set<std::string, std::less<>>& ended);
     // Opens a view handle under a parent handle, making room by dropping the stalest one that holds nothing.
-    auto open_session(std::vector<session_record>& live, std::vector<lock_record>& locks, const std::string& parent, const node_request& in) -> std::string;
+    auto open_session(std::vector<session_record>& live, std::vector<lock_record>& locks, const std::string& parent, const node_request& in,
+                      const std::string& asked) -> std::string;
     // The live handle bound to an agent key.
     auto bound_session(const std::vector<session_record>& live, const std::string& agent) -> std::optional<std::string>;
     auto follows_parent(const std::vector<session_record>& live, const std::string& id, const std::string& parent_agent) -> bool;

@@ -197,8 +197,8 @@ void local_node::impl::expire_sessions() {
     tx.commit();
 }
 
-auto local_node::impl::open_session(std::vector<session_record>& live, std::vector<lock_record>& locks, const std::string& parent, const node_request& in)
-    -> std::string {
+auto local_node::impl::open_session(std::vector<session_record>& live, std::vector<lock_record>& locks, const std::string& parent, const node_request& in,
+                                    const std::string& asked) -> std::string {
     if (std::cmp_greater_equal(live.size(), constants::session_limit)) {
         // The stalest handle holding nothing makes room before any holder is refused.
         auto stalest = live.end();
@@ -218,7 +218,7 @@ auto local_node::impl::open_session(std::vector<session_record>& live, std::vect
             break;
     }
     // A handle works where the call put it, else where its parent works.
-    auto where = !direction.empty() ? direction : parent.empty() ? std::string{} : session_direction(parent);
+    auto where = !asked.empty() ? asked : parent.empty() ? std::string{} : session_direction(parent);
     metadata("session-name:" + id, codec::encode(value::map{{"parent", parent}, {"direction", where}}));
     live.push_back(
         {.id = id, .note = in.note, .parent = parent, .touched = clock_now(), .idle = in.session_idle ? in.session_idle : constants::session_idle_seconds});
@@ -242,8 +242,9 @@ auto local_node::impl::follows_parent(const std::vector<session_record>& live, c
 }
 
 auto local_node::impl::bind_session(const node_request& in, scope_table& table) -> std::string {
-    auto bind = [&](const std::string& agent, const std::string& parent) {
-        auto id = open_session(table.live, table.locks, parent, in);
+    // The direction the call names belongs to the calling agent, not to a parent opened on its behalf.
+    auto bind = [&](const std::string& agent, const std::string& parent, const std::string& asked) {
+        auto id = open_session(table.live, table.locks, parent, in, asked);
         metadata("session-agent:" + agent, codec::encode(value::map{{"id", id}}));
         return id;
     };
@@ -256,9 +257,9 @@ auto local_node::impl::bind_session(const node_request& in, scope_table& table) 
     if (child)
         parent = bound_session(table.live, in.parent_agent).value_or("");
     if (child && parent.empty())
-        parent = bind(in.parent_agent, {});
+        parent = bind(in.parent_agent, {}, {});
     if (!bound)
-        return bind(in.agent, parent);
+        return bind(in.agent, parent, direction);
     // A grandchild's first call opened this handle as a root before its own parent was known, or the parent's handle went
     // idle and the parent now has another. Attach it to the parent's current handle unless that descends from it.
     for (auto ancestor = parent; !ancestor.empty();) {

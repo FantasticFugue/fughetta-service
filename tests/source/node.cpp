@@ -111,6 +111,15 @@ const auto cases = [] {
         const auto withdrawn = text(good(node, {.action = "read", .target = path}), path);
         expect(!withdrawn.contains("return 7") && withdrawn.contains("return 9")) << withdrawn;
         expect(!tried.labels.get().revision_name.empty());
+        // A sub-agent whose call comes before its parent's opens the parent's handle on the main line.
+        good(node, {.action = "session_bind", .worldline = "try", .agent = "early", .parent_agent = "late"});
+        const auto late = bind_agent(node, "late");
+        good(node, {.action = "apply",
+                    .session = late,
+                    .operation = op("late writes"),
+                    .expected = good(node, {.action = "head", .session = late}).frontier,
+                    .edits = {{.kind = nodes::edit_kind::create, .path = "late.txt", .text = "on main"}}});
+        expect(text(good(node, {.action = "read", .target = "late.txt"}), "late.txt") == "on main");
     };
     "adopting part of a direction needs the contributions it depends on"_test = [] {
         peers workspace;
