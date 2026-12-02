@@ -786,8 +786,8 @@ static constexpr auto cases = [] {
         const auto public_diff = as(std::type_identity<tools::source_operations::output>{},
                                     project_tool("source_diff", std::format(R"({{"base":{{"version":{}}},"head":{{}}}})", json::write(initial))));
         expect(public_diff.version == settled.version && paths(public_diff) == std::vector<std::string>{"draft.txt", "other.txt", "settled.txt"});
-        const auto history = as(std::type_identity<tools::source_operations::output>{}, project_tool("contributions", R"({"action":"history"})"));
-        expect(history.entries && history.entries->size() == 3u && history.version == settled.version);
+        const auto history = as(std::type_identity<tools::surface::history::output>{}, project_tool("history", "{}"));
+        expect(history.contributions.size() == 3u && history.revision == settled.version);
         expect(source->stop() == 0);
         source = start_source(tmp.dir, source_port);
         const auto restored = as(std::type_identity<tools::surface::read::output>{}, project_tool("read", R"({"path":"."})"));

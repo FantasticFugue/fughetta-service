@@ -816,5 +816,5 @@ inline constexpr std::string_view guidance =
 using standard = toolbox<surface::read, surface::grep, surface::edit, surface::write, surface::move, surface::remove, surface::start_run, surface::wait_for,
                          surface::query, surface::cancel, surface::configurations, surface::symbol, surface::usages, surface::impact, surface::diff,
                          surface::undo, surface::redo, surface::history, surface::fork, surface::configure, source_diff, symbol_inspect, symbol_relations,
-                         symbol_check, project_info, contributions, operation_call, artifact>;
+                         symbol_check, project_info, operation_call, artifact>;
 } // namespace tools

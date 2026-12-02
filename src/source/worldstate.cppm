@@ -81,22 +81,56 @@ auto local_node::impl::effects(const node_request& in, const std::vector<std::st
             effects.emplace_back(value::map{{"file", file.id}, {"targets", std::move(selected)}, {"type", "erase"}});
     };
     if (in.action == "reverse" || in.action == "redo") {
-        if (!source.includes(heads, in.target))
-            fail("not_found", "the contribution is outside the observed revision");
-        std::vector<std::string> selected;
         const bool desired = in.action == "redo";
-        const auto& target = get(in.target, "batch");
-        if (desired && target.at("tool").text() == "source.reverse/1")
-            selected = vector_set(kernel::compensated_selections(target.at("effects")));
-        else
-            selected = source.effect_ids(in.target);
+        std::vector<std::string> targets;
+        if (in.contributions.select.empty()) {
+            if (!source.includes(heads, in.target))
+                fail("not_found", "the contribution is outside the observed revision");
+            targets.push_back(in.target);
+        } else
+            targets = selection(in.contributions.select, heads, in.session);
+        // A contribution's own changes; a contribution that reversed others has none of its own, and redoing it restores the changes it
+        // reversed.
+        std::vector<std::string> selected;
+        for (const auto& id : targets) {
+            const auto& target = get(id, "batch");
+            if (target.at("tool").text() == "source.reverse/1") {
+                if (desired)
+                    std::ranges::copy(kernel::compensated_selections(target.at("effects")), std::back_inserter(selected));
+            } else
+                std::ranges::copy(source.effect_ids(id), std::back_inserter(selected));
+        }
+        selected = vector_set(std::move(selected));
+        const auto pending = std::ranges::count_if(selected, [&](const auto& id) { return source.active(heads, id) != desired; });
         if (selected.empty())
-            fail("invalid_argument", "the contribution has no reversible changes");
-        // The contribution must be in the state the compensation leaves: a reversal needs it active, a redo inactive.
-        for (auto& id : selected)
-            if (source.active(heads, id) == desired)
-                fail(nodes::code::source_conflict, desired ? "the contribution is already active" : "the contribution was already reversed");
-        if (!desired) {
+            fail("invalid_argument", "the selection has no reversible changes");
+        if (pending == 0)
+            fail(nodes::code::source_conflict, desired ? "the selection is already active" : "the selection was already reversed");
+        std::erase_if(selected, [&](const auto& id) { return source.active(heads, id) == desired; });
+        const auto locate_files = [&](const std::string& contribution, std::vector<source_excerpt>& locations,
+                                      std::set<std::pair<std::string, std::string>>& shown, const std::vector<std::string>& files) {
+            const auto label = selection_label(contribution);
+            for (const auto& id : files) {
+                const auto found = state.files.find(id);
+                const auto hidden = state.hidden.find(id);
+                const auto path = found != state.files.end() ? found->second->path : hidden != state.hidden.end() ? hidden->second->path : std::string{};
+                if (shown.emplace(label, path).second)
+                    locations.push_back({.range = {.path = path}, .type = "dependency", .contribution = label});
+            }
+            if (files.empty() && shown.emplace(label, "").second)
+                locations.push_back({.type = "dependency", .contribution = label});
+        };
+        if (desired) {
+            // Redo only what stands on active text: a contribution that wrote into text another, inactive contribution inserted needs
+            // that one selected too.
+            if (const auto missing = source.missing_dependencies(heads, selected); !missing.empty()) {
+                std::vector<source_excerpt> locations;
+                std::set<std::pair<std::string, std::string>> shown;
+                for (const auto& id : missing)
+                    locate_files(id, locations, shown, {});
+                refuse_edit("dependency_conflict", "This selection depends on inactive contributions. Select them too.", in, heads, std::move(locations), {});
+            }
+        } else {
             auto dependencies = source.compensation_dependency_records(heads, selected);
             if (in.contributions.include_dependents) {
                 while (!dependencies.empty()) {
@@ -115,19 +149,10 @@ auto local_node::impl::effects(const node_request& in, const std::vector<std::st
                 std::set<std::pair<std::string, std::string>> shown;
                 for (const auto& dependency : source.compensation_dependency_records<true>(heads, selected)) {
                     conflicts.push_back(dependency.conflict);
-                    const auto contribution = contribution_label(dependency.contribution);
-                    for (const auto& id : dependency.files) {
-                        const auto found = state.files.find(id);
-                        const auto hidden = state.hidden.find(id);
-                        const auto path = found != state.files.end()     ? found->second->path
-                                          : hidden != state.hidden.end() ? hidden->second->path
-                                                                         : std::string{};
-                        if (shown.emplace(contribution, path).second)
-                            locations.push_back({.range = {.path = path}, .type = "dependency", .contribution = contribution});
-                    }
+                    locate_files(dependency.contribution, locations, shown, dependency.files);
                 }
-                refuse_edit("dependency_conflict", "This contribution has active dependents. Reverse them first or set include_dependents to true.", in, heads,
-                            std::move(locations), vector_set(std::move(conflicts)));
+                refuse_edit("dependency_conflict", "This selection has active dependents. Undo them first or select them too.", in, heads, std::move(locations),
+                            vector_set(std::move(conflicts)));
             }
         }
         effects.emplace_back(value::map{{"selections", strings(selected)}, {"type", "activate"}, {"value", desired}});

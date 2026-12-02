@@ -1053,6 +1053,33 @@ public:
             out.push_back(std::move(dependency.conflict));
         return canonical_set(std::move(out));
     }
+    // The contributions holding an effect that the events of `selected` depend on and that is neither active within `heads` nor
+    // among `selected`: activating `selected` alone would leave those dependencies missing.
+    auto missing_dependencies(const std::vector<std::string>& heads, const std::vector<std::string>& selected) const -> std::vector<std::string> {
+        auto bits = closure(heads);
+        std::set<std::string, std::less<>> chosen(selected.begin(), selected.end());
+        std::set<std::string, std::less<>> out;
+        for (auto& target : selected) {
+            load_effect(target);
+            auto found = effects_.find(target);
+            if (found == effects_.end())
+                continue;
+            for (auto* alias : found->second) {
+                if (!contains(bits, alias->event))
+                    continue;
+                load_event(alias->event);
+                for (auto& dependency : event_at(alias->event).dependencies) {
+                    if (chosen.contains(dependency) || active(heads, dependency))
+                        continue;
+                    if (auto holder = effects_.find(dependency); holder != effects_.end())
+                        for (auto* source : holder->second)
+                            if (contains(bits, source->event))
+                                out.insert(event_at(source->event).id);
+                }
+            }
+        }
+        return {out.begin(), out.end()};
+    }
     auto operation_effect(std::string_view author, std::string_view operation, std::size_t ordinal) const -> std::string {
         return std::string(author) + ":" + std::string(operation) + ":" + std::to_string(ordinal);
     }

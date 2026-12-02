@@ -375,9 +375,12 @@ void backlog::finish(const std::shared_ptr<job>& j, outcome r, std::string state
         [](const auto& result) -> completion {
             if constexpr (std::same_as<std::remove_cvref_t<decltype(result)>, config_result>) {
                 const auto delivered = [](const auto& file) { return file.delivery_error.empty(); };
+                // A failed run is not reused: its failure may come from the machine (a crashed compiler) rather than the inputs, and a rerun
+                // is incremental anyway.
                 const bool reusable =
-                    result.error.empty() && !result.worker.empty() && result.export_error.empty() && std::ranges::all_of(result.models, delivered) &&
-                    std::ranges::all_of(result.exports, delivered) && std::ranges::all_of(result.steps, [](const auto& step) {
+                    result.ok && result.error.empty() && !result.worker.empty() && result.export_error.empty() &&
+                    std::ranges::all_of(result.models, delivered) && std::ranges::all_of(result.exports, delivered) &&
+                    std::ranges::all_of(result.steps, [](const auto& step) {
                         return !step.timed_out && step.log_error.empty() && step.cache_error.empty() && (!step.log || step.log->delivery_error.empty());
                     });
                 return {result.ok, result.ok && !result.worker.empty(), reusable};

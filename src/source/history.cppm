@@ -692,8 +692,12 @@ auto local_node::impl::history(const node_request& in, const std::vector<std::st
     if (!in.target.empty() || in.after)
         fail("invalid_argument", "Use an inclusive contribution range to narrow history.");
     const auto filter = in.contributions.history_scope.value_or(history_filter{});
-    const auto first = filter.first ? contribution_number(*filter.first) : 1;
-    const auto last = filter.last ? contribution_number(*filter.last) : std::numeric_limits<std::uint64_t>::max();
+    // Bounds come as #N or as the @N an overview group names.
+    const auto bound = [&](const std::string& label) {
+        return contribution_number(label.starts_with('@') ? contribution_label(resolve_contribution(label)) : label);
+    };
+    const auto first = filter.first ? bound(*filter.first) : 1;
+    const auto last = filter.last ? bound(*filter.last) : std::numeric_limits<std::uint64_t>::max();
     if (last < first)
         fail("invalid_argument", "The last contribution must follow the first contribution.");
     const auto prefix = filter.path_prefix ? std::string_view{*filter.path_prefix} : std::string_view{};
@@ -740,11 +744,17 @@ auto local_node::impl::history(const node_request& in, const std::vector<std::st
     const auto fixed = json::write(filter).size() + 384;
     const auto available = in.max_bytes - std::min<std::uint64_t>(in.max_bytes, fixed);
     std::uint64_t used = 0;
-    std::vector<std::uint64_t> matches;
+    std::set<std::string, std::less<>> selected;
+    if (!in.contributions.select.empty())
+        for (auto& id : selection(in.contributions.select, heads, in.session))
+            selected.insert(std::move(id));
+    std::vector<std::string> matches;
     for (const auto& [number, event] : source.numbered_contributions(heads)) {
         if (number < first || number > last)
             continue;
         const std::string id{event};
+        if (!in.contributions.select.empty() && !selected.contains(id))
+            continue;
         if (filter.handle) {
             const auto member = coordination("receipt-session:" + id);
             if (!member || member->at("id").text() != *filter.handle)
@@ -752,10 +762,14 @@ auto local_node::impl::history(const node_request& in, const std::vector<std::st
         }
         if (!prefix.empty() && !touches(id))
             continue;
-        matches.push_back(number);
+        matches.push_back(id);
         if (out.truncated)
             continue;
         auto entry = entry_of(id);
+        if (const auto& batch = get(id, "batch"); batch.at("tool").text() != "source.reverse/1") {
+            const auto changes = source.effect_ids(id);
+            entry.active = std::ranges::any_of(changes, [&](const auto& effect) { return source.active(heads, effect); });
+        }
         const auto bytes = json::write(entry).size() + 1;
         if (matches.size() > in.limit || bytes > available - used) {
             out.truncated = true;
@@ -772,7 +786,7 @@ auto local_node::impl::history(const node_request& in, const std::vector<std::st
         used = 0;
         for (std::size_t group = 0; group < groups; ++group) {
             const auto begin = group * matches.size() / groups, end = (group + 1) * matches.size() / groups;
-            history_group item{"#" + std::to_string(matches[begin]), "#" + std::to_string(matches[end - 1]), end - begin};
+            history_group item{selection_label(matches[begin]), selection_label(matches[end - 1]), end - begin};
             const auto bytes = json::write(item).size() + 1;
             if (bytes > available - used)
                 break;
@@ -797,7 +811,8 @@ auto local_node::impl::entry_of(const std::string& id) -> history_entry {
                         contribution_label(id),
                         {}};
     for (const auto& parent : entry.parents)
-        entry.parent_contributions.push_back(contribution_label(parent));
+        entry.parent_contributions.push_back(selection_label(parent));
+    entry.revision = selection_label(id);
     if (const auto member = coordination("receipt-session:" + id))
         entry.session = member->at("id").text();
     return entry;
@@ -811,7 +826,24 @@ auto local_node::impl::contribution_label(const std::string& id) const -> std::s
     return "#" + std::to_string(row.number(0) + 1);
 }
 
+static auto numbered_revision(std::string_view label) -> std::uint64_t {
+    if (!label.starts_with('@'))
+        fail("invalid_argument", "Select contributions with @N, @a..@b or a handle name.");
+    label.remove_prefix(1);
+    const auto result = util::parse_number<std::uint64_t>(label);
+    if (!result || *result > std::numeric_limits<std::int64_t>::max())
+        fail("invalid_argument", "Select contributions with @N, @a..@b or a handle name.");
+    return *result;
+}
+
 auto local_node::impl::resolve_contribution(const std::string& target) const -> std::string {
+    if (target.starts_with('@')) {
+        statement row{*db, "SELECT r.id FROM receipts r JOIN revision_numbers n ON n.version=r.version WHERE n.number=?1"};
+        row.number(1, numbered_revision(target));
+        if (!row.next())
+            fail("not_found", target + " names no contribution");
+        return row.data(0);
+    }
     if (!target.starts_with('#'))
         return target;
     const auto value = contribution_number(target);
@@ -820,6 +852,56 @@ auto local_node::impl::resolve_contribution(const std::string& target) const -> 
     if (!row.next())
         fail(nodes::code::missing_objects, "contribution not found");
     return row.data(0);
+}
+
+auto local_node::impl::selection(const std::string& select, const std::vector<std::string>& heads, const std::string& caller) -> std::vector<std::string> {
+    ensure_kernel();
+    std::vector<std::string> out;
+    if (select.starts_with('@')) {
+        const auto dots = select.find("..");
+        const auto first = numbered_revision(std::string_view{select}.substr(0, dots));
+        const auto last = dots == std::string::npos ? first : numbered_revision(std::string_view{select}.substr(dots + 2));
+        if (last < first)
+            fail("invalid_argument", "The last revision of a range must follow the first.");
+        statement rows{*db, "SELECT r.id FROM receipts r JOIN revision_numbers n ON n.version=r.version JOIN events e ON e.event_id=r.id "
+                            "WHERE n.number BETWEEN ?1 AND ?2 ORDER BY e.seq"};
+        rows.number(1, first);
+        rows.number(2, last);
+        while (rows.next())
+            if (source.includes(heads, rows.data(0)))
+                out.push_back(rows.data(0));
+        if (out.empty())
+            fail("not_found", first == last ? select + " names no contribution" : "no contribution produced a revision in " + select);
+    } else {
+        for (const auto& [number, event] : source.numbered_contributions(heads)) {
+            const std::string id{event};
+            if (const auto member = coordination("receipt-session:" + id); member && member->at("id").text() == select)
+                out.push_back(id);
+        }
+        if (out.empty())
+            fail("not_found", "no handle or direction named " + select + " has contributions");
+    }
+    if (session_parent(caller)) {
+        // A sub-agent's handle reaches its own contributions and those of its descendants.
+        for (const auto& id : out) {
+            const auto member = coordination("receipt-session:" + id);
+            auto owner = member ? member->at("id").text() : std::string{};
+            while (!owner.empty() && owner != caller)
+                owner = session_parent(owner).value_or("");
+            if (owner.empty())
+                fail("not_yours", selection_label(id) + " belongs to another handle; a sub-agent selects only its own contributions");
+        }
+    }
+    return out;
+}
+
+auto local_node::impl::selection_label(const std::string& id) const -> std::string {
+    statement row{*db, "SELECT version FROM receipts WHERE id=?1"};
+    row.text(1, id);
+    if (row.next())
+        if (auto label = revision_label(row.data(0)); !label.empty())
+            return label;
+    return contribution_label(id);
 }
 
 auto local_node::impl::contribution(const node_request& in) -> node_reply {

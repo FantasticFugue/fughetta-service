@@ -612,8 +612,8 @@ A client whose write lost its reply settles it with
 answer is `{"outcome": "applied", "version", "receipt"}` when the operation
 ran, or `{"outcome": "abandoned"}`, after which the operation never runs: its
 request, arriving later, fails with `identity_conflict`, and so does a
-`receipt` for it. Agents recover with
-the `history` tool's `receipt` instead; this route is not one of their tools.
+`receipt` for it. Agents recover by retrying the write with the same operation
+ID instead; this route is not one of their tools.
 
 ## Signed execution receipts
 
@@ -1251,8 +1251,8 @@ project state. A scope occupied by an active contribution is reported as
 `active_write`. Handles and their locks survive source restarts. Closing a
 handle, which the plugin does when a sub-agent ends, releases its locks and
 keeps its contributions in history. A changed input after a refused operation
-uses a new operation ID. Use `contributions` with action `receipt` to recover
-a committed write by operation ID.
+uses a new operation ID. Retrying a write with the same operation ID returns
+the committed outcome from its receipt.
 
 Locks live in local coordination metadata, outside project history, source
 versions and build cache keys. Acquiring a lock does not invalidate
@@ -1976,8 +1976,9 @@ structured value sets `_meta` `fughetta/structured` to `true` on the call and
 also gets `structuredContent`; model clients leave it out, because several of
 them render it into the context next to the text. `tools/list` shows only the
 connected surface tools; the interim tools (`execute`, `project_info`,
-`contributions`, `artifact`, `source_diff` and `symbol_*`) stay callable but
-unlisted. `read` numbers each line as `N<tab>text`, and revision
+`artifact`, `source_diff` and `symbol_*`) stay callable but unlisted.
+`history` lists contributions by `@N` revision with the revisions each builds
+on; `diff`, `undo` and `redo` take the same revisions in `select`. `read` numbers each line as `N<tab>text`, and revision
 comparisons show a unified text diff when the changed text fits the read limit.
 Submit replacements to `edit` without the line numbers.
 

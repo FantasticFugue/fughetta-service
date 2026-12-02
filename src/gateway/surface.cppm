@@ -999,16 +999,231 @@ using impact = pending<"impact",
                        "Omit path for every write of this handle.",
                        impact_input, "Use symbol_check with action impact meanwhile.", &read_only_annotations>;
 
-using diff = pending<"diff", "Unified diff of the selected contributions.", diff_input, "Use source_diff meanwhile.", &read_only_annotations>;
-using redo = pending<"redo", "Activate contributions on the main line or on direction in. Adopting a direction is redo with its name.", activation_input,
-                     "Use contributions with action redo meanwhile.", &write_annotations>;
-using undo = pending<"undo", "Deactivate contributions on the main line or on direction in.", activation_input,
-                     "Use contributions with action reverse meanwhile.", &write_annotations>;
+// Version tools: a contribution is one handle's batch of writes for one intent, named by the revision it produced.
+namespace versions {
+// Directions arrive with fork; until then every handle works on the main line.
+inline void main_line_only(const std::optional<std::string>& in) {
+    if (in)
+        throw tool_error("not_implemented", "Directions are not available yet; omit in to work on the main line.");
+}
 
-using history = pending<"history",
-                        "Contributions with revision, intent, handle, direction, whether active and exported, the prompt behind them, "
-                        "their dependencies and run results. path keeps those touching that location.",
-                        history_input, "Use contributions meanwhile.", &read_only_annotations, callers::main_agent>;
+// The history of a selection, or of the latest contributions, optionally only those touching a location.
+inline auto entries(services& s, mcp::call_context context, const std::string& project, const std::string& handle, std::optional<std::string> select,
+                    const std::optional<std::string>& path, mcp::notifier& note, const worlds::actor& actor) -> coroutine::task<source_operations::output> {
+    std::optional<nodes::history_filter> filter;
+    if (path) {
+        const auto where = locations::parse(*path);
+        if (where.kind != locations::form::file && where.kind != locations::form::directory)
+            locations::refuse(where.spelled(), "name a file or a directory/");
+        filter = nodes::history_filter{.path_prefix = where.kind == locations::form::directory && !where.path.empty() ? where.path + '/' : where.path};
+    }
+    co_return co_await source_operations::run(
+        s, context, {.project = project, .action = "history", .session = handle, .select = std::move(select), .filter = std::move(filter)}, note, actor);
+}
+
+struct activation_output {
+    std::string revision, selection;
+    std::vector<std::string> files{};
+    std::optional<std::vector<std::string>> conflicts{};
+    std::optional<bool> replayed{};
+};
+
+inline auto present_activation(std::string_view verb, const activation_output& out) -> std::string {
+    auto text = std::format("{} {} {}", out.revision, verb, out.selection);
+    if (out.replayed.value_or(false))
+        text += " (retry; first outcome)";
+    text += '\n';
+    if (!out.files.empty())
+        text += "files: " + files::join(out.files) + '\n';
+    if (out.conflicts && !out.conflicts->empty())
+        text += "conflicts: " + files::join(*out.conflicts) + '\n';
+    return text;
+}
+
+inline auto activate(services& s, mcp::call_context context, const activation_input& in, std::string_view action, mcp::notifier& note,
+                     const worlds::actor& actor) -> coroutine::task<activation_output> {
+    main_line_only(in.in.value());
+    const auto& project = in.project.value();
+    const auto observed = co_await files::head_revision(s, project, actor);
+    auto r = co_await source_operations::run(s, context,
+                                             {.project = project,
+                                              .action = std::string{action},
+                                              .session = in.handle.value(),
+                                              .observed = observed,
+                                              .operation_id = in.operation_id.value(),
+                                              .select = in.select.value()},
+                                             note, actor);
+    activation_output out{.revision = r.version.value_or(""), .selection = in.select.value(), .conflicts = std::move(r.conflicts), .replayed = r.replayed};
+    if (r.changes)
+        for (const auto& change : *r.changes) {
+            const auto& side = change.after ? change.after : change.before;
+            if (side)
+                out.files.push_back(side->path);
+        }
+    co_return out;
+}
+} // namespace versions
+
+struct diff : tool<"diff",
+                   "Unified diff of the selected contributions: one range @8..@12 as a whole, a handle's contributions one by one. "
+                   "path keeps the files under that location.",
+                   &read_only_annotations> {
+    using input = diff_input;
+    struct output {
+        std::string revision;
+        std::vector<std::string> contributions{};
+        std::string diff{};
+        std::optional<bool> truncated{};
+    };
+    static auto present(const output& out) -> std::string {
+        auto text = std::format("{} diff of {}\n", out.revision, files::join(out.contributions));
+        text += out.diff.empty() ? "no text changes\n" : out.diff;
+        if (out.truncated.value_or(false))
+            text += "... cut at the response budget; narrow select or path\n";
+        return text;
+    }
+
+    static auto run(services& s, mcp::call_context context, input in, mcp::notifier& note, const worlds::actor& actor) -> coroutine::task<output> {
+        const auto& project = in.project.value();
+        const auto& select = in.select.value();
+        std::optional<locations::location> where;
+        if (in.path.value())
+            where = locations::parse(*in.path.value());
+        auto listed = co_await versions::entries(s, context, project, in.handle.value(), select, std::nullopt, note, actor);
+        if (listed.truncated.value_or(false))
+            throw tool_error("invalid_argument", std::format("{} holds {} contributions, more than one diff shows; select a range such as @8..@12", select,
+                                                             listed.history_overview ? listed.history_overview->matches : 0));
+        const auto& entries = listed.entries.value();
+        output out{.revision = listed.version.value_or("")};
+        const auto budget = config::resolve(*s.snapshot(), project).limits.read_max_bytes;
+        const auto covered = [&](const std::string& path) { return !where || where->covers(path) || path.starts_with(where->path + '/'); };
+        const auto append = [&](std::string part) {
+            if (out.diff.size() + part.size() > budget) {
+                out.truncated = true;
+                return false;
+            }
+            out.diff += part;
+            return true;
+        };
+        // A revision range is one span of the main line; its combined difference runs from before the first to the last.
+        if (select.starts_with('@') && !entries.empty()) {
+            const auto first =
+                co_await source_operations::run(s, context, {.project = project, .action = "contribution", .target = entries.front().id}, note, actor);
+            const auto last =
+                co_await source_operations::run(s, context, {.project = project, .action = "contribution", .target = entries.back().id}, note, actor);
+            out.contributions.push_back(entries.size() == 1 ? entries.front().revision
+                                                            : std::format("{}..{}", entries.front().revision, entries.back().revision));
+            auto span = co_await source_operations::delta(s, project, first.base_version.value_or(""), last.version.value_or(""), actor, true, covered);
+            out.diff = span.diff.value_or("");
+            out.truncated = span.truncated;
+            co_return out;
+        }
+        for (const auto& entry : entries) {
+            out.contributions.push_back(entry.revision);
+            auto one = co_await source_operations::run(s, context, {.project = project, .action = "contribution", .target = entry.id}, note, actor);
+            std::string body;
+            for (const auto& change : one.changes.value_or(std::vector<source_operations::file_change>{})) {
+                const auto& named = change.after ? change.after : change.before;
+                if (!named || !covered(named->path))
+                    continue;
+                const auto text = [](const std::optional<source_operations::file_side>& f) -> std::string_view {
+                    return f && f->text ? std::string_view{*f->text} : "";
+                };
+                const auto binary = [](const std::optional<source_operations::file_side>& f) { return f && f->kind != content::kind::text; };
+                if (binary(change.before) || binary(change.after)) {
+                    body += std::format("binary {}\n", named->path);
+                    continue;
+                }
+                if ((change.before && change.before->text_truncated) || (change.after && change.after->text_truncated))
+                    out.truncated = true;
+                body += difference::unified(text(change.before), text(change.after), change.before ? change.before->path : "",
+                                            change.after ? change.after->path : "");
+            }
+            if (body.empty())
+                continue;
+            if (!append(std::format("# {} {}{}\n{}", entry.revision, entry.handle.value_or(""), entry.intent.empty() ? "" : ": " + entry.intent, body)))
+                break;
+        }
+        co_return out;
+    }
+};
+
+struct redo : tool<"redo", "Activate contributions on the main line or on direction in. Adopting a direction is redo with its name.", &write_annotations> {
+    using input = activation_input;
+    using output = versions::activation_output;
+    static auto present(const output& out) -> std::string { return versions::present_activation("redid", out); }
+    static auto run(services& s, mcp::call_context context, input in, mcp::notifier& note, const worlds::actor& actor) -> coroutine::task<output> {
+        co_return co_await versions::activate(s, context, in, "redo", note, actor);
+    }
+};
+struct undo : tool<"undo", "Deactivate contributions on the main line or on direction in.", &write_annotations> {
+    using input = activation_input;
+    using output = versions::activation_output;
+    static auto present(const output& out) -> std::string { return versions::present_activation("undid", out); }
+    static auto run(services& s, mcp::call_context context, input in, mcp::notifier& note, const worlds::actor& actor) -> coroutine::task<output> {
+        co_return co_await versions::activate(s, context, in, "reverse", note, actor);
+    }
+};
+
+struct history : tool<"history",
+                      "Contributions with revision, intent, handle, whether active and the contributions they build on. "
+                      "Omit select for the latest; path keeps those touching that location.",
+                      &read_only_annotations> {
+    static constexpr bool main_agent_only = true;
+    using input = history_input;
+    struct entry {
+        std::string revision;
+        std::optional<std::string> handle{}, intent{}, tool{};
+        std::optional<bool> active{};
+        std::vector<std::string> builds_on{};
+    };
+    struct output {
+        std::string revision;
+        std::vector<entry> contributions{};
+        std::optional<std::uint64_t> matches{};
+        std::optional<std::vector<nodes::history_group>> groups{};
+    };
+    static auto present(const output& out) -> std::string {
+        auto text = out.revision + '\n';
+        for (const auto& item : out.contributions) {
+            text += item.revision;
+            if (item.handle)
+                text += ' ' + *item.handle;
+            if (item.tool)
+                text += ' ' + *item.tool;
+            if (item.active && !*item.active)
+                text += " (undone)";
+            if (item.intent)
+                text += ": " + *item.intent;
+            if (!item.builds_on.empty())
+                text += " [after " + files::join(item.builds_on) + ']';
+            text += '\n';
+        }
+        if (out.groups) {
+            text += std::format("{} contributions; narrow select to one of:\n", out.matches.value_or(0));
+            for (const auto& group : *out.groups)
+                text += std::format("{}..{} ({})\n", group.first, group.last, group.matches);
+        }
+        return text;
+    }
+    static auto run(services& s, mcp::call_context context, input in, mcp::notifier& note, const worlds::actor& actor) -> coroutine::task<output> {
+        auto listed = co_await versions::entries(s, context, in.project.value(), in.handle.value(), in.select.value(), in.path.value(), note, actor);
+        output out{.revision = listed.version.value_or("")};
+        for (auto& item : listed.entries.value_or(std::vector<source_operations::history_entry>{}))
+            out.contributions.push_back({.revision = std::move(item.revision),
+                                         .handle = std::move(item.handle),
+                                         .intent = item.intent.empty() ? std::nullopt : std::optional{std::move(item.intent)},
+                                         .tool = item.tool.empty() ? std::nullopt : std::optional{std::move(item.tool)},
+                                         .active = item.active,
+                                         .builds_on = std::move(item.parents)});
+        if (listed.truncated.value_or(false) && listed.history_overview) {
+            out.matches = listed.history_overview->matches;
+            out.groups = std::move(listed.history_overview->groups);
+        }
+        co_return out;
+    }
+};
+
 using fork = pending<"fork", "Open a direction: a set of contributions kept off the main line. Returns how to name it in a sub-agent's prompt.", fork_input,
                      "Directions are not available yet.", &write_annotations, callers::main_agent>;
 using configure = pending<"configure",

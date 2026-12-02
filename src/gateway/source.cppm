@@ -645,6 +645,8 @@ struct source_operations {
         json::described<"export/restore: package name, shared by the workspace's projects", std::optional<std::string>> package{};
         json::described<"reverse/redo/contribution: the history entry to undo, restore or describe", std::optional<std::string>> target{};
         json::described<"Reverse dependent contributions with the selected contribution", std::optional<bool>> include_dependents{};
+        // reverse, redo and history from the tool surface: @N, @a..@b or a handle name.
+        json::skip<std::optional<std::string>> select{};
         json::described<"History scope by path prefix, handle or inclusive first and last contribution numbers", std::optional<nodes::history_filter>> filter{};
         // The tool and version history shows for the write, such as edit/1.
         json::skip<std::optional<std::string>> tool{};
@@ -655,6 +657,8 @@ struct source_operations {
         std::string id, operation_id, intent, tool;
         std::vector<std::string> parents;
         std::optional<std::string> handle{};
+        std::optional<bool> active{};
+        std::string revision{};
     };
     // One side of a changed file. Text is included up to the project's read limit; binary content never is.
     struct file_side {
@@ -908,7 +912,7 @@ struct source_operations {
     }
 
     static auto delta(services& s, const std::string& project, const std::string& before, const std::string& after, const worlds::actor& actor,
-                      bool include_patch = true) -> coroutine::task<output> {
+                      bool include_patch = true, std::function<bool(const std::string&)> keep = {}) -> coroutine::task<output> {
         const auto budget = include_patch ? config::resolve(*s.snapshot(), project).limits.read_max_bytes : 0;
         auto base = co_await node_call(s, project, {.action = "head", .revision = before}, actor, true);
         auto diff = co_await node_call(s, project, {.action = "compare", .revision = after, .expected = base.frontier, .max_bytes = budget}, actor, true);
@@ -922,6 +926,8 @@ struct source_operations {
         };
         std::string patch;
         for (const auto& change : diff.changes) {
+            if (keep && !keep(change.after ? change.after->path : change.before ? change.before->path : std::string{}))
+                continue;
             out.changes->push_back({change.type, change.before ? std::optional{side(*change.before)} : std::nullopt,
                                     change.after ? std::optional{side(*change.after)} : std::nullopt});
             if (change.after) {
@@ -1148,18 +1154,19 @@ struct source_operations {
                 throw tool_error("observation_required", "read the target first or supply its observed revision");
             }
             auto observed = co_await node_call(s, project, {.action = "head", .revision = in.observed.value().value_or("")}, actor, true);
-            nodes::node_request request{.action = action,
-                                        .session = session,
-                                        .hold = mode == session_mode::agent && !session.empty(),
-                                        .note = in.intent.value().value_or("").substr(0, 200),
-                                        .operation = operation,
-                                        .caller_operation = std::string{in.operation_id.value().value_or("")},
-                                        .expected = observed.frontier,
-                                        .target = in.target.value().value_or(""),
-                                        .intent = in.intent.value().value_or(""),
-                                        .tool = in.tool.value().value_or(""),
-                                        .operation_input = operation_input,
-                                        .contributions = {.include_dependents = in.include_dependents.value().value_or(false)}};
+            nodes::node_request request{
+                .action = action,
+                .session = session,
+                .hold = mode == session_mode::agent && !session.empty(),
+                .note = in.intent.value().value_or("").substr(0, 200),
+                .operation = operation,
+                .caller_operation = std::string{in.operation_id.value().value_or("")},
+                .expected = observed.frontier,
+                .target = in.target.value().value_or(""),
+                .intent = in.intent.value().value_or(""),
+                .tool = in.tool.value().value_or(""),
+                .operation_input = operation_input,
+                .contributions = {.include_dependents = in.include_dependents.value().value_or(false), .select = in.select.value().value_or("")}};
             if (action == "apply") {
                 try {
                     const auto located = co_await load_edit_sources(s, project, observed, changes, actor);
@@ -1190,13 +1197,14 @@ struct source_operations {
             auto r = co_await node_call(s, project,
                                         {.action = "history",
                                          .revision = in.version.value().value_or(""),
+                                         .session = session,
                                          .max_bytes = limits.read_max_bytes,
                                          .limit = limits.list_max_entries,
-                                         .contributions = {.history_scope = in.filter.value()}},
+                                         .contributions = {.history_scope = in.filter.value(), .select = in.select.value().value_or("")}},
                                         actor, true);
             std::vector<history_entry> entries;
             for (auto& h : r.history)
-                entries.push_back({h.contribution, h.operation, h.intent, h.tool, h.parent_contributions, h.session});
+                entries.push_back({h.contribution, h.operation, h.intent, h.tool, h.parent_contributions, h.session, h.active, h.revision});
             out.project = project;
             out.version = revision_name(r.labels.get().revision_name, r.version);
             out.entries = std::move(entries);
@@ -1258,7 +1266,7 @@ struct source_operations {
                 changes.push_back({c.type, c.before ? std::optional{side(*c.before)} : std::nullopt, c.after ? std::optional{side(*c.after)} : std::nullopt});
             std::vector<history_entry> entries;
             for (auto& h : r.history)
-                entries.push_back({h.contribution, h.operation, h.intent, h.tool, h.parent_contributions, h.session});
+                entries.push_back({h.contribution, h.operation, h.intent, h.tool, h.parent_contributions, h.session, h.active, h.revision});
 
             if (!r.labels.get().revision_name.empty())
                 out.version = r.labels.get().revision_name;
@@ -1290,39 +1298,6 @@ struct source_diff : tool<"source_diff", "Compare two project revisions and retu
         auto out = co_await source_operations::delta(s, project, base, head, actor);
         out.project = project;
         co_return out;
-    }
-};
-
-struct contributions
-    : tool<"contributions", "Read project history, inspect or undo a contribution, redo a reversal, or recover a write receipt.", &write_annotations> {
-    // An interim tool stays out of tools/list and stays callable until the surface tool that replaces it is connected.
-    static constexpr bool listed = false;
-    using history_action = json::literal<"history", "contribution", "reverse", "redo", "receipt">;
-    struct input {
-        injected<supplied::project> project{};
-        injected<supplied::handle> handle{};
-        injected<supplied::operation> operation_id{};
-        history_action action{};
-        std::optional<std::string> version{}, observed{}, intent{}, target{};
-        json::described<"Reverse dependent contributions with the selected contribution", std::optional<bool>> include_dependents{};
-        json::described<"History scope by path prefix, handle or inclusive first and last contribution numbers", std::optional<nodes::history_filter>> filter{};
-    };
-    using output = source_operations::output;
-    static auto run(services& s, mcp::call_context context, input in, mcp::notifier& note, const worlds::actor& actor) -> coroutine::task<output> {
-        co_return co_await source_operations::run(
-            s, context,
-            {.project = std::move(in.project.value()),
-             .action = in.action.view(),
-             .session = std::move(in.handle.value()),
-             .version = std::move(in.version),
-             .observed = std::move(in.observed),
-             // Only a write takes the plugin's operation number; a receipt is read by its contribution.
-             .operation_id = in.action.view() == "reverse" || in.action.view() == "redo" ? std::optional{std::move(in.operation_id.value())} : std::nullopt,
-             .intent = std::move(in.intent),
-             .target = std::move(in.target),
-             .include_dependents = in.include_dependents.value(),
-             .filter = in.filter.value()},
-            note, actor);
     }
 };
 

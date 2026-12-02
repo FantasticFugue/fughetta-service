@@ -246,6 +246,11 @@ struct local_node::impl {
     auto entry_of(const std::string& id) -> history_entry;
     auto contribution_label(const std::string& id) const -> std::string;
     auto resolve_contribution(const std::string& target) const -> std::string;
+    // The contributions `select` names within `heads`, oldest first. A handle with a parent may select only its own and its
+    // descendants' contributions.
+    auto selection(const std::string& select, const std::vector<std::string>& heads, const std::string& caller) -> std::vector<std::string>;
+    // The revision label of the state contribution `id` produced, or its #N label when it named none.
+    auto selection_label(const std::string& id) const -> std::string;
     // One batch as a contribution: its history entry, what it changed against its parents.
     auto contribution(const node_request& in) -> node_reply;
     auto receipt(const std::string& id, bool replayed) -> node_reply;

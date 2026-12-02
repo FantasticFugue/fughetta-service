@@ -162,7 +162,7 @@ template <class... Tools> struct toolbox {
 
         template <class T> static auto present(const json::value& data, bool error) -> std::string {
             constexpr auto name = T::name;
-            if constexpr (name == "source_diff" || name == "contributions")
+            if constexpr (name == "source_diff")
                 return markdown::source_change(name, data);
             else if constexpr (name == "symbol_inspect")
                 return markdown::symbol_inspect(data);

@@ -177,10 +177,31 @@ auto exercise_project_mcp(harness& h, ctx& io, const std::string& endpoint) -> c
     const auto replay = mcp_data<change>(retried);
     expect(replay.revision == seeded.revision && replay.replayed.value_or(false)) << retried.content.front().text;
     expect(co_await locks_on_seed() == 0u);
-    const auto after_close = co_await invoke("contributions", R"({"action":"history"})");
+    const auto after_close = co_await invoke("history", "{}");
     expect(fatal(!after_close.isError)) << after_close.content.front().text;
-    const auto recorded = mcp_data<tools::source_operations::output>(after_close).entries;
-    expect(recorded && std::ranges::any_of(*recorded, [](const auto& entry) { return entry.tool == "write/1"; })) << after_close.content.front().text;
+    const auto recorded = mcp_data<tools::surface::history::output>(after_close).contributions;
+    expect(std::ranges::any_of(recorded, [](const auto& entry) { return entry.tool == "write/1"; })) << after_close.content.front().text;
+    {
+        // A handle looks at, undoes and redoes its own contribution by the revision its write returned.
+        auto note = co_await invoke("write", R"({"agent":"undoer","operation_id":"note","path":"note.txt","content":"kept\n"})");
+        expect(!note.isError >> fatal) << note.content.front().text;
+        const auto written = mcp_data<change>(note).revision;
+        const auto shown = co_await invoke("diff", std::format(R"({{"agent":"undoer","select":"{}"}})", written));
+        expect(!shown.isError && shown.content.front().text.contains("+kept")) << shown.content.front().text;
+        const auto listed = co_await invoke("history", std::format(R"({{"select":"{}"}})", written));
+        expect(!listed.isError >> fatal) << listed.content.front().text;
+        const auto entries = mcp_data<tools::surface::history::output>(listed).contributions;
+        expect(entries.size() == 1u && entries.front().revision == written && entries.front().handle.has_value()) << listed.content.front().text;
+        const auto undone = co_await invoke("undo", std::format(R"({{"agent":"undoer","operation_id":"undo-note","select":"{}"}})", written));
+        expect(!undone.isError >> fatal) << undone.content.front().text;
+        expect((co_await invoke("read", R"({"path":"note.txt"})")).isError);
+        const auto redone = co_await invoke("redo", std::format(R"({{"agent":"undoer","operation_id":"redo-note","select":"{}"}})", written));
+        expect(!redone.isError >> fatal) << redone.content.front().text;
+        const auto restored = co_await invoke("read", R"({"path":"note.txt"})");
+        expect(!restored.isError && mcp_data<reading>(restored).text == "1\tkept\n") << restored.content.front().text;
+        const auto closed = co_await h.ask(io, http::method::POST, "/api/v1/projects/app/handles/close", R"({"agent":"undoer"})");
+        expect(closed.status == 200) << closed.body;
+    }
     const auto matches = co_await invoke("grep", R"({"pattern":"return [0-9]+;","path":"src/a.cpp"})");
     expect(!matches.isError && matches.content.front().text.contains("2 matches")) << matches.content.front().text;
     auto read_source = co_await invoke("read", R"({"agent":"reader","path":"src/a.cpp:2-3"})");
@@ -1439,14 +1460,14 @@ static constexpr auto front_suite = [] {
         expect(a[0].session.empty());
         expect(a[0].status == 200 && !a[0].body.contains("outputSchema"));
         expect(!a[0].body.contains(R"("name":"task")"));
-        for (auto name : {"read", "grep", "edit", "write", "move", "remove", "run", "wait_for", "query", "cancel"})
+        for (auto name : {"read", "grep", "edit", "write", "move", "remove", "run", "wait_for", "query", "cancel", "diff", "undo", "redo", "history"})
             expect(a[0].body.contains(std::format(R"("name":"{}")", name)));
         // Surface tools that are not connected yet, and the interim tools, stay out of the list.
-        for (auto name : {"history", "fork", "symbol", "symbol_inspect", "symbol_relations", "symbol_check", "project_info", "execute", "contributions",
-                          "artifact", "source_diff"})
+        for (auto name :
+             {"fork", "symbol", "symbol_inspect", "symbol_relations", "symbol_check", "project_info", "execute", "contributions", "artifact", "source_diff"})
             expect(!a[0].body.contains(std::format(R"("name":"{}")", name))) << name;
         const auto catalog = json::read<json::value>(a[0].body)->to_object()->get("result")->to_object()->get("tools")->to_array().value();
-        expect(catalog.size() == 10u);
+        expect(catalog.size() == 14u);
         std::println("tools/list bytes: {}", a[0].body.size());
         for (auto name : {"source_read", "source_search", "source_edit"})
             expect(!a[0].body.contains(std::format(R"("name":"{}")", name)));

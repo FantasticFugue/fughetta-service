@@ -143,6 +143,8 @@ struct history_summary {
 struct contribution_options {
     bool include_dependents = false;
     std::optional<history_filter> history_scope{};
+    // reverse, redo and history: a set of contributions, as @N, @a..@b or a handle name.
+    std::string select{};
 };
 struct node_request {
     std::string action;
@@ -226,8 +228,13 @@ struct history_entry {
     std::vector<std::string> parents, dependencies;
     std::uint64_t lamport = 0;
     std::string contribution{};
+    // The parents as the @N revisions they produced.
     std::vector<std::string> parent_contributions{};
+    // The @N revision this contribution produced, or its #N when it produced none.
+    std::string revision{};
     std::optional<std::string> session{};
+    // history: whether the contribution's changes are active in the projection read; absent for one that only reversed others.
+    std::optional<bool> active{};
 };
 struct coordination_reply {
     std::vector<scope_lock> locks{};

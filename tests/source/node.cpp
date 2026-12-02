@@ -2189,7 +2189,7 @@ const auto cases = [] {
         expect(!reversal.conflicts.empty());
         const auto& dependency = reversal.coordination.get().conflict_source;
         expect(dependency && dependency->ranges.size() == 1u && dependency->ranges.front().range.path == "x" &&
-               dependency->ranges.front().contribution == dependent.labels.get().contribution);
+               dependency->ranges.front().contribution == dependent.labels.get().revision_name);
         auto combined = good(p.a, {.action = "reverse",
                                    .operation = op("include-dependent"),
                                    .expected = merged.frontier,
