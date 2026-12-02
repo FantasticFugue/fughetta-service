@@ -459,6 +459,26 @@ static constexpr auto front_suite = [] {
                 const auto runs = mcp_data<tools::surface::history::output>(recorded).contributions.at(0).runs.value_or(std::vector<nodes::run_conclusion>{});
                 expect(runs.size() == 1u && runs.front().target == "build" && runs.front().status == "passed") << recorded.content.front().text;
                 expect(recorded.content.front().text.contains("ran build: passed in ")) << recorded.content.front().text;
+                // A handle sent to a direction runs main with that direction, and the conclusion stays on the direction's revision.
+                const auto forked =
+                    tool_result((co_await h.mcp(io, call("fork", R"({"project":"app","agent":"lead","operation_id":"fork-trial","in":"trial"})"))).body);
+                expect(fatal(!forked.isError)) << forked.content.front().text;
+                const auto trial = R"("project":"app","agent":"helper","parent":"lead","direction":"trial")";
+                const auto trial_write = tool_result(
+                    (co_await h.mcp(io, call("write", std::format(R"({{{},"operation_id":"trial-note","path":"trial.txt","content":"t\n"}})", trial)))).body);
+                expect(fatal(!trial_write.isError)) << trial_write.content.front().text;
+                const auto trial_ran = tool_result((co_await h.mcp(io, call("run", std::format(R"({{{},"target":"build"}})", trial)))).body);
+                expect(fatal(!trial_ran.isError)) << trial_ran.content.front().text;
+                const auto trial_view = mcp_data<tools::surface::start_run::output>(trial_ran);
+                expect(trial_view.revision.starts_with("@") && trial_view.revision != ran_view.revision && trial_view.conclusion &&
+                       trial_view.conclusion->status == "passed")
+                    << trial_ran.content.front().text;
+                const auto trial_history = tool_result((co_await h.mcp(io, call("history", R"({"project":"app","agent":"lead","select":"trial"})"))).body);
+                expect(fatal(!trial_history.isError)) << trial_history.content.front().text;
+                const auto trial_entries = mcp_data<tools::surface::history::output>(trial_history).contributions;
+                expect(trial_entries.size() == 1u && trial_entries.front().revision == trial_view.revision && trial_entries.front().direction == "trial" &&
+                       trial_entries.front().runs && trial_entries.front().runs->size() == 1u)
+                    << trial_history.content.front().text;
                 // query returns a text output inline and names the outputs when the one asked for is missing.
                 const auto fetched = co_await h.mcp(io, call("query", std::format(R"({{"project":"app","job":"{}","output":"binary"}})", ran_view.job)));
                 const auto fetched_view = mcp_data<tools::surface::query::output>(tool_result(fetched.body));

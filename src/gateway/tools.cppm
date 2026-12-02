@@ -238,7 +238,8 @@ struct start_run : tool<"run",
         for (auto& [key, value] : in.env.value().value_or(builds::environment{}))
             job.config.env.insert_or_assign(key, value);
         const std::string line{"main"};
-        const auto head = co_await node_call(pinned, project, {.action = "head", .worldline = line}, actor, true);
+        // The caller's handle chooses the projection: main, or main with the direction it was sent to.
+        const auto head = co_await node_call(pinned, project, {.action = "head", .worldline = line, .session = in.handle.value()}, actor, true);
         // The cache answers only builds until adapters declare which tasks may be cached.
         const bool cacheable = target == "build";
         // A passing run makes the project code its configuration's analysis may need known to work, so the
