@@ -639,7 +639,7 @@ auto observed_test(tools::services& services, mcp::notifier& note, const worlds:
         return id;
     });
     auto run = [&]() -> coroutine::task<semantic::view_id> {
-        const auto result = co_await tools::operation_call::run(services, {}, {.project = project, .operation = "test"}, note, actor);
+        const auto result = co_await fixture::execute(services, {}, {.project = project, .operation = "test"}, note, actor);
         if (!result.ok || result.results.size() != 1 || result.results.front().runtime_observation_error ||
             result.results.front().runtime_observation_configurations != std::vector<std::string>{"static"})
             throw std::runtime_error("Python test observations were not published: " + config::write(result));
@@ -916,30 +916,25 @@ static constexpr auto cases = [] {
                 expect(!edited.replayed && repeated.replayed && repeated.receipt == edited.receipt);
                 co_await fixture::write_file(services, {.project = "app", .path = "src/message.txt", .content = "hello source\n", .operation_id = "write-3"},
                                              note, tester);
-                auto first = co_await tools::operation_call::run(services, {}, {.project = "app", .operation = "build"}, note, tester);
+                auto first = co_await fixture::execute(services, {}, {.project = "app", .operation = "build"}, note, tester);
                 expect(first.ok && first.results.at(0).steps.at(0).output == "hello source\n") << config::write(first);
                 expect(first.results.at(0).bytes_sent == 13u && first.worldline == "main");
-                auto task = co_await tools::operation_call::run(services, {}, {.project = "app", .operation = "show"}, note, tester);
+                auto task = co_await fixture::execute(services, {}, {.project = "app", .operation = "show"}, note, tester);
                 expect(task.ok && task.results.at(0).steps.at(0).output == "hello source\n") << "a task runs as a target" << config::write(task);
-                auto cached = co_await tools::operation_call::run(services, {}, {.project = "app", .operation = "build"}, note, tester);
+                auto cached = co_await fixture::execute(services, {}, {.project = "app", .operation = "build"}, note, tester);
                 expect(cached.ok && cached.results.at(0).steps.at(0).output == "hello source\n" && cached.results.at(0).bytes_sent == 13u)
                     << "an equal build "
                        "answers from the "
                        "first one's result";
-                auto fresh = co_await tools::operation_call::run(services, {}, {.project = "app", .operation = "build", .fresh = true}, note, tester);
-                expect(fresh.ok && fresh.results.at(0).bytes_sent == 0u) << "a fresh build runs "
-                                                                            "again, on the worker "
-                                                                            "that has the files";
-                auto pinned =
-                    co_await tools::operation_call::run(services, {}, {.project = "app", .operation = "build", .version = first.revision}, note, tester);
+                auto pinned = co_await fixture::execute(services, {}, {.project = "app", .operation = "build", .version = first.revision}, note, tester);
                 co_await fixture::edit_text(
                     services, {.project = "app", .path = "src/message.txt", .old_string = "hello", .new_string = "goodbye", .operation_id = "edit-4"}, note,
                     tester);
-                auto changed = co_await tools::operation_call::run(services, {}, {.project = "app", .operation = "build"}, note, tester);
+                auto changed = co_await fixture::execute(services, {}, {.project = "app", .operation = "build"}, note, tester);
                 expect(changed.ok && changed.results.at(0).steps.at(0).output == "goodbye source\n");
                 expect(changed.results.at(0).bytes_sent == 15u);
-                auto older = co_await tools::operation_call::run(
-                    services, {}, {.project = "app", .operation = "build", .version = pinned.revision_label.value()}, note, tester);
+                auto older =
+                    co_await fixture::execute(services, {}, {.project = "app", .operation = "build", .version = pinned.revision_label.value()}, note, tester);
                 expect(older.ok && older.results.at(0).steps.at(0).output == "hello source\n") << "a pinned revision "
                                                                                                   "builds exactly that "
                                                                                                   "revision";
@@ -968,11 +963,11 @@ static constexpr auto cases = [] {
                 expect(oversized == "resource_limit") << oversized;
                 co_await fixture::write_file(services, {.project = "app", .path = "big.bin", .content = std::string(9u << 20, 'z'), .operation_id = "write-8"},
                                              note, tester);
-                auto multipart = co_await tools::operation_call::run(services, {}, {.project = "app", .operation = "build"}, note, tester);
+                auto multipart = co_await fixture::execute(services, {}, {.project = "app", .operation = "build"}, note, tester);
                 expect(!multipart.ok && multipart.results.at(0).bytes_sent == (9u << 20));
                 co_await fixture::remove_file(services, {.project = "app", .path = "big.bin", .operation_id = "remove-9"}, note, tester);
                 auto history = co_await registry.with_ledger(0, [](usage::ledger& ledger, const auto&) { return ledger.builds("app", 20); });
-                expect(history.size() == 5u && std::filesystem::exists(tmp.dir / "state/.source-usage/"
+                expect(history.size() == 4u && std::filesystem::exists(tmp.dir / "state/.source-usage/"
                                                                                  "events.jsonl"))
                     << "builds equal to "
                        "earlier ones ran "
@@ -983,8 +978,7 @@ static constexpr auto cases = [] {
                 auto other = tester;
                 other.user = "build-reader";
                 other.caller = "build-reader";
-                auto shared_build =
-                    co_await tools::operation_call::run(services, {}, {.project = "app", .operation = "build", .version = pinned.revision}, note, other);
+                auto shared_build = co_await fixture::execute(services, {}, {.project = "app", .operation = "build", .version = pinned.revision}, note, other);
                 expect(shared_build.ok && shared_build.revision_label.value() == pinned.revision_label.value());
                 expect(shared_build.results.at(0).snapshot == shared_build.revision);
                 auto shared_calls = co_await registry.with_ledger(0, [](usage::ledger& ledger, const auto&) { return ledger.events(0, 10000); });
@@ -1490,7 +1484,7 @@ while True:
                            "revision records "
                            "the new caller";
 
-                    auto warm = co_await tools::operation_call::run(
+                    auto warm = co_await fixture::execute(
                         services, {}, {.project = "app", .operation = "build", .configurations = std::vector<std::string>{"Query"}}, note, tester);
                     expect(warm.ok && warm.results.front().steps.front().output.contains("warm build "
                                                                                          "tree"));
@@ -1783,8 +1777,8 @@ while True:
                     config.set(0, roomy);
                 }
                 tools::standard::bound box{services};
-                auto malformed = co_await box.call("execute", json::read<json::value>(R"({"operation":"build","fresh":"not-a-boolean"})").value(), note, tester,
-                                                   {.project = "app"});
+                auto malformed =
+                    co_await box.call("run", json::read<json::value>(R"({"target":"build","args":"not-an-array"})").value(), note, tester, {.project = "app"});
                 expect(malformed.error && malformed.text.starts_with("error "
                                                                      "invalid_argument:"))
                     << malformed.text;
@@ -1825,14 +1819,11 @@ while True:
                                                                                                              "stays readable after "
                                                                                                              "the project head "
                                                                                                              "advances";
-                auto built_a =
-                    co_await tools::operation_call::run(services, {}, {.project = "app", .operation = "build", .version = changed_a.version}, note, tester);
-                auto built_b = co_await tools::operation_call::run(services, {}, {.project = "app", .operation = "build", .version = before_greeting.version},
-                                                                   note, tester);
+                auto built_a = co_await fixture::execute(services, {}, {.project = "app", .operation = "build", .version = changed_a.version}, note, tester);
+                auto built_b =
+                    co_await fixture::execute(services, {}, {.project = "app", .operation = "build", .version = before_greeting.version}, note, tester);
                 expect(built_a.ok && built_a.results.at(0).steps.at(0).output == "updated greeting\n");
                 expect(built_b.ok && built_b.results.at(0).steps.at(0).output == "goodbye source\n");
-                auto warm_a = co_await tools::operation_call::run(services, {}, {.project = "app", .operation = "build", .fresh = true}, note, tester);
-                expect(warm_a.ok && warm_a.results.at(0).bytes_sent == 0u);
                 auto main_read = co_await fixture::read_file(services,
                                                              {.project = "app",
                                                               .path = "src/"
@@ -1889,7 +1880,7 @@ while True:
                                                                                                            "helper(void) { "
                                                                                                            "return 0; "
                                                                                                            "}\n"}}}});
-                auto compiled = co_await tools::operation_call::run(
+                auto compiled = co_await fixture::execute(
                     services, {}, {.project = "app", .operation = "build", .configurations = std::vector<std::string>{"Dev"}, .version = project_a.version},
                     note, tester);
                 expect(compiled.ok) << config::write(compiled);
@@ -1911,7 +1902,7 @@ while True:
                                                                                           "helper(void) { "
                                                                                           "return 1; "
                                                                                           "}\n"}}}});
-                auto incremental = co_await tools::operation_call::run(
+                auto incremental = co_await fixture::execute(
                     services, {}, {.project = "app", .operation = "build", .configurations = std::vector<std::string>{"Dev"}}, note, tester);
                 expect(incremental.ok && incremental.snapshot != compiled.snapshot);
                 expect(incremental.results.at(0).bytes_sent == std::string_view{"int helper(void) { "

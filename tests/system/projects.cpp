@@ -199,7 +199,7 @@ static constexpr auto cases = [] {
         auto taken = test::request(http_port, http::method::POST, "/api/v1/projects/app/generate",
                                    R"({"parameters":{"template_id":"cpp-class","name":"Kept","directory":"src"},"preview":false,"operation_id":"kept-again"})");
         expect(taken.status == 409 && taken.body.contains("source_conflict")) << taken.body;
-        expect(!test::tool(http_port, "execute", R"({"project":"app","operation":"build"})", true).empty()) << "a build with no worker fails";
+        expect(!test::tool(http_port, "run", R"({"project":"app","target":"build"})", true).empty()) << "a build with no worker fails";
         auto observed = test::source_version(http_port, "app");
         expect(source_call("app", "apply",
                            std::format(R"("observed":"{}","operation_id":"escape","changes":[{{"kind":"create","path":"../escape","text":"x"}}])", observed),

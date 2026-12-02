@@ -436,46 +436,6 @@ template <bool Inspect> auto semantic(std::string_view tool, const json::value& 
     return out;
 }
 
-auto execution(const json::value& value, bool error) -> std::string {
-    auto status = text(value, "status");
-    if (status.empty())
-        status = text(get(value, "analysis"), "status");
-    if (status.empty())
-        status = error ? "failed" : "succeeded";
-    auto out = std::string{status};
-    field(out, header(value));
-    field(out, text(value, "view"), "view ");
-    field(out, text(value, "job"), "job ");
-    if (auto progress = text(value, "progress"); !progress.empty())
-        out += "\n\n" + one_line(progress);
-    if (const auto& retry = get(value, "retry"); std::holds_alternative<json::object>(retry.get())) {
-        out += "\n\nCall execute again with these arguments.";
-        block(out, json::write(retry), "json");
-    }
-    for (const bool successful : {false, true})
-        for (const auto& configuration : rows(value, "results")) {
-            if (flag(configuration, "ok") != successful)
-                continue;
-            out += std::format("\n\n{} {}", successful ? "Passed" : "Failed", one_line(text(configuration, "configuration")));
-            if (auto message = text(configuration, "error"); !message.empty())
-                out += "\n" + one_line(message);
-            for (const auto& step : rows(configuration, "steps")) {
-                const auto name = text(step, "name");
-                if (!name.empty())
-                    out += "\n" + one_line(name);
-                if (auto log = text(step, "output"); !log.empty())
-                    block(out, log);
-                field(out, text(step, "log_digest"), "log ");
-                field(out, text(step, "log_error"));
-            }
-            for (const auto& file : rows(configuration, "exports")) {
-                out += "\n- Export " + one_line(text(file, "path"));
-                field(out, text(file, "digest"));
-                field(out, text(file, "delivery_error"));
-            }
-        }
-    return out;
-}
 } // namespace
 } // namespace markdown
 
@@ -496,5 +456,4 @@ auto symbol_coverage_cost(const json::value& scope) -> std::size_t {
     constexpr auto prefix_size = covered_prefix.size() + 1;
     return encoded.size() + prefix_size + json::write(encoded).size() - 2;
 }
-auto execute(const json::value& value, bool error) -> std::string { return execution(value, error); }
 } // namespace markdown

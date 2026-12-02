@@ -199,11 +199,23 @@ struct harness {
         mcp::notifier note{progress};
         const mcp::call_context call_context{.client_sync_seconds = 0.25};
         const worlds::actor tester{.issuer = "token", .user = "tester", .caller = "test-suite", .role = "owner"};
-        auto build = [&](bool fresh = false) -> coroutine::task<tools::config_result> {
-            auto out = co_await tools::operation_call::run(
-                s, call_context, {.project = "app", .operation = "build", .configurations = std::nullopt, .targets = std::nullopt, .fresh = fresh}, note,
-                tester);
+        auto build = [&] -> coroutine::task<tools::config_result> {
+            auto out = co_await fixture::execute(s, call_context, {.project = "app", .operation = "build"}, note, tester);
             co_return out.results.at(0);
+        };
+        // Each later build sees a new revision of the message, so none answers from the cache.
+        int revision = 2;
+        auto rebuild = [&] -> coroutine::task<tools::config_result> {
+            co_await fixture::edit_text(s,
+                                        {.project = "app",
+                                         .path = "src/msg.txt",
+                                         .old_string = std::format("v{}", revision),
+                                         .new_string = std::format("v{}", revision + 1),
+                                         .replace_all = std::nullopt,
+                                         .operation_id = std::format("edit-rebuild-{}", revision)},
+                                        note, tester);
+            ++revision;
+            co_return co_await build();
         };
 
         auto run_children = [&](coroutine::scope& children) -> coroutine::task<> {
@@ -222,12 +234,12 @@ struct harness {
                                          tester);
             out.builds.push_back(co_await build());
             out.cached = co_await build();
-            out.builds.push_back(co_await build(true));
-            out.builds.push_back(co_await build(true));
-            out.quota = (co_await build(true)).error;
+            out.builds.push_back(co_await rebuild());
+            out.builds.push_back(co_await rebuild());
+            out.quota = (co_await rebuild()).error;
             try {
-                co_await tools::operation_call::run(
-                    s, call_context, {.project = "nope", .operation = "build", .configurations = std::nullopt, .targets = std::nullopt}, note, tester);
+                co_await fixture::execute(s, call_context, {.project = "nope", .operation = "build", .configurations = std::nullopt, .targets = std::nullopt},
+                                          note, tester);
             } catch (const config::not_found& e) {
                 out.unknown_project = e.what();
             }
@@ -242,7 +254,7 @@ struct harness {
                                          tester);
             co_await fixture::write_file(s, {.project = "cm", .path = "hello.c", .content = std::string{hello_c}, .operation_id = "write-19"}, note, tester);
             auto started = std::chrono::steady_clock::now();
-            out.both = co_await tools::operation_call::run(
+            out.both = co_await fixture::execute(
                 s, call_context, {.project = "cm", .operation = "build", .configurations = std::nullopt, .targets = std::nullopt}, note, tester);
             out.both_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
             co_await fixture::edit_text(s,
@@ -253,7 +265,7 @@ struct harness {
                                          .replace_all = std::nullopt,
                                          .operation_id = "edit-20"},
                                         note, tester);
-            out.broken = co_await tools::operation_call::run(
+            out.broken = co_await fixture::execute(
                 s, call_context, {.project = "cm", .operation = "build", .configurations = std::nullopt, .targets = std::nullopt}, note, tester);
             co_await fixture::edit_text(s,
                                         {.project = "cm",
@@ -263,23 +275,22 @@ struct harness {
                                          .replace_all = std::nullopt,
                                          .operation_id = "edit-21"},
                                         note, tester);
-            out.tested = co_await tools::operation_call::run(
+            out.tested = co_await fixture::execute(
                 s, call_context, {.project = "cm", .operation = "test", .configurations = std::nullopt, .filter = std::nullopt, .labels = std::nullopt}, note,
                 tester);
-            out.filtered = co_await tools::operation_call::run(s, call_context,
-                                                               {.project = "cm",
-                                                                .operation = "test",
-                                                                .configurations = std::vector<std::string>{"Debug-alternate"},
-                                                                .filter = std::string{"greets"},
-                                                                .labels = std::nullopt},
-                                                               note, tester);
-            out.ran =
-                co_await tools::operation_call::run(s, call_context, {.project = "cm", .operation = "hello", .configurations = std::nullopt}, note, tester);
-            out.catalogued = co_await tools::operation_call::run(
+            out.filtered = co_await fixture::execute(s, call_context,
+                                                     {.project = "cm",
+                                                      .operation = "test",
+                                                      .configurations = std::vector<std::string>{"Debug-alternate"},
+                                                      .filter = std::string{"greets"},
+                                                      .labels = std::nullopt},
+                                                     note, tester);
+            out.ran = co_await fixture::execute(s, call_context, {.project = "cm", .operation = "hello", .configurations = std::nullopt}, note, tester);
+            out.catalogued = co_await fixture::execute(
                 s, call_context, {.project = "cm", .operation = "catalog", .configurations = std::vector<std::string>{"Debug-primary"}}, note, tester);
             out.primary = co_await tools::surface::configurations::run(s, call_context, {.project = "cm", .configuration = "Debug-primary"}, note, tester);
             out.alternate = co_await tools::surface::configurations::run(s, call_context, {.project = "cm", .configuration = "Debug-alternate"}, note, tester);
-            out.discovered = co_await tools::operation_call::run(
+            out.discovered = co_await fixture::execute(
                 s, call_context, {.project = "cm", .operation = "greets", .configurations = std::vector<std::string>{"Debug-primary"}}, note, tester);
 
             if (check_commands) {
@@ -290,20 +301,20 @@ struct harness {
                      .content = "all:\n\t@echo built > built\ntest:\n\t@test -f prepared && test -f built\n\t@echo tests passed\nfail:\n\t@exit 1\n",
                      .operation_id = "write-22"},
                     note, tester);
-                out.command_tested = co_await tools::operation_call::run(
+                out.command_tested = co_await fixture::execute(
                     s, call_context,
                     {.project = "commands", .operation = "test", .configurations = std::nullopt, .filter = std::nullopt, .labels = std::nullopt}, note, tester);
-                out.command_failed = co_await tools::operation_call::run(s, call_context,
-                                                                         {.project = "commands",
-                                                                          .operation = "test",
-                                                                          .configurations = std::vector<std::string>{"bad"},
-                                                                          .filter = std::nullopt,
-                                                                          .labels = std::nullopt},
-                                                                         note, tester);
-                out.command_ran = co_await tools::operation_call::run(
-                    s, call_context, {.project = "commands", .operation = "app", .configurations = std::nullopt}, note, tester);
+                out.command_failed = co_await fixture::execute(s, call_context,
+                                                               {.project = "commands",
+                                                                .operation = "test",
+                                                                .configurations = std::vector<std::string>{"bad"},
+                                                                .filter = std::nullopt,
+                                                                .labels = std::nullopt},
+                                                               note, tester);
+                out.command_ran =
+                    co_await fixture::execute(s, call_context, {.project = "commands", .operation = "app", .configurations = std::nullopt}, note, tester);
                 try {
-                    co_await tools::operation_call::run(
+                    co_await fixture::execute(
                         s, call_context,
                         {.project = "commands", .operation = "test", .configurations = std::nullopt, .filter = std::string{"unit"}, .labels = std::nullopt},
                         note, tester);
@@ -315,8 +326,8 @@ struct harness {
             co_await fixture::write_file(s, {.project = "slow", .path = "x", .content = "x", .operation_id = "write-23"}, note, tester);
             auto stopped = co_await coroutine::deadline(
                 io, 800ms,
-                tools::operation_call::run(s, call_context, {.project = "slow", .operation = "build", .configurations = std::nullopt, .targets = std::nullopt},
-                                           note, tester));
+                fixture::execute(s, call_context, {.project = "slow", .operation = "build", .configurations = std::nullopt, .targets = std::nullopt}, note,
+                                 tester));
             out.slow_stopped = !stopped;
             co_await execution::schedule_after(io, std::chrono::milliseconds{3500});
             out.slow_finished_anyway = std::filesystem::exists(tree_of(tmp.dir / "work", "slow") / "out/late");
@@ -366,7 +377,7 @@ void native_graph() {
                 co_await execution::schedule_after(io, 1ms);
             for (const auto& [path, text] : sources)
                 co_await fixture::write_file(services, {.project = "app", .path = path, .content = text, .operation_id = "write " + path}, note, actor);
-            auto result = co_await tools::operation_call::run(services, {}, {.project = "app", .operation = "build"}, note, actor);
+            auto result = co_await fixture::execute(services, {}, {.project = "app", .operation = "build"}, note, actor);
             expect(result.ok >> fatal) << config::write(result);
             std::vector<std::string> names;
             for (const auto& step : result.results.at(0).steps)
@@ -569,20 +580,19 @@ struct dependency_harness {
             if (with_configuration)
                 co_await fixture::write_file(
                     services, {.project = "deps", .path = "vcpkg-configuration.json", .content = "{}\n", .operation_id = "deps-registries"}, note, actor);
-            out.first = co_await tools::operation_call::run(
+            out.first = co_await fixture::execute(
                 services, {}, {.project = "deps", .operation = "build", .configurations = std::nullopt, .targets = std::nullopt}, note, actor);
             if (repin) {
                 co_await fixture::write_file(
                     services, {.project = "deps", .path = "vcpkg.json", .content = std::string{vcpkg_manifest_v2}, .operation_id = "deps-manifest-v2"}, note,
                     actor);
-                out.pinned = co_await tools::operation_call::run(services, {},
-                                                                 {.project = "deps",
-                                                                  .operation = "build",
-                                                                  .configurations = std::nullopt,
-                                                                  .targets = std::nullopt,
-                                                                  .version = std::optional<std::string>{out.first.revision},
-                                                                  .fresh = true},
-                                                                 note, actor);
+                out.pinned = co_await fixture::execute(services, {},
+                                                       {.project = "deps",
+                                                        .operation = "build",
+                                                        .configurations = std::nullopt,
+                                                        .targets = std::nullopt,
+                                                        .version = std::optional<std::string>{out.first.revision}},
+                                                       note, actor);
             }
         };
         co_await coroutine::with_scope(std::move(run_tasks));
@@ -722,10 +732,9 @@ static constexpr auto build_suite = [] {
         expect((c.fills.at(1).manifest.dependencies.size() == 2u) >> fatal);
         expect(std::get<std::string>(c.fills.at(1).manifest.dependencies.at(0)) == "fmt") << "the pinned vcpkg.json, not v2 with zlib";
 
-        // Each fill ended before its consumer build began, and each build got its own fill.
-        expect((c.build_seqs.size() == 2u) >> fatal);
+        // The fill ended before its consumer build began; the pinned build equals the first, so the cache answers it after its fill.
+        expect((c.build_seqs.size() == 1u) >> fatal);
         expect(c.fill_seqs.at(0) < c.build_seqs.at(0) && c.build_saw_fill.at(0) == c.fill_seqs.at(0)) << "the fill finished before the consumer build began";
-        expect(c.fill_seqs.at(1) < c.build_seqs.at(1) && c.build_saw_fill.at(1) == c.fill_seqs.at(1));
         expect(c.fill_seqs.at(1) > c.build_seqs.at(0));
 
         // The publisher boundary transmits only the typed manifest: no consumer commands, env or layout.
@@ -737,7 +746,7 @@ static constexpr auto build_suite = [] {
         expect(!wire.contains("consumer-secret") && !wire.contains("PRIVATE_TOKEN") && !wire.contains("vcpkg_installed"))
             << "consumer env and step layout never reach the publisher";
         // The consumer still receives its regular step commands and environment, unchanged.
-        expect((c.builds.size() == 2u) >> fatal);
+        expect((c.builds.size() == 1u) >> fatal);
         auto& consumer = c.builds.at(0);
         expect((consumer.env.contains("PRIVATE_TOKEN")) >> fatal);
         expect(consumer.env.at("PRIVATE_TOKEN") == "consumer-secret");
@@ -813,7 +822,7 @@ static constexpr auto build_suite = [] {
 
         expect(h.out.cached.ok && h.out.cached.bytes_sent == b[1].bytes_sent && output(h.out.cached) == output(b[1]))
             << "an equal build answers from the last one's result";
-        expect(b[2].blobs_sent == 0u) << "a fresh build runs again, on the worker that has the files";
+        expect(b[2].blobs_sent == 1u) << "a rebuild after an edit sends only the edited file to the worker that has the rest";
         expect(h.out.quota.contains("4 builds")) << h.out.quota;
         expect(h.out.unknown_project == "unknown project 'nope'");
         std::vector<std::string> stages;

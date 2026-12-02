@@ -110,8 +110,6 @@ public:
         // Directory pools reserved together by the job. `files` names the files built, as path and digest.
         std::vector<std::string> trees{}, files{};
         bool cacheable = false;
-        // Run again even when a finished result is cached.
-        bool fresh = false;
         bool replace_pending = true;
         std::string workspace_id{}, version{};
         std::shared_ptr<execution_identity> executor{};
@@ -909,7 +907,7 @@ auto dispatch(services& s, std::string project, config::effective_config config,
         };
         done = co_await s.workers.with_worker(s.core,
                                               routing::selection{.needs = needs,
-                                                                 .tree_key = request.fresh ? std::string{} : request.project + "/" + request.tree,
+                                                                 .tree_key = request.project + "/" + request.tree,
                                                                  .options = config.name,
                                                                  .snapshot = held.cancelled.snapshot,
                                                                  .parent_snapshot = request.parent_snapshot ? request.parent_snapshot->str() : std::string{},
@@ -1727,7 +1725,7 @@ auto prepare(services& s, mcp::call_context context, std::string project, std::s
 }
 
 // One configuration of a build, test or run: queued in the backlog, waited for here, its progress passed on as it comes.
-auto execute(services& s, mcp::call_context context, std::string project, std::string operation, bool cacheable, bool fresh, config::effective_config config,
+auto execute(services& s, mcp::call_context context, std::string project, std::string operation, bool cacheable, config::effective_config config,
              std::vector<jobs::step> steps, content::manifest snapshot, mcp::notifier& note, config_result& r, std::string worldline, std::string version,
              worlds::actor actor, bool replace_pending, std::optional<content::hash> parent, std::optional<detail::coverage_run> coverage)
     -> coroutine::task<> {
@@ -1742,8 +1740,7 @@ auto execute(services& s, mcp::call_context context, std::string project, std::s
                                 .output_limit = config.limits.output_limit,
                                 .env = config.env,
                                 .max_memory_bytes = config.limits.max_memory_bytes,
-                                .max_cpu_seconds = config.limits.max_cpu_seconds,
-                                .fresh = fresh};
+                                .max_cpu_seconds = config.limits.max_cpu_seconds};
     for (const auto& step : steps)
         if (step.generation)
             request.generation_producers.insert(step.generation->producer);
@@ -1775,7 +1772,7 @@ auto execute(services& s, mcp::call_context context, std::string project, std::s
             step.env.erase("FUGHETTA_TEST_OBSERVATION_ID");
     }
     request.relocatable_build_dirs = config.build.relocatable_build_dirs;
-    if (!fresh && !request.relocatable_build_dirs.empty())
+    if (!request.relocatable_build_dirs.empty())
         request.parent_snapshot = parent;
     auto trees = hot_key(project, config.name);
     auto required = config.needs.get().value_or(config::requirements{});
@@ -1808,7 +1805,6 @@ auto execute(services& s, mcp::call_context context, std::string project, std::s
     auto normalized = request;
     normalized.project.clear();
     normalized.tree.clear();
-    normalized.fresh = false;
     normalized.parent_snapshot.reset();
     auto key = content::hash_of(json::write(std::tuple{operation, toolchain, normalized, config.needs})).str();
     // Test and run operations are effects: every call gets its own execution.
@@ -1841,7 +1837,6 @@ auto execute(services& s, mcp::call_context context, std::string project, std::s
                         .actor = worlds::identity_key(actor),
                         .trees = {trees},
                         .cacheable = cacheable,
-                        .fresh = fresh,
                         .replace_pending = replace_pending,
                         .workspace_id = s.snapshot()->server.auth.workspace,
                         .version = version,
@@ -1917,10 +1912,10 @@ auto execute(services& s, mcp::call_context context, std::string project, std::s
 }
 
 // Builds run one fixed version of the selected worldline.
-// Only the build tool's results are cached; `fresh` rebuilds from a clean tree.
-auto execute_all(services& s, mcp::call_context context, std::string project, std::string operation, bool cacheable, bool fresh,
-                 std::vector<detail::planned_job> jobs, mcp::notifier& note, std::string worldline, std::string version, const worlds::actor& actor,
-                 bool replace_pending) -> coroutine::task<results> {
+// Only the build tool's results are cached.
+auto execute_all(services& s, mcp::call_context context, std::string project, std::string operation, bool cacheable, std::vector<detail::planned_job> jobs,
+                 mcp::notifier& note, std::string worldline, std::string version, const worlds::actor& actor, bool replace_pending)
+    -> coroutine::task<results> {
     results out;
     out.results.resize(jobs.size());
     if (worldline.empty())
@@ -1936,14 +1931,14 @@ auto execute_all(services& s, mcp::call_context context, std::string project, st
     const std::string_view label = out.revision_label.value();
     const auto ordinal = label.starts_with('@') ? util::parse_number<std::uint64_t>(label.substr(1)) : std::nullopt;
     std::optional<content::hash> parent;
-    if (!fresh && std::ranges::any_of(jobs, [](const auto& job) { return !job.config.build.relocatable_build_dirs.empty(); }))
+    if (std::ranges::any_of(jobs, [](const auto& job) { return !job.config.build.relocatable_build_dirs.empty(); }))
         parent = co_await parent_snapshot(s, project, worldline, tree.base_version, actor);
     auto run_children = [&](coroutine::scope& children) -> coroutine::task<> {
         for (std::size_t i = 0; i < jobs.size(); ++i) {
             auto& job = jobs[i];
             const auto coverage = job.coverage && ordinal ? std::optional{detail::coverage_run{*job.coverage, *ordinal}} : std::nullopt;
-            children.spawn(execute(s, context, project, operation, cacheable, fresh, job.config, job.steps, snapshot, note, out.results[i], worldline,
-                                   tree.version, actor, replace_pending, parent, coverage));
+            children.spawn(execute(s, context, project, operation, cacheable, job.config, job.steps, snapshot, note, out.results[i], worldline, tree.version,
+                                   actor, replace_pending, parent, coverage));
         }
         co_await children.join();
     };

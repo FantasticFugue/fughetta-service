@@ -162,7 +162,7 @@ template <class... Tools> struct toolbox {
                     .annotations = T::annotations};
         }
 
-        template <class T> static auto present(const json::value& data, bool error) -> std::string {
+        template <class T> static auto present(const json::value& data) -> std::string {
             constexpr auto name = T::name;
             if constexpr (name == "source_diff")
                 return markdown::source_change(name, data);
@@ -170,8 +170,6 @@ template <class... Tools> struct toolbox {
                 return markdown::symbol_inspect(data);
             else if constexpr (name.starts_with("symbol_"))
                 return markdown::symbol_query(name, data);
-            else if constexpr (name == "execute")
-                return markdown::execute(data, error);
             else
                 return json::write(data);
         }
@@ -191,7 +189,14 @@ template <class... Tools> struct toolbox {
         // Writes of other handles that changed what this handle read since it read it, told once at the end of its next call.
         static auto append_notices(services& s, const std::string& project, const std::string& handle, const worlds::actor& who, mcp::tool_outcome& outcome)
             -> coroutine::task<> {
-            auto reply = co_await s.files.node(s.core, project, {.action = "session_notices", .session = handle}, who, false);
+            // A project removed while the call ran has no notices left to report.
+            std::optional<nodes::node_reply> found;
+            try {
+                found.emplace(co_await s.files.node(s.core, project, {.action = "session_notices", .session = handle}, who, false));
+            } catch (const config::not_found&) {
+                co_return;
+            }
+            auto& reply = *found;
             const auto& changed = reply.coordination.get().locks;
             if (reply.code != "ok" || changed.empty())
                 co_return;
@@ -283,7 +288,7 @@ template <class... Tools> struct toolbox {
                         outcome.data = T::mcp_data(std::move(*value));
                     else
                         outcome.data = json::to_value(*value);
-                    outcome.text = present<T>(*outcome.data, outcome.error);
+                    outcome.text = present<T>(*outcome.data);
                 }
             } else
                 outcome = refuse_tool({code.empty() ? "failed" : code, std::move(error), std::move(conflict_source)});

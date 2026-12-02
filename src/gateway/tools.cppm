@@ -27,128 +27,6 @@ export import :analysis;
 export import :surface;
 
 export namespace tools {
-struct operation_call : tool<"execute", "Run an operation on a fixed project revision with one or more configurations: send its files to an "
-                                        "eligible worker for each configuration, execute the operation and the tasks it depends on, and "
-                                        "return each configuration's steps, output and diagnostics, plus a test summary when the runner is "
-                                        "one the service reads (CTest, Bazel, pytest). Executions read a fixed source revision. "
-                                        "If the result is running, call execute again with its retry arguments to read the same job."> {
-    // An interim tool stays out of tools/list and stays callable until the surface tool that replaces it is connected.
-    static constexpr bool listed = false;
-    static constexpr mcp::tool_annotations annotations{
-        .readOnlyHint = false, .destructiveHint = true, .idempotentHint = false, .openWorldHint = true, .title = "Execute project code"};
-
-    struct input {
-        injected<supplied::project> project{};
-        json::described<"What to run: an operation such as build or test, a task, an output, or a run configuration with its own parameters, "
-                        "environment and limits",
-                        std::optional<std::string>>
-            operation{};
-        json::described<"Build configurations to run; omit to select the defaults", std::optional<std::vector<std::string>>> configurations{};
-        json::described<"Targets, if the operation accepts them; configured targets if absent", std::optional<std::vector<std::string>>> targets{};
-        json::described<"Test filter, if the operation accepts one", std::optional<std::string>> filter{};
-        json::described<"Test labels, if the operation accepts them", std::optional<std::string>> labels{};
-        json::described<"Recorded revision to build or test. Defaults to the current project state.", std::optional<std::string>> version{};
-        json::described<"Build from a clean working tree, bypassing cached and in-flight build results", std::optional<bool>> fresh{};
-        json::described<"Read the result of a previously started execution job", std::optional<std::uint64_t>> job{};
-        json::described<"Request cancellation of the specified execution job", std::optional<bool>> cancel{};
-    };
-    using output = results;
-
-    static auto mcp_data(output out) -> json::value {
-        const auto& label = out.revision_label.value();
-        if (!label.empty()) {
-            out.revision = out.snapshot = label;
-            for (auto& configuration : out.results)
-                configuration.snapshot = label;
-        }
-        return json::to_value(out);
-    }
-
-    static auto perform(services& s, mcp::call_context context, input in, mcp::notifier& note, const worlds::actor& actor, bool replace_pending = false)
-        -> coroutine::task<output> {
-        auto project = project_of(in);
-        const auto& operation = in.operation.value();
-        if (!operation)
-            throw tool_error(nodes::code::invalid_record, "name an operation");
-        const auto e = co_await detail::with_discovered(s, config::resolve(*s.snapshot(), project));
-        std::vector<detail::planned_job> jobs;
-        const auto& chosen = *operation;
-        const bool observe_tests = chosen == "test" && !in.filter.value() && !in.labels.value() && !in.targets.value();
-        for (const auto config : e.pick(in.configurations.value().value_or(std::vector<std::string>{}), chosen))
-            jobs.push_back(detail::operation(
-                config.get(),
-                {.target = chosen,
-                 .parameters = {.targets = in.targets.value().value_or(std::vector<std::string>{}), .filter = in.filter.value(), .labels = in.labels.value()}},
-                observe_tests));
-        const bool cacheable = chosen == "build";
-        const auto view = in.version.value().value_or("");
-        co_return co_await execute_all(s, context, project, chosen, cacheable, cacheable && in.fresh.value().value_or(false), std::move(jobs), note, "main",
-                                       view, actor, replace_pending);
-    }
-
-    static auto run(services& s, mcp::call_context context, input in, mcp::notifier& note, const worlds::actor& actor) -> coroutine::task<output> {
-        if (!context.bounded_execution || !s.queue) {
-            if (in.job.value())
-                throw tool_error("invalid_argument", "Job results are available through MCP execute.");
-            const bool replace_pending = !in.version.value();
-            co_return co_await perform(s, context, std::move(in), note, actor, replace_pending);
-        }
-        const auto deadline = std::chrono::steady_clock::now() + constants::mcp_execution_wait;
-        const auto project = project_of(in);
-        if (in.cancel.value() && !in.job.value())
-            throw tool_error("invalid_argument", "Cancel requires an execution job.");
-        std::shared_ptr<backlog::execution_ticket> work;
-        if (in.job.value()) {
-            if (in.operation.value() || in.configurations.value() || in.targets.value() || in.filter.value() || in.labels.value() || in.fresh.value())
-                throw tool_error("invalid_argument", "Use job to read the fixed execution result.");
-            work = co_await s.job_queue().running_execution(s.core, *in.job.value(), project, actor);
-            if (in.version.value() && *in.version.value() != work->request.version)
-                throw tool_error("invalid_argument", "The execution job already fixes its revision.");
-            if (in.cancel.value().value_or(false) && !work->done())
-                co_await s.job_queue().cancel(s.core, work->id, actor);
-        } else {
-            if (!in.operation.value())
-                throw tool_error("invalid_argument", "Name an operation.");
-            auto settings = s.snapshot();
-            services pinned{settings, s.workers, s.files, s.core, s.queue};
-            const bool replace_pending = !in.version.value();
-            auto view = in.version.value().value_or("");
-            const std::string line{"main"};
-            const auto head = co_await node_call(pinned, project, {.action = "head", .worldline = line, .revision = view}, actor, true);
-            in.version = head.version;
-            auto request = backlog::execution_request{project, line, revision_name(head.labels.get().revision_name, head.version), worlds::identity_key(actor)};
-            auto job = [settings = std::move(settings), context, in = std::move(in), actor, project,
-                        replace_pending](services& zero, mcp::notifier& progress) mutable -> coroutine::task<results> {
-                services frozen{settings, zero.workers, zero.files, zero.core, zero.queue};
-                context.project = project;
-                co_return co_await perform(frozen, context, std::move(in), progress, actor, replace_pending);
-            };
-            work = co_await s.job_queue().start_execution(s.core, std::move(request), std::move(job));
-        }
-        auto io = s.workers.io_context().get_scheduler(s.core);
-        std::string last;
-        while (!work->done() && std::chrono::steady_clock::now() < deadline) {
-            if (auto progress = work->progress(); progress != last) {
-                last = std::move(progress);
-                note({.method = "notifications/progress", .params = json::object{{"message", last}}});
-            }
-            co_await execution::schedule_after(
-                io, std::min<std::chrono::steady_clock::duration>(std::chrono::milliseconds{50}, deadline - std::chrono::steady_clock::now()));
-        }
-        if (work->done())
-            co_return work->result();
-        const auto& request = work->request;
-        output waiting;
-        waiting.snapshot = waiting.revision = request.version;
-        waiting.worldline = request.worldline;
-        waiting.status = "running";
-        waiting.job = std::to_string(work->id);
-        waiting.progress = work->progress();
-        waiting.retry = json::object{{"job", work->id}, {"version", request.version}};
-        co_return waiting;
-    }
-};
-
 struct generation_result {
     templates::plan preview;
     std::optional<mutation> receipt{};
@@ -185,56 +63,6 @@ auto generate_globally(services& s, const std::string& project, templates::param
     -> coroutine::task<generation_result> {
     co_return co_await generate_files(s, project, std::move(parameters), actor, std::move(operation_id), false);
 }
-
-struct artifact : tool<"artifact",
-                       "Retrieve a build/test/run export or execution log by its project and digest. "
-                       "Use the export metadata returned by execution tools. Read bounded base64 chunks, "
-                       "decode them in offset order into a local file, and preserve its executable flag. "
-                       "Continue at next_offset until eof; no source synchronization is required.",
-                       &read_only_annotations> {
-    // An interim tool stays out of tools/list and stays callable until the surface tool that replaces it is connected.
-    static constexpr bool listed = false;
-    struct input {
-        injected<supplied::project> project{};
-        json::described<"Digest from an export or step log, or an artifact name from a semantic query", std::string> digest;
-        json::described<"Byte offset; defaults to zero", std::optional<std::uint64_t>> offset{};
-        json::described<"Bytes to retrieve, 1 through 65536; defaults to 65536", std::optional<std::uint64_t>> length{};
-    };
-    struct output {
-        std::string digest;
-        std::uint64_t offset, total, next_offset;
-        bool eof;
-        std::string data_base64;
-    };
-    static auto run(services& s, mcp::call_context, input in, mcp::notifier&, const worlds::actor&) -> coroutine::task<output> {
-        auto project = project_of(in);
-        auto length = in.length.value().value_or(constants::mcp_artifact_bytes);
-        if (!length || length > constants::mcp_artifact_bytes)
-            throw tool_error("invalid_argument", "artifact length must be 1 through 65536 bytes");
-        auto id = std::move(in.digest.value());
-        if (!content::is_hash(id)) {
-            const auto number = std::string_view{id}.starts_with("art") ? std::string_view{id}.substr(3) : std::string_view{};
-            if (number.empty() || number.front() == '0' || !std::ranges::all_of(number, [](char c) { return c >= '0' && c <= '9'; }))
-                throw tool_error("invalid_argument", "Use an artifact name such as art1 or its 64-digit hexadecimal digest.");
-            auto digest =
-                co_await s.files.with_semantic(s.core, [name = std::move(id)](semantic::store& store) { return store.resolve_identifier("art", name); });
-            if (!digest)
-                throw tool_error("not_found", "artifact export not found");
-            id = std::move(*digest);
-        }
-        jobs::source_bytes bytes;
-        try {
-            bytes = co_await s.files.read_export(s.core, project, {std::move(id), in.offset.value().value_or(0), length});
-        } catch (const delivery::export_not_found&) {
-            throw tool_error("not_found", "artifact export not found");
-        }
-        const auto& part = bytes.parts.at(0);
-        const auto next = part.offset + part.bytes.size();
-        co_return output{part.digest.str(),  part.offset,
-                         part.total,         next,
-                         next == part.total, lines::base64({reinterpret_cast<const char*>(part.bytes.data()), part.bytes.size()})};
-    }
-};
 
 } // namespace tools
 
@@ -360,15 +188,26 @@ struct start_run : tool<"run",
             out.log = tail(failed->output);
         else if (!r.steps.empty())
             out.log = tail(r.steps.back().output);
+        // An output whose bytes never reached the service is named in the error instead of listed.
+        auto undelivered = [&](std::string_view name, const std::string& error) {
+            out.error = (out.error ? *out.error + "\n" : std::string{}) + std::format("output {} was not delivered: {}", name, error);
+        };
         for (const auto& file : r.exports)
-            out.outputs.push_back({file.name, file.path, file.digest.str(), file.size, file.executable});
+            if (file.delivery_error.empty())
+                out.outputs.push_back({file.name, file.path, file.digest.str(), file.size, file.executable});
+            else
+                undelivered(file.name, file.delivery_error);
         // Each step's full log and report files are outputs too.
         for (const auto& step : r.steps) {
             if (step.log && step.log->delivery_error.empty())
                 out.outputs.push_back({"log/" + step.name, step.name + ".log", step.log->digest.str(), step.log->size});
+            else if (step.log)
+                undelivered("log/" + step.name, step.log->delivery_error);
             for (const auto& file : step.reports)
                 if (file.delivery_error.empty())
                     out.outputs.push_back({file.name, file.path, file.digest.str(), file.size});
+                else
+                    undelivered(file.name, file.delivery_error);
         }
         return out;
     }
@@ -432,7 +271,7 @@ struct start_run : tool<"run",
             context.project = project;
             std::vector<detail::planned_job> jobs;
             jobs.push_back(std::move(job));
-            auto done = co_await execute_all(frozen, context, project, target, cacheable, false, std::move(jobs), progress, line, version, actor, false);
+            auto done = co_await execute_all(frozen, context, project, target, cacheable, std::move(jobs), progress, line, version, actor, false);
             if (analyzable.empty() || !zero.queue || done.results.empty() || !done.results.front().ok)
                 co_return done;
             const auto passed = co_await zero.job_queue().passed_steps(zero.core, project, configuration, version, std::move(ran));
@@ -1336,5 +1175,5 @@ inline constexpr std::string_view guidance =
 using standard =
     toolbox<surface::read, surface::grep, surface::edit, surface::write, surface::move, surface::remove, surface::start_run, surface::wait_for, surface::query,
             surface::cancel, surface::configurations, surface::symbol, surface::usages, surface::impact, surface::diff, surface::undo, surface::redo,
-            surface::history, surface::fork, surface::configure, source_diff, symbol_inspect, symbol_relations, symbol_check, operation_call, artifact>;
+            surface::history, surface::fork, surface::configure, source_diff, symbol_inspect, symbol_relations, symbol_check>;
 } // namespace tools

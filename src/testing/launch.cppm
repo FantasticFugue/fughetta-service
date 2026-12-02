@@ -275,16 +275,24 @@ auto tool(std::uint16_t port, std::string name, std::string args, bool error = f
         require(response.status == 200, response.body);
         auto parsed = decode<reply>(response.body);
         require(parsed.result && parsed.result->content.size() == 1 && parsed.result->structuredContent, response.body);
-        if (name == "execute" && !parsed.result->isError) {
-            const auto& result = parsed.result->structuredContent.value();
+        require(parsed.result->isError == error, name + " " + args + " => " + response.body);
+        if (error)
+            return response.body;
+        // A run that outlasts its short budget answers with a job name; wait for it and answer with its result.
+        auto result = parsed.result->structuredContent.value();
+        if (name == "run" || name == "wait_for") {
             const auto fields = result.to_object();
-            if (fields && fields->get("status").value_or(nullptr) == json::value{"running"}) {
-                args = json::write(fields->get("retry")->to_object().value());
+            auto job = fields ? fields->get("job") : std::nullopt;
+            if (name == "wait_for" && job)
+                result = *job;
+            const auto view = result.to_object();
+            if (view && !view->get("conclusion") && view->get("job")) {
+                name = "wait_for";
+                args = json::write(json::object{{"job", *view->get("job")}});
                 continue;
             }
         }
-        require(parsed.result->isError == error, name + " " + args + " => " + response.body);
-        return error ? response.body : json::write(*parsed.result->structuredContent);
+        return json::write(result);
     }
 }
 inline constexpr std::string_view project = "/api/v1/projects/app";

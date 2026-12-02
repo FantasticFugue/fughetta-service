@@ -250,4 +250,34 @@ auto search_files(tools::services& s, search_input in, mcp::notifier&, const wor
     }
     co_return out;
 }
+// Runs an operation on each selected configuration of a project revision without the bounded job of `run`, so
+// tests can read every configuration's steps and transfers. `version` defaults to the current main revision.
+struct execute_input {
+    std::string project;
+    std::optional<std::string> operation{};
+    std::optional<std::vector<std::string>> configurations{};
+    std::optional<std::vector<std::string>> targets{};
+    std::optional<std::string> filter{};
+    std::optional<std::string> labels{};
+    std::optional<std::string> version{};
+};
+auto execute(tools::services& s, mcp::call_context context, execute_input in, mcp::notifier& note, const worlds::actor& actor)
+    -> coroutine::task<tools::results> {
+    config::check_name("project", in.project);
+    if (!in.operation)
+        throw tools::tool_error(nodes::code::invalid_record, "name an operation");
+    const auto e = co_await tools::detail::with_discovered(s, config::resolve(*s.snapshot(), in.project));
+    const auto& chosen = *in.operation;
+    const bool observe_tests = chosen == "test" && !in.filter && !in.labels && !in.targets;
+    std::vector<tools::detail::planned_job> jobs;
+    for (const auto config : e.pick(in.configurations.value_or(std::vector<std::string>{}), chosen))
+        jobs.push_back(tools::detail::operation(
+            config.get(),
+            {.target = chosen, .parameters = {.targets = in.targets.value_or(std::vector<std::string>{}), .filter = in.filter, .labels = in.labels}},
+            observe_tests));
+    context.project = in.project;
+    const bool replace_pending = !in.version;
+    co_return co_await tools::execute_all(s, context, in.project, chosen, chosen == "build", std::move(jobs), note, "main", in.version.value_or(""), actor,
+                                          replace_pending);
+}
 } // namespace fixture

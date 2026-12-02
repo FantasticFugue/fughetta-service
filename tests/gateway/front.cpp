@@ -266,6 +266,8 @@ static constexpr auto front_suite = [] {
             bool fail_download = false;
             bool remove_project = false;
             static constexpr auto handle_sync_offer = [](jobs::sync_offer offer, auto&) -> coroutine::task<jobs::sync_plan> {
+                if (offer.retained)
+                    co_return jobs::sync_plan{.snapshot = *offer.retained, .needs_tree = true};
                 co_return jobs::sync_plan{.snapshot = offer.tree.id()};
             };
             dispatch.on<jobs::sync_offer>(handle_sync_offer);
@@ -331,7 +333,7 @@ static constexpr auto front_suite = [] {
                 }
                 const auto path = "/api/v1/projects/app/exports/" + digest.str();
                 expect((co_await h.ask(io, GET, path)).status != 200);
-                const auto first = co_await h.mcp(io, call("execute", R"({"project":"app","operation":"build"})"));
+                const auto first = co_await h.mcp(io, call("run", R"({"project":"app","target":"build"})"));
                 expect(first.status == 200 && first.body.contains(digest.str())) << first.body;
                 expect(builds == 1);
                 auto model_object = co_await h.files.read_model(0, "app", {.model = model_digest, .object = {digest}});
@@ -350,7 +352,7 @@ static constexpr auto front_suite = [] {
                 expect((co_await h.ask(io, GET, path, {}, {}, false)).status == 401);
                 const auto other = "/api/v1/projects/other/exports/" + digest.str();
                 expect((co_await h.ask(io, GET, other)).status != 200) << "knowing a digest grants no access";
-                const auto cached = co_await h.mcp(io, call("execute", R"({"project":"other","operation":"build"})"));
+                const auto cached = co_await h.mcp(io, call("run", R"({"project":"other","target":"build"})"));
                 expect(cached.status == 200 && cached.body.contains(digest.str())) << cached.body;
                 expect(builds == 1) << "identical inputs reuse the existing result";
                 model_object = co_await h.files.read_model(0, "other", {.model = model_digest, .object = {digest}});
@@ -360,28 +362,34 @@ static constexpr auto front_suite = [] {
                 expect((co_await h.ask(io, GET, path + "?offset=99")).status != 200);
                 fail_download = true;
                 const auto previous_downloads = downloads;
-                const auto reused = co_await h.mcp(io, call("execute", R"({"project":"app","operation":"build","fresh":true})"));
+                // A source change runs the build again; its outputs match stored bytes, so nothing is downloaded.
+                const auto touch = [&](int n) -> coroutine::task<> {
+                    const auto written = co_await h.mcp(
+                        io, call("write", std::format(R"({{"project":"app","operation_id":"touch-{}","path":"touch.txt","content":"{}\n"}})", n, n)));
+                    expect(written.status == 200 && !tool_result(written.body).isError) << written.body;
+                };
+                co_await touch(1);
+                const auto reused = co_await h.mcp(io, call("run", R"({"project":"app","target":"build"})"));
                 expect(reused.status == 200 && !reused.body.contains("artifact transport unavailable")) << reused.body;
-                expect(builds == 2 && downloads == previous_downloads) << "fresh execution reuses stored artifact and log bytes";
+                expect(builds == 2 && downloads == previous_downloads) << "a rebuild reuses stored artifact and log bytes";
                 durability::remove_file(h.tmp.dir / "storage/.exports/blobs" / digest.view());
-                const auto failed = co_await h.mcp(io, call("execute", R"({"project":"app","operation":"build","fresh":true})"));
-                expect(failed.status == 200 && failed.body.contains("artifact transport unavailable") &&
-                       json::write(*tool_result(failed.body).structuredContent).contains(R"("exit_code":0)"))
-                    << failed.body;
+                co_await touch(2);
+                const auto failed = co_await h.mcp(io, call("run", R"({"project":"app","target":"build"})"));
+                expect(failed.status == 200 && failed.body.contains("output binary was not delivered: artifact transport unavailable")) << failed.body;
                 expect(!failed.body.contains("outcome_unknown")) << "execution results survive delivery failures";
                 expect(builds == 3);
                 fail_download = false;
-                const auto rebuilt = co_await h.mcp(io, call("execute", R"({"project":"app","operation":"build"})"));
+                const auto rebuilt = co_await h.mcp(io, call("run", R"({"project":"app","target":"build"})"));
                 expect(rebuilt.status == 200 && builds == 4) << "failed delivery invalidates the result cache";
                 durability::remove_file(h.tmp.dir / "storage/.exports/blobs" / digest.view());
-                const auto stale = co_await h.mcp(io, call("execute", R"({"project":"app","operation":"build"})"));
-                const auto stale_result = mcp_data<tools::results>(tool_result(stale.body));
-                expect(stale.status == 200 && builds == 5 && stale_result.results.at(0).models.at(0).delivery_error.empty())
+                const auto stale = co_await h.mcp(io, call("run", R"({"project":"app","target":"build"})"));
+                const auto stale_result = mcp_data<tools::surface::start_run::output>(tool_result(stale.body));
+                expect(stale.status == 200 && builds == 5 && !stale_result.error && stale_result.conclusion && !stale_result.conclusion->cached)
                     << "a missing model dependency makes this call rebuild instead of returning stale cache";
-                const auto repaired = co_await h.mcp(io, call("execute", R"({"project":"app","operation":"build"})"));
+                const auto repaired = co_await h.mcp(io, call("run", R"({"project":"app","target":"build"})"));
                 expect(repaired.status == 200 && builds == 5) << "missing objects do not trap later calls in a stale cache";
                 durability::remove_file(h.tmp.dir / "storage/.exports/blobs" / model_digest.view());
-                const auto model_miss = co_await h.mcp(io, call("execute", R"({"project":"app","operation":"build"})"));
+                const auto model_miss = co_await h.mcp(io, call("run", R"({"project":"app","target":"build"})"));
                 expect(model_miss.status == 200 && builds == 6);
                 model_object = co_await h.files.read_model(0, "app", {.model = model_digest, .object = {digest}});
                 expect(model_object.parts.at(0).total == data.size()) << "an evicted model is republished on the same cache lookup";
@@ -418,13 +426,12 @@ static constexpr auto front_suite = [] {
                 expect(tool_result(unknown.body).isError && unknown.body.contains("unknown_target") && unknown.body.contains("compile") &&
                        unknown.body.contains("in configuration native"))
                     << unknown.body;
+                co_await touch(3);
                 remove_project = true;
-                const auto removed = co_await h.mcp(io, call("execute", R"({"project":"app","operation":"build","fresh":true})"));
-                const auto removed_result = mcp_data<tools::results>(tool_result(removed.body));
-                const auto& completed = removed_result.results.at(0);
-                expect(removed.status == 200 && completed.steps.at(0).exit_code == 0 && completed.error.empty());
-                expect(!completed.exports.at(0).delivery_error.empty());
-                expect(completed.steps.at(0).log && !completed.steps.at(0).log->delivery_error.empty());
+                const auto removed = co_await h.mcp(io, call("run", R"({"project":"app","target":"build"})"));
+                expect(removed.status == 200 && removed.body.contains("output binary was not delivered") &&
+                       removed.body.contains("output log/compile was not delivered"))
+                    << removed.body;
                 expect((co_await h.ask(io, GET, path)).status != 200);
             };
             co_await coroutine::with_scope(std::move(run_children));
@@ -562,7 +569,7 @@ static constexpr auto front_suite = [] {
                                       .scheme = "http",
                                       .authority = "localhost",
                                       .fields = {{"authorization", "Bearer sk_test"}, {"accept", "text/event-stream"}, {"content-type", "application/json"}}};
-                auto body = call("execute", R"({"project":"app","operation":"build"})", meta);
+                auto body = call("run", R"({"project":"app","target":"build"})", meta);
                 request.fields.push_back({"content-length", std::to_string(body.size())});
                 request.fields.push_back({"host", "localhost"});
                 http::span_body payload{std::as_bytes(std::span{body.data(), body.size()})};
@@ -601,15 +608,12 @@ static constexpr auto front_suite = [] {
                     constexpr std::string_view marker{"event: message\ndata: "};
                     const auto last = frames.rfind(marker);
                     expect(fatal(last != std::string::npos));
-                    const auto waiting = mcp_data<tools::results>(tool_result(std::string_view{frames}.substr(last + marker.size())));
-                    expect(fatal(waiting.status == "running" && waiting.retry.has_value()));
-                    expect(waiting.worldline == "main" && waiting.revision == "@1");
-                    auto retry = *waiting.retry;
-                    expect(retry.get("job").has_value());
-                    retry["project"] = "app";
-                    retry["cancel"] = true;
-                    const auto stopped = co_await h.mcp(io, call("execute", json::write(retry)));
-                    expect(tool_result(stopped.body).isError && stopped.body.contains(R"("code":"cancelled")")) << stopped.body;
+                    const auto waiting = mcp_data<tools::surface::start_run::output>(tool_result(std::string_view{frames}.substr(last + marker.size())));
+                    expect(fatal(!waiting.conclusion && !waiting.job.empty()));
+                    expect(waiting.revision == "@1");
+                    const auto stopped = co_await h.mcp(io, call("cancel", std::format(R"({{"project":"app","job":"{}"}})", waiting.job)));
+                    const auto stopped_view = mcp_data<tools::surface::cancel::output>(tool_result(stopped.body));
+                    expect(stopped_view.conclusion && stopped_view.conclusion->status == "cancelled") << stopped.body;
                 }
                 blocker->leave();
                 while (!h.queue.idle())
@@ -1453,8 +1457,7 @@ static constexpr auto front_suite = [] {
                           "configurations", "configure"})
             expect(a[0].body.contains(std::format(R"("name":"{}")", name)));
         // Surface tools that are not connected yet, and the interim tools, stay out of the list.
-        for (auto name :
-             {"fork", "symbol", "symbol_inspect", "symbol_relations", "symbol_check", "project_info", "execute", "contributions", "artifact", "source_diff"})
+        for (auto name : {"fork", "symbol", "symbol_inspect", "symbol_relations", "symbol_check", "project_info", "contributions", "source_diff"})
             expect(!a[0].body.contains(std::format(R"("name":"{}")", name))) << name;
         const auto catalog = json::read<json::value>(a[0].body)->to_object()->get("result")->to_object()->get("tools")->to_array().value();
         expect(catalog.size() == 16u);

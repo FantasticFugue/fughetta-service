@@ -570,22 +570,20 @@ void managed_flow(bool kotlin) {
     }
     const auto compared = test::decode<tools::language_query::output>(bytes);
     expect(compared.comparison.has_value() && !compared.comparison->reanalysis.empty());
-    const auto pinned = [&](std::string operation) {
-        return "{\"project\":\"app\",\"operation\":" + json::write(operation) + ",\"configurations\":[\"managed\"],\"version\":" + json::write(edited.version) +
-               "}";
+    const auto running = [&](std::string target) {
+        return test::decode<tools::surface::start_run::output>(
+            agent("run", json::write(json::object{{"project", "app"}, {"configuration", "managed"}, {"target", std::move(target)}})));
     };
-    const auto built = test::decode<tools::results>(agent("execute", pinned("build")));
+    const auto passed = [](const tools::surface::start_run::output& out) { return out.conclusion && out.conclusion->status == "passed"; };
+    const auto built = running("build");
     const auto tester_before = kotlin ? test::slurp(gradle_processes) : std::string{};
-    const auto tested = test::decode<tools::results>(agent("execute", pinned("test")));
-    expect(built.ok && tested.ok && tested.revision == *edited.version && std::filesystem::exists(ran)) << json::write(std::tie(built, tested));
+    const auto tested = running("test");
+    expect(passed(built) && passed(tested) && std::filesystem::exists(ran)) << json::write(std::tie(built, tested));
     if (kotlin) {
         const auto builds = test::slurp(gradle_processes);
         const auto delimiter = builds.find('\n');
         test::require(delimiter != std::string::npos && builds.size() > tester_before.size(), "the JNI test did not evaluate the Gradle build");
-        const auto& result = tested.results.at(0);
-        const auto step = std::ranges::find(result.steps, "test", &tools::step_result::name);
-        test::require(step != result.steps.end(), "Kotlin JNI execution has no test step timing");
-        std::println(std::cerr, "Kotlin managed flow JNI test: step_seconds={:.6f}, worker_seconds={:.6f}", step->seconds, result.seconds);
+        std::println(std::cerr, "Kotlin managed flow JNI test: seconds={:.6f}", tested.conclusion->seconds);
     }
     struct persisted_reuse {
         semantic::unit_id consumer, producer{};
@@ -1770,42 +1768,24 @@ static constexpr auto cases = [] {
                returned.snapshots.front().worldline == "main");
         expect(last_directory() == workspace_directory && test::slurp(workspace_directory / "main.cpp") == prefix + after)
             << "returning to main synchronizes from the slot's actual installed source";
-        auto pinned = [&](std::string operation) {
-            return "{\"project\":\"app\",\"operation\":" + json::write(operation) +
-                   ",\"configurations\":[\"native\"],\"version\":" + json::write(edited.version) + "}";
+        auto running = [&](std::string target) {
+            return test::decode<tools::surface::start_run::output>(
+                agent("run", json::write(json::object{{"project", "app"}, {"configuration", "native"}, {"target", std::move(target)}})));
         };
-        struct build_output {
-            std::vector<builds::exported_file> exports;
-        };
-        struct execution {
-            bool ok;
-            std::string revision;
-            std::vector<build_output> results;
-        };
-        auto built = test::decode<execution>(agent("execute", pinned("build")));
-        expect(built.ok && built.revision == *edited.version);
-        auto tested = test::decode<execution>(agent("execute", pinned("package")));
-        expect(tested.ok && tested.revision == *edited.version) << config::write(tested);
-        test::require(tested.ok && !tested.results.at(0).exports.empty(), "test produced no artifact");
-        auto exported = tested.results.at(0).exports.at(0);
-        expect(exported.executable && exported.delivery_error.empty());
-        auto chunk_args = [&](std::string project, std::uint64_t offset, std::uint64_t length) {
-            return "{\"project\":" + json::write(project) + ",\"digest\":" + json::write(exported.digest) + ",\"offset\":" + std::to_string(offset) +
-                   ",\"length\":" + std::to_string(length) + "}";
-        };
-        agent("artifact", chunk_args("app", 0, 0), true);
-        agent("artifact", chunk_args("app", exported.size + 1, 1024), true);
-        std::string binary;
-        for (std::uint64_t offset = 0;;) {
-            auto chunk = test::decode<tools::artifact::output>(agent("artifact", chunk_args("app", offset, 4096)));
-            test::require(chunk.offset == offset && chunk.total == exported.size, "artifact range differs");
-            auto bytes = tools::lines::unbase64(chunk.data_base64);
-            test::require(chunk.next_offset == offset + bytes.size(), "artifact did not advance");
-            binary += bytes;
-            if (chunk.eof)
-                break;
-            offset = chunk.next_offset;
-        }
+        auto built = running("build");
+        expect(built.conclusion && built.conclusion->status == "passed") << json::write(built);
+        auto tested = running("package");
+        test::require(tested.conclusion && tested.conclusion->status == "passed" && !tested.outputs.empty(), "package produced no artifact");
+        auto exported = tested.outputs.at(0);
+        expect(exported.executable && !tested.error);
+        // An executable is not text, so query hands back a signed download link.
+        auto fetched = test::decode<tools::surface::query::output>(
+            agent("query", json::write(json::object{{"project", "app"}, {"job", tested.job}, {"output", exported.name}})));
+        test::require(fetched.fetched && fetched.fetched->url && !fetched.fetched->text, "query did not return a download link");
+        const auto& url = *fetched.fetched->url;
+        const auto downloaded = test::request(port, http::method::GET, url.substr(url.find("/downloads/")), "", "");
+        test::require(downloaded.status == 200, downloaded.body);
+        const auto& binary = downloaded.body;
         expect(binary.size() == exported.size);
         auto local = tmp.dir / "downloaded-app";
         test::spit(local, binary);

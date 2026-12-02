@@ -257,13 +257,13 @@ auto backlog::enqueue(entry e, runner r) -> std::shared_ptr<ticket> {
     // The same asker's older request for the same project, configuration and operation has not started: this one replaces it.
     for (auto it = jobs_.begin(); it != jobs_.end();) {
         auto j = *it++;
-        if (e.replace_pending && e.operation == "build" && j->what.operation == "build" && e.cacheable && j->what.cacheable && !j->what.fresh && !j->running &&
+        if (e.replace_pending && e.operation == "build" && j->what.operation == "build" && e.cacheable && j->what.cacheable && !j->running &&
             j->what.key != e.key && j->what.project == e.project && j->what.configuration == e.configuration && j->what.operation == e.operation &&
             std::ranges::all_of(j->tickets, [&](auto& t) { return t->replace_pending_ && t->actor_ == e.actor; }))
             finish(j, refused(j->what, "replaced by a newer request for the same configuration"), "replaced");
     }
     auto held = std::make_shared<ticket>(e.actor, e.replace_pending);
-    if (e.cacheable && !e.fresh)
+    if (e.cacheable)
         if (auto hit = std::ranges::find(cache_, e.key, &std::pair<std::string, outcome>::first); hit != cache_.end()) {
             cache_.splice(cache_.begin(), cache_, hit);
             held->reuse_ = "cache";
@@ -277,8 +277,7 @@ auto backlog::enqueue(entry e, runner r) -> std::shared_ptr<ticket> {
             held->done_.store(true, std::memory_order_release);
             return held;
         }
-    if (auto same = std::ranges::find_if(jobs_, [&](auto& j) { return !e.fresh && !j->stop.get_token().stop_requested() && includes(j->what, e); });
-        same != jobs_.end()) {
+    if (auto same = std::ranges::find_if(jobs_, [&](auto& j) { return !j->stop.get_token().stop_requested() && includes(j->what, e); }); same != jobs_.end()) {
         held->reuse_ = "shared";
         held->job_ = (*same)->id;
         held->progress_ = (*same)->progress;
@@ -293,13 +292,12 @@ auto backlog::enqueue(entry e, runner r) -> std::shared_ptr<ticket> {
     held->job_ = j->id;
     held->progress_ = j->progress;
     j->tickets.push_back(held);
-    if (!j->what.fresh)
-        for (const auto& previous : jobs_)
-            if (!previous->stop.get_token().stop_requested() && overlaps(previous->what, j->what)) {
-                auto dependency = std::make_shared<ticket>(j->what.actor, false);
-                previous->tickets.push_back(dependency);
-                j->predecessors.push_back(std::move(dependency));
-            }
+    for (const auto& previous : jobs_)
+        if (!previous->stop.get_token().stop_requested() && overlaps(previous->what, j->what)) {
+            auto dependency = std::make_shared<ticket>(j->what.actor, false);
+            previous->tickets.push_back(dependency);
+            j->predecessors.push_back(std::move(dependency));
+        }
     // A new asker comes before those who have had turns.
     if (!std::ranges::contains(turns_, j->what.actor))
         turns_.push_front(j->what.actor);

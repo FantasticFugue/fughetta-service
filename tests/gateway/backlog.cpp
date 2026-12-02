@@ -194,7 +194,7 @@ static constexpr auto cases = [] {
         expect(h.ran == std::vector<std::string>{"a", "b"});
     };
 
-    "equal jobs run once, and a finished build answers again unless asked fresh"_test = [] {
+    "equal jobs run once, and a finished build answers again"_test = [] {
         harness h{4};
         auto exercise = [&](ctx& io) -> coroutine::task<> {
             auto first = co_await h.queue.submit(0, harness::entry("same", "x"), h.job(io, "first"));
@@ -209,13 +209,9 @@ static constexpr auto cases = [] {
             const auto& timing = harness::built(cached).timings;
             expect(timing.sync_seconds == 0 && timing.queue_seconds == 0 && timing.worker_seconds == 0);
             expect(timing.preparation_seconds == 0 && timing.execution_seconds == 0);
-            auto fresh = harness::entry("same", "z");
-            fresh.fresh = true;
-            auto again = co_await h.queue.submit(0, fresh, h.job(io, "fresh"));
-            expect(co_await harness::done(io, again) && harness::built(again).configuration == "fresh");
         };
         h.run(std::move(exercise));
-        expect(h.ran == std::vector<std::string>{"first", "fresh"});
+        expect(h.ran == std::vector<std::string>{"first"});
     };
 
     "an analysis graph shares covered demand and survives its original caller leaving"_test = [] {
@@ -421,37 +417,6 @@ static constexpr auto cases = [] {
         };
         h.run(std::move(exercise));
     };
-    "a fresh build does not join an in-flight equal build"_test = [] {
-        harness h{1};
-        auto exercise = [&](ctx& io) -> coroutine::task<> {
-            auto regular = co_await h.queue.submit(0, harness::entry("same", "x"), h.job(io, "regular"));
-            auto entry = harness::entry("same", "y");
-            entry.fresh = true;
-            auto fresh = co_await h.queue.submit(0, entry, h.job(io, "fresh"));
-            expect(regular->job() != fresh->job());
-            expect(co_await harness::done(io, regular) && co_await harness::done(io, fresh));
-            expect(harness::built(fresh).configuration == "fresh");
-        };
-        h.run(std::move(exercise));
-        expect(h.ran == std::vector<std::string>{"regular", "fresh"});
-    };
-
-    "a queued fresh build survives a newer build from the same caller"_test = [] {
-        harness h{1};
-        auto exercise = [&](ctx& io) -> coroutine::task<> {
-            auto busy = co_await h.queue.submit(0, harness::entry("busy", "other", "Other"), h.job(io, "busy", 80ms));
-            auto entry = harness::entry("fresh", "x");
-            entry.fresh = true;
-            auto fresh = co_await h.queue.submit(0, entry, h.job(io, "fresh"));
-            auto newer = co_await h.queue.submit(0, harness::entry("newer", "x"), h.job(io, "newer"));
-            expect(!fresh->done());
-            expect(co_await harness::done(io, busy) && co_await harness::done(io, fresh) && co_await harness::done(io, newer));
-            expect(harness::built(fresh).ok && harness::built(newer).ok);
-        };
-        h.run(std::move(exercise));
-        expect(h.ran == std::vector<std::string>{"busy", "fresh", "newer"});
-    };
-
     "a job no worker can take now waits for one"_test = [] {
         harness h{4};
         int tries = 0;
