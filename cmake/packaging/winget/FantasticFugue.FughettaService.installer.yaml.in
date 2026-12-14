@@ -1,0 +1,19 @@
+
+PackageIdentifier: FantasticFugue.FughettaService
+PackageVersion: @VERSION@
+Platform:
+  - Windows.Desktop
+MinimumOSVersion: 10.0.17763.0
+InstallerType: msi
+Scope: machine
+UpgradeBehavior: install
+Installers:
+  - Architecture: x64
+    InstallerUrl: @URL@
+    InstallerSha256: @SHA256_UPPER@
+    AppsAndFeaturesEntries:
+      - DisplayName: Fughetta Service
+        Publisher: FantasticFugue
+        UpgradeCode: '{F48A1B5C-5779-4778-8621-53535EA18F5A}'
+ManifestType: installer
+ManifestVersion: 1.6.0

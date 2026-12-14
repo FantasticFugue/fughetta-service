@@ -1,0 +1,10 @@
+BasedOnStyle: LLVM
+BreakBeforeBraces: Attach
+IndentWidth: 4
+AccessModifierOffset: -4
+NamespaceIndentation: None
+PointerAlignment: Left
+ColumnLimit: 160
+SortIncludes: Never
+FixNamespaceComments: false
+RemoveBracesLLVM: true

@@ -1,0 +1,15 @@
+
+[workers]
+background = 2
+max = 4
+
+[[rules]]
+compile_commands = ["build/debug"]
+
+[[rules]]
+patterns = ["build/**"]
+background_index = false
+
+[[rules]]
+patterns = ["tests/invalid/**"]
+background_index = false

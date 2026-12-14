@@ -1,0 +1,68 @@
+module;
+#include <tree_sitter/api.h>
+export module treesitter;
+
+export using ::TSFieldId;
+export using ::TSInput;
+export using ::TSInputEncodingUTF8;
+export using ::TSInputEdit;
+export using ::TSPoint;
+export using ::TSLanguage;
+export using ::TSNode;
+export using ::TSParser;
+export using ::TSSymbol;
+export using ::TSTree;
+export using ::TSTreeCursor;
+export using ::ts_node_child;
+export using ::ts_language_field_id_for_name;
+export using ::ts_language_symbol_for_name;
+export using ::ts_node_child_by_field_id;
+export using ::ts_node_child_count;
+export using ::ts_node_descendant_for_byte_range;
+export using ::ts_node_end_byte;
+export using ::ts_node_has_error;
+export using ::ts_node_is_error;
+export using ::ts_node_is_extra;
+export using ::ts_node_is_missing;
+export using ::ts_node_is_null;
+export using ::ts_node_language;
+export using ::ts_node_named_descendant_for_byte_range;
+export using ::ts_node_named_child;
+export using ::ts_node_named_child_count;
+export using ::ts_node_parent;
+export using ::ts_node_prev_named_sibling;
+export using ::ts_node_start_byte;
+export using ::ts_node_start_point;
+export using ::ts_node_symbol;
+export using ::ts_node_type;
+export using ::ts_parser_delete;
+export using ::ts_parser_new;
+export using ::ts_parser_parse;
+export using ::ts_parser_set_language;
+export using ::ts_tree_cursor_current_field_id;
+export using ::ts_tree_cursor_current_node;
+export using ::ts_tree_cursor_delete;
+export using ::ts_tree_cursor_goto_first_child;
+export using ::ts_tree_cursor_goto_next_sibling;
+export using ::ts_tree_cursor_goto_parent;
+export using ::ts_tree_cursor_new;
+export using ::ts_tree_delete;
+export using ::ts_tree_copy;
+export using ::ts_tree_edit;
+export using ::ts_tree_get_changed_ranges;
+export using ::ts_tree_root_node;
+
+export extern "C" {
+    const TSLanguage* tree_sitter_cpp(void);
+    const TSLanguage* tree_sitter_rust(void);
+    const TSLanguage* tree_sitter_python(void);
+    const TSLanguage* tree_sitter_javascript(void);
+    const TSLanguage* tree_sitter_typescript(void);
+    const TSLanguage* tree_sitter_tsx(void);
+    const TSLanguage* tree_sitter_kotlin(void);
+    const TSLanguage* tree_sitter_java(void);
+    const TSLanguage* tree_sitter_c_sharp(void);
+    const TSLanguage* tree_sitter_scala(void);
+    const TSLanguage* tree_sitter_fsharp(void);
+    const TSLanguage* tree_sitter_fsharp_signature(void);
+}

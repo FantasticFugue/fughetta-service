@@ -1,0 +1,837 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (e.g. v0.1.0)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      release_url: ${{ steps.meta.outputs.release_url }}
+    steps:
+      - name: Resolve release version
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG:-$GITHUB_REF_NAME}"
+          if [[ ! "$tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "error: tag '$tag' must match vX.Y.Z" >&2
+            exit 1
+          fi
+          version="${BASH_REMATCH[1]}"
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "release_url=https://github.com/$GITHUB_REPOSITORY/releases/download/$tag"
+          } >> "$GITHUB_OUTPUT"
+
+  build-linux:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            runner: ubuntu-24.04
+            cmake_arch: x86_64
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+            cmake_arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      CMAKE_ARCH: ${{ matrix.cmake_arch }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.x'
+
+      - name: Load build settings
+        id: settings
+        uses: ./.github/actions/build-settings
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: ${{ fromJSON(steps.settings.outputs.settings).toolchain.dotnet }}
+      - uses: actions/setup-java@v5
+        id: java
+        with:
+          distribution: ${{ fromJSON(steps.settings.outputs.settings).toolchain.java.distribution }}
+          java-version: ${{ fromJSON(steps.settings.outputs.settings).toolchain.java.version }}
+      - uses: gradle/actions/setup-gradle@v5
+        id: gradle
+        with:
+          gradle-version: ${{ fromJSON(steps.settings.outputs.settings).toolchain.gradle }}
+
+      - name: Set paths
+        run: |
+          set -euo pipefail
+          cache="$RUNNER_TEMP/fughetta-ci"
+          mkdir -p "$cache/vcpkg/downloads" "$cache/vcpkg/archives"
+          {
+            echo "RELEASE_DIR=$RUNNER_TEMP/fughetta-build-release"
+            echo "PACKAGE_DIR=$RUNNER_TEMP/fughetta-build-release/packages"
+            echo "CI_IMAGE_VERSION=${ImageVersion:-$RUNNER_OS}"
+            echo "CI_TOOLCHAIN_CACHE=$cache/toolchain"
+            echo "CI_VCPKG_CACHE=$cache/vcpkg"
+            echo "VCPKG_DOWNLOADS=$cache/vcpkg/downloads"
+            echo "VCPKG_BINARY_SOURCES=clear;files,$cache/vcpkg/archives,readwrite"
+            echo "NUGET_PACKAGES=$cache/nuget"
+            echo "GRADLE_USER_HOME=$cache/gradle"
+          } >> "$GITHUB_ENV"
+
+      - name: Restore toolchain downloads
+        id: tools-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.CI_TOOLCHAIN_CACHE }}
+          key: native-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ fromJSON(steps.settings.outputs.settings).toolchain.cmake }}-${{ fromJSON(steps.settings.outputs.settings).toolchain.llvm }}
+
+      - name: Install build tools
+        env:
+          CMAKE_VERSION: ${{ fromJSON(steps.settings.outputs.settings).toolchain.cmake }}
+          FETCH_RETRIES: ${{ fromJSON(steps.settings.outputs.settings).download_retries }}
+        run: |
+          set -euo pipefail
+          archive="$CI_TOOLCHAIN_CACHE/cmake-$CMAKE_VERSION-linux-$CMAKE_ARCH.tar.gz"
+          mkdir -p "$(dirname "$archive")"
+          if [[ ! -f "$archive" ]]; then
+            curl -fsSL --retry "$FETCH_RETRIES" -o "$archive" \
+              "https://github.com/Kitware/CMake/releases/download/v$CMAKE_VERSION/cmake-$CMAKE_VERSION-linux-$CMAKE_ARCH.tar.gz"
+          fi
+          tar -xzf "$archive" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/cmake-$CMAKE_VERSION-linux-$CMAKE_ARCH/bin" >> "$GITHUB_PATH"
+          sudo apt-get update
+          sudo apt-get install -y autoconf autoconf-archive automake libtool ninja-build patchelf
+
+      - name: Fetch clang
+        env:
+          LLVM_VERSION: ${{ fromJSON(steps.settings.outputs.settings).toolchain.llvm }}
+          FETCH_RETRIES: ${{ fromJSON(steps.settings.outputs.settings).download_retries }}
+        run: |
+          set -euo pipefail
+          major="${LLVM_VERSION%%.*}"
+          . /etc/os-release
+          curl -fsSL --retry "$FETCH_RETRIES" https://apt.llvm.org/llvm-snapshot.gpg.key |
+            sudo gpg --dearmor --yes -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/$VERSION_CODENAME/ llvm-toolchain-$VERSION_CODENAME-$major main" |
+            sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update
+          sudo apt-get install -y "clang-$major" "clang-tools-$major" "lld-$major" "llvm-$major" "llvm-$major-dev" \
+            "libc++-$major-dev" "libc++abi-$major-dev" "libclang-rt-$major-dev"
+          driver=$(readlink -f "$(command -v "clang-$major")")
+          root=$(dirname "$(dirname "$driver")")
+          echo "CLANG_ROOT=$root" >> "$GITHUB_ENV"
+          echo "CLANG_ID=apt-$("$root/bin/clang" -dumpversion)" >> "$GITHUB_ENV"
+
+      - name: Save toolchain downloads
+        if: steps.tools-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.CI_TOOLCHAIN_CACHE }}
+          key: ${{ steps.tools-cache.outputs.cache-primary-key }}
+
+      - name: Restore vcpkg downloads and binary packages
+        id: vcpkg-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.CI_VCPKG_CACHE }}
+          key: vcpkg-packages-${{ runner.os }}-${{ runner.arch }}-${{ env.CLANG_ID }}-${{ env.CI_IMAGE_VERSION }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/toolchain.cmake') }}
+          restore-keys: vcpkg-packages-${{ runner.os }}-${{ runner.arch }}-${{ env.CLANG_ID }}-
+
+      - name: Install vcpkg
+        env:
+          VCPKG_REVISION: ${{ steps.settings.outputs.vcpkg_revision }}
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/vcpkg"
+          git init -q "$root"
+          git -C "$root" fetch -q --no-tags https://github.com/microsoft/vcpkg.git "$VCPKG_REVISION"
+          git -C "$root" checkout -q FETCH_HEAD
+          "$root/bootstrap-vcpkg.sh" -disableMetrics
+          echo "VCPKG_ROOT=$root" >> "$GITHUB_ENV"
+
+      - name: Restore NuGet packages
+        id: nuget-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.NUGET_PACKAGES }}
+          key: nuget-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/language/managed/clr/**/*.fsproj', 'src/language/managed/clr/**/*.csproj', 'src/language/managed/clr/Directory.Build.props') }}
+          restore-keys: nuget-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Configure (release)
+        env:
+          CONFIGURE_ARGS: ${{ steps.settings.outputs.package_configure }}
+        run: |
+          set -euo pipefail
+          read -r -a arguments <<< "$CONFIGURE_ARGS"
+          cmake --preset "${{ steps.settings.outputs.package_preset }}" -B "$RELEASE_DIR" "${arguments[@]}" \
+            -DFUGHETTA_GRADLE_USER_HOME="$GRADLE_USER_HOME"
+
+      - name: Save vcpkg cache
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.CI_VCPKG_CACHE }}
+          key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
+
+      - name: Build service
+        env:
+          BUILD_JOBS: ${{ fromJSON(steps.settings.outputs.settings).compile_jobs }}
+          BUILD_ATTEMPTS: ${{ fromJSON(steps.settings.outputs.settings).build_attempts }}
+          RATE_LIMIT_WAIT: ${{ fromJSON(steps.settings.outputs.settings).rate_limit_wait_seconds }}
+        uses: ./.github/actions/build-stage
+        with:
+          directory: ${{ env.RELEASE_DIR }}
+          stage: release-service
+          targets: fughetta-service
+
+      - name: Build compilers
+        env:
+          BUILD_JOBS: ${{ fromJSON(steps.settings.outputs.settings).compile_jobs }}
+          BUILD_ATTEMPTS: ${{ fromJSON(steps.settings.outputs.settings).build_attempts }}
+          RATE_LIMIT_WAIT: ${{ fromJSON(steps.settings.outputs.settings).rate_limit_wait_seconds }}
+        uses: ./.github/actions/build-stage
+        with:
+          directory: ${{ env.RELEASE_DIR }}
+          stage: release-compilers
+          targets: clr-compilers jvm-compilers
+
+      - name: Save NuGet packages
+        if: ${{ !cancelled() && steps.nuget-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.NUGET_PACKAGES }}
+          key: ${{ steps.nuget-cache.outputs.cache-primary-key }}
+
+      - name: Package .deb
+        env:
+          BUILD_DIR: ${{ env.RELEASE_DIR }}
+          PACKAGE_OUTPUT: ${{ env.PACKAGE_DIR }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          cmake "-DBUILD_DIR=$BUILD_DIR" "-DOUTPUT_DIR=$PACKAGE_OUTPUT" \
+            "-DVERSION=$VERSION" -P cmake/packaging/package.cmake
+
+      - name: Upload Linux packages
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.platform }}
+          path: ${{ env.PACKAGE_DIR }}
+          if-no-files-found: error
+
+  build-macos:
+    needs: prepare
+    runs-on: macos-15
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    env:
+      PLATFORM: macos-arm64
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.x'
+
+      - name: Load build settings
+        id: settings
+        uses: ./.github/actions/build-settings
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: ${{ fromJSON(steps.settings.outputs.settings).toolchain.dotnet }}
+      - uses: actions/setup-java@v5
+        id: java
+        with:
+          distribution: ${{ fromJSON(steps.settings.outputs.settings).toolchain.java.distribution }}
+          java-version: ${{ fromJSON(steps.settings.outputs.settings).toolchain.java.version }}
+      - uses: gradle/actions/setup-gradle@v5
+        id: gradle
+        with:
+          gradle-version: ${{ fromJSON(steps.settings.outputs.settings).toolchain.gradle }}
+
+      - name: Set paths
+        run: |
+          set -euo pipefail
+          cache="$RUNNER_TEMP/fughetta-ci"
+          mkdir -p "$cache/vcpkg/downloads" "$cache/vcpkg/archives"
+          {
+            echo "RELEASE_DIR=$RUNNER_TEMP/fughetta-build-release"
+            echo "PACKAGE_DIR=$RUNNER_TEMP/fughetta-build-release/packages"
+            echo "CI_IMAGE_VERSION=${ImageVersion:-$RUNNER_OS}"
+            echo "CI_TOOLCHAIN_CACHE=$cache/toolchain"
+            echo "CI_VCPKG_CACHE=$cache/vcpkg"
+            echo "VCPKG_DOWNLOADS=$cache/vcpkg/downloads"
+            echo "VCPKG_BINARY_SOURCES=clear;files,$cache/vcpkg/archives,readwrite"
+            echo "NUGET_PACKAGES=$cache/nuget"
+            echo "GRADLE_USER_HOME=$cache/gradle"
+          } >> "$GITHUB_ENV"
+
+      - name: Restore toolchain downloads
+        id: tools-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.CI_TOOLCHAIN_CACHE }}
+          key: native-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ fromJSON(steps.settings.outputs.settings).toolchain.cmake }}-${{ fromJSON(steps.settings.outputs.settings).toolchain.llvm }}
+
+      - name: Install build tools
+        env:
+          CMAKE_VERSION: ${{ fromJSON(steps.settings.outputs.settings).toolchain.cmake }}
+          FETCH_RETRIES: ${{ fromJSON(steps.settings.outputs.settings).download_retries }}
+        run: |
+          set -euo pipefail
+          archive="$CI_TOOLCHAIN_CACHE/cmake-$CMAKE_VERSION-macos-universal.tar.gz"
+          mkdir -p "$(dirname "$archive")"
+          if [[ ! -f "$archive" ]]; then
+            curl -fsSL --retry "$FETCH_RETRIES" -o "$archive" \
+              "https://github.com/Kitware/CMake/releases/download/v$CMAKE_VERSION/cmake-$CMAKE_VERSION-macos-universal.tar.gz"
+          fi
+          tar -xzf "$archive" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/cmake-$CMAKE_VERSION-macos-universal/CMake.app/Contents/bin" >> "$GITHUB_PATH"
+          brew install autoconf autoconf-archive automake coreutils libtool
+
+      - name: Fetch clang
+        env:
+          LLVM_VERSION: ${{ fromJSON(steps.settings.outputs.settings).toolchain.llvm }}
+          FETCH_RETRIES: ${{ fromJSON(steps.settings.outputs.settings).download_retries }}
+        run: |
+          set -euo pipefail
+          name="LLVM-$LLVM_VERSION-macOS-ARM64"
+          root="$RUNNER_TEMP/$name"
+          echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
+          archive="$CI_TOOLCHAIN_CACHE/$name.tar.xz"
+          if [[ ! -f "$archive" ]]; then
+            curl -fsSL --retry "$FETCH_RETRIES" -o "$archive" \
+              "https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_VERSION/$name.tar.xz"
+          fi
+          tar -xf "$archive" -C "$RUNNER_TEMP"
+          runtime=$(find "$root" -name libc++.dylib | sed -n '1p')
+          runtime_dir=$(dirname "${runtime:?LLVM archive lacks libc++.dylib}")
+          libcxx="$runtime_dir/libc++.dylib"
+          abi="$runtime_dir/libc++abi.dylib"
+          libcxx_id=$(otool -D "$libcxx" | sed -n '2p')
+          abi_id=$(otool -D "$abi" | sed -n '2p')
+          libcxx_name=${libcxx_id##*/}
+          abi_name=${abi_id##*/}
+          xcrun install_name_tool -id "@rpath/$libcxx_name" "$libcxx"
+          xcrun install_name_tool -id "@rpath/$abi_name" "$abi"
+          linked_abi=$(otool -L "$libcxx" | awk '$1 ~ /\/libc\+\+abi(\.[0-9]+)*\.dylib$/ { print $1; exit }')
+          if [[ -n "$linked_abi" && "$linked_abi" != "@rpath/$abi_name" ]]; then
+            xcrun install_name_tool -change "$linked_abi" "@rpath/$abi_name" "$libcxx"
+          fi
+          for library in "$libcxx" "$abi"; do
+            unwinder=$(otool -L "$library" | awk '$1 ~ /\/libunwind(\.[0-9]+)*\.dylib$/ { print $1; exit }')
+            if [[ -n "$unwinder" ]]; then
+              xcrun install_name_tool -change "$unwinder" /usr/lib/libSystem.B.dylib "$library"
+            fi
+            codesign --force --sign - "$library"
+          done
+          echo "CLANG_RUNTIME_DIR=$runtime_dir" >> "$GITHUB_ENV"
+          echo "LDFLAGS=${LDFLAGS:+$LDFLAGS }-L\"$runtime_dir\" -Wl,-rpath,\"$runtime_dir\" -lc++abi" >> "$GITHUB_ENV"
+          echo "CLANG_ROOT=$root" >> "$GITHUB_ENV"
+          echo "CLANG_ID=llvm-$LLVM_VERSION-sdk-$(xcrun --sdk macosx --show-sdk-version)" >> "$GITHUB_ENV"
+
+      - name: Save toolchain downloads
+        if: steps.tools-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.CI_TOOLCHAIN_CACHE }}
+          key: ${{ steps.tools-cache.outputs.cache-primary-key }}
+
+      - name: Restore vcpkg downloads and binary packages
+        id: vcpkg-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.CI_VCPKG_CACHE }}
+          key: vcpkg-packages-${{ runner.os }}-${{ runner.arch }}-${{ env.CLANG_ID }}-${{ env.CI_IMAGE_VERSION }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/toolchain.cmake') }}
+          restore-keys: vcpkg-packages-${{ runner.os }}-${{ runner.arch }}-${{ env.CLANG_ID }}-
+
+      - name: Install vcpkg
+        env:
+          VCPKG_REVISION: ${{ steps.settings.outputs.vcpkg_revision }}
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/vcpkg"
+          git init -q "$root"
+          git -C "$root" fetch -q --no-tags https://github.com/microsoft/vcpkg.git "$VCPKG_REVISION"
+          git -C "$root" checkout -q FETCH_HEAD
+          "$root/bootstrap-vcpkg.sh" -disableMetrics
+          echo "VCPKG_ROOT=$root" >> "$GITHUB_ENV"
+
+      - name: Restore NuGet packages
+        id: nuget-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.NUGET_PACKAGES }}
+          key: nuget-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/language/managed/clr/**/*.fsproj', 'src/language/managed/clr/**/*.csproj', 'src/language/managed/clr/Directory.Build.props') }}
+          restore-keys: nuget-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Configure (release)
+        env:
+          CONFIGURE_ARGS: ${{ steps.settings.outputs.package_configure }}
+        run: |
+          set -euo pipefail
+          read -r -a arguments <<< "$CONFIGURE_ARGS"
+          arguments+=("-DCMAKE_EXE_LINKER_FLAGS=$LDFLAGS")
+          cmake --preset "${{ steps.settings.outputs.package_preset }}" -B "$RELEASE_DIR" "${arguments[@]}" \
+            -DFUGHETTA_GRADLE_USER_HOME="$GRADLE_USER_HOME"
+
+      - name: Save vcpkg cache
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.CI_VCPKG_CACHE }}
+          key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
+
+      - name: Build service
+        env:
+          BUILD_JOBS: ${{ fromJSON(steps.settings.outputs.settings).compile_jobs }}
+          BUILD_ATTEMPTS: ${{ fromJSON(steps.settings.outputs.settings).build_attempts }}
+          RATE_LIMIT_WAIT: ${{ fromJSON(steps.settings.outputs.settings).rate_limit_wait_seconds }}
+        uses: ./.github/actions/build-stage
+        with:
+          directory: ${{ env.RELEASE_DIR }}
+          stage: release-service
+          targets: fughetta-service
+
+      - name: Build compilers
+        env:
+          BUILD_JOBS: ${{ fromJSON(steps.settings.outputs.settings).compile_jobs }}
+          BUILD_ATTEMPTS: ${{ fromJSON(steps.settings.outputs.settings).build_attempts }}
+          RATE_LIMIT_WAIT: ${{ fromJSON(steps.settings.outputs.settings).rate_limit_wait_seconds }}
+        uses: ./.github/actions/build-stage
+        with:
+          directory: ${{ env.RELEASE_DIR }}
+          stage: release-compilers
+          targets: clr-compilers jvm-compilers
+
+      - name: Save NuGet packages
+        if: ${{ !cancelled() && steps.nuget-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.NUGET_PACKAGES }}
+          key: ${{ steps.nuget-cache.outputs.cache-primary-key }}
+
+      - name: Package .dmg, .tar.gz, and Homebrew formula
+        env:
+          BUILD_DIR: ${{ env.RELEASE_DIR }}
+          PACKAGE_OUTPUT: ${{ env.PACKAGE_DIR }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_URL: ${{ needs.prepare.outputs.release_url }}
+        run: |
+          cmake "-DBUILD_DIR=$BUILD_DIR" "-DOUTPUT_DIR=$PACKAGE_OUTPUT" \
+            "-DVERSION=$VERSION" "-DRELEASE_URL=$RELEASE_URL" \
+            -P cmake/packaging/package.cmake
+
+      - name: Upload macOS packages
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-macos-arm64
+          path: ${{ env.PACKAGE_DIR }}
+          if-no-files-found: error
+
+  build-windows:
+    needs: prepare
+    runs-on: windows-2025
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    env:
+      PLATFORM: windows-x64
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.x'
+
+      - name: Load build settings
+        id: settings
+        uses: ./.github/actions/build-settings
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: ${{ fromJSON(steps.settings.outputs.settings).toolchain.dotnet }}
+      - uses: actions/setup-java@v5
+        id: java
+        with:
+          distribution: ${{ fromJSON(steps.settings.outputs.settings).toolchain.java.distribution }}
+          java-version: ${{ fromJSON(steps.settings.outputs.settings).toolchain.java.version }}
+      - uses: gradle/actions/setup-gradle@v5
+        id: gradle
+        with:
+          gradle-version: ${{ fromJSON(steps.settings.outputs.settings).toolchain.gradle }}
+
+      - name: Set paths
+        run: |
+          set -euo pipefail
+          root=$(cygpath -m "$RUNNER_TEMP")
+          cache="$root/fughetta-ci"
+          mkdir -p "$cache/vcpkg/downloads" "$cache/vcpkg/archives"
+          {
+            echo "RELEASE_DIR=$root/fughetta-build-release"
+            echo "PACKAGE_DIR=$root/fughetta-build-release/packages"
+            echo "CI_IMAGE_VERSION=${ImageVersion:-$RUNNER_OS}"
+            echo "CI_TOOLCHAIN_CACHE=$cache/toolchain"
+            echo "CI_VCPKG_CACHE=$cache/vcpkg"
+            echo "VCPKG_DOWNLOADS=$cache/vcpkg/downloads"
+            echo "VCPKG_BINARY_SOURCES=clear;files,$cache/vcpkg/archives,readwrite"
+            echo "NUGET_PACKAGES=$cache/nuget"
+            echo "GRADLE_USER_HOME=$cache/gradle"
+          } >> "$GITHUB_ENV"
+
+      - name: Restore toolchain downloads
+        id: tools-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.CI_TOOLCHAIN_CACHE }}
+          key: native-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ fromJSON(steps.settings.outputs.settings).toolchain.cmake }}-${{ fromJSON(steps.settings.outputs.settings).toolchain.llvm }}
+
+      - name: Install build tools
+        env:
+          CMAKE_VERSION: ${{ fromJSON(steps.settings.outputs.settings).toolchain.cmake }}
+          FETCH_RETRIES: ${{ fromJSON(steps.settings.outputs.settings).download_retries }}
+        run: |
+          set -euo pipefail
+          archive="$CI_TOOLCHAIN_CACHE/cmake-$CMAKE_VERSION-windows-x86_64.zip"
+          mkdir -p "$(dirname "$archive")"
+          if [[ ! -f "$archive" ]]; then
+            curl -fsSL --retry "$FETCH_RETRIES" -o "$archive" \
+              "https://github.com/Kitware/CMake/releases/download/v$CMAKE_VERSION/cmake-$CMAKE_VERSION-windows-x86_64.zip"
+          fi
+          7z x -y -o"$RUNNER_TEMP" "$archive" >/dev/null
+          echo "$(cygpath -w "$RUNNER_TEMP/cmake-$CMAKE_VERSION-windows-x86_64/bin")" >> "$GITHUB_PATH"
+
+      - name: Fetch clang
+        env:
+          LLVM_VERSION: ${{ fromJSON(steps.settings.outputs.settings).toolchain.llvm }}
+          FETCH_RETRIES: ${{ fromJSON(steps.settings.outputs.settings).download_retries }}
+        run: |
+          set -euo pipefail
+          name="clang+llvm-$LLVM_VERSION-x86_64-pc-windows-msvc"
+          temporary="$(cygpath -u "$RUNNER_TEMP")"
+          archive_dir="$(cygpath -u "$CI_TOOLCHAIN_CACHE")"
+          root="$(cygpath -m "$temporary/$name")"
+          archive="$archive_dir/$name.tar.xz"
+          if [[ ! -f "$archive" ]]; then
+            curl -fsSL --retry "$FETCH_RETRIES" -o "$archive" \
+              "https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_VERSION/$name.tar.xz"
+          fi
+          tar -xf "$archive" -C "$temporary"
+          echo "CLANG_ROOT=$root" >> "$GITHUB_ENV"
+          echo "CLANG_ID=llvm-$LLVM_VERSION" >> "$GITHUB_ENV"
+
+      - name: Save toolchain downloads
+        if: steps.tools-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.CI_TOOLCHAIN_CACHE }}
+          key: ${{ steps.tools-cache.outputs.cache-primary-key }}
+
+      - name: Restore vcpkg downloads and binary packages
+        id: vcpkg-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.CI_VCPKG_CACHE }}
+          key: vcpkg-packages-${{ runner.os }}-${{ runner.arch }}-${{ env.CLANG_ID }}-${{ env.CI_IMAGE_VERSION }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/toolchain.cmake') }}
+          restore-keys: vcpkg-packages-${{ runner.os }}-${{ runner.arch }}-${{ env.CLANG_ID }}-
+
+      - name: Install vcpkg
+        env:
+          VCPKG_REVISION: ${{ steps.settings.outputs.vcpkg_revision }}
+        run: |
+          set -euo pipefail
+          root="$(cygpath -m "$RUNNER_TEMP/vcpkg")"
+          git init -q "$root"
+          git -C "$root" fetch -q --no-tags https://github.com/microsoft/vcpkg.git "$VCPKG_REVISION"
+          git -C "$root" checkout -q FETCH_HEAD
+          cmd //c "$(cygpath -w "$root/bootstrap-vcpkg.bat")" -disableMetrics
+          echo "VCPKG_ROOT=$root" >> "$GITHUB_ENV"
+
+      - name: Restore NuGet packages
+        id: nuget-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.NUGET_PACKAGES }}
+          key: nuget-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/language/managed/clr/**/*.fsproj', 'src/language/managed/clr/**/*.csproj', 'src/language/managed/clr/Directory.Build.props') }}
+          restore-keys: nuget-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Configure (release)
+        env:
+          CONFIGURE_ARGS: ${{ steps.settings.outputs.package_configure }}
+        run: |
+          set -euo pipefail
+          read -r -a arguments <<< "$CONFIGURE_ARGS"
+          cmake --preset "${{ steps.settings.outputs.package_preset }}" -B "$RELEASE_DIR" "${arguments[@]}" \
+            -DFUGHETTA_GRADLE_USER_HOME="$GRADLE_USER_HOME"
+
+      - name: Save vcpkg cache
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.CI_VCPKG_CACHE }}
+          key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
+
+      - name: Build service
+        env:
+          BUILD_JOBS: ${{ fromJSON(steps.settings.outputs.settings).compile_jobs }}
+          BUILD_ATTEMPTS: ${{ fromJSON(steps.settings.outputs.settings).build_attempts }}
+          RATE_LIMIT_WAIT: ${{ fromJSON(steps.settings.outputs.settings).rate_limit_wait_seconds }}
+        uses: ./.github/actions/build-stage
+        with:
+          directory: ${{ env.RELEASE_DIR }}
+          stage: release-service
+          targets: fughetta-service
+
+      - name: Build compilers
+        env:
+          BUILD_JOBS: ${{ fromJSON(steps.settings.outputs.settings).compile_jobs }}
+          BUILD_ATTEMPTS: ${{ fromJSON(steps.settings.outputs.settings).build_attempts }}
+          RATE_LIMIT_WAIT: ${{ fromJSON(steps.settings.outputs.settings).rate_limit_wait_seconds }}
+        uses: ./.github/actions/build-stage
+        with:
+          directory: ${{ env.RELEASE_DIR }}
+          stage: release-compilers
+          targets: clr-compilers jvm-compilers
+
+      - name: Save NuGet packages
+        if: ${{ !cancelled() && steps.nuget-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.NUGET_PACKAGES }}
+          key: ${{ steps.nuget-cache.outputs.cache-primary-key }}
+
+      - name: Package .msi and WinGet manifests
+        env:
+          BUILD_DIR: ${{ env.RELEASE_DIR }}
+          PACKAGE_OUTPUT: ${{ env.PACKAGE_DIR }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_URL: ${{ needs.prepare.outputs.release_url }}
+        run: |
+          cmake "-DBUILD_DIR=$BUILD_DIR" "-DOUTPUT_DIR=$PACKAGE_OUTPUT" \
+            "-DVERSION=$VERSION" "-DRELEASE_URL=$RELEASE_URL" \
+            -P cmake/packaging/package.cmake
+
+      - name: Upload Windows packages
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-windows-x64
+          path: ${{ env.PACKAGE_DIR }}
+          if-no-files-found: error
+
+  publish-release:
+    needs: [prepare, build-linux, build-macos, build-windows]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+
+      - name: Collect release assets and checksums
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          cp artifacts/release-linux-x64/*.deb release-assets/
+          cp artifacts/release-linux-arm64/*.deb release-assets/
+          cp artifacts/release-macos-arm64/*.dmg release-assets/
+          cp artifacts/release-macos-arm64/*.tar.gz release-assets/
+          cp artifacts/release-macos-arm64/fughetta-service.rb release-assets/
+          cp artifacts/release-windows-x64/*.msi release-assets/
+          cp artifacts/release-windows-x64/winget/*.yaml release-assets/
+          (cd release-assets && sha256sum * > SHA256SUMS.txt)
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "Fughetta Service $TAG" \
+              --generate-notes
+          fi
+
+  publish-apt:
+    needs: [prepare, publish-release]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Download Debian packages
+        uses: actions/download-artifact@v8
+        with:
+          pattern: release-linux-*
+          path: ${{ runner.temp }}/debs
+
+      - name: Install APT repository tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dpkg-dev apt-utils
+
+      - name: Update APT repository on gh-pages
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+          DEBS_DIR: ${{ runner.temp }}/debs
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if git ls-remote --exit-code --heads origin gh-pages >/dev/null 2>&1; then
+            git fetch origin gh-pages --depth=1
+            git checkout -B gh-pages FETCH_HEAD
+          else
+            git checkout --orphan gh-pages
+            git rm -rf . >/dev/null 2>&1 || true
+          fi
+
+          mkdir -p pool/main/f/fughetta-service \
+            dists/stable/main/binary-amd64 \
+            dists/stable/main/binary-arm64
+
+          cp "$DEBS_DIR"/release-linux-x64/*.deb pool/main/f/fughetta-service/
+          cp "$DEBS_DIR"/release-linux-arm64/*.deb pool/main/f/fughetta-service/
+
+          dpkg-scanpackages --arch amd64 --multiversion pool/ > dists/stable/main/binary-amd64/Packages
+          gzip -9c dists/stable/main/binary-amd64/Packages > dists/stable/main/binary-amd64/Packages.gz
+
+          dpkg-scanpackages --arch arm64 --multiversion pool/ > dists/stable/main/binary-arm64/Packages
+          gzip -9c dists/stable/main/binary-arm64/Packages > dists/stable/main/binary-arm64/Packages.gz
+
+          apt-ftparchive \
+            -o APT::FTPArchive::Release::Origin="FantasticFugue" \
+            -o APT::FTPArchive::Release::Label="Fughetta" \
+            -o APT::FTPArchive::Release::Suite="stable" \
+            -o APT::FTPArchive::Release::Codename="stable" \
+            -o APT::FTPArchive::Release::Architectures="amd64 arm64" \
+            -o APT::FTPArchive::Release::Components="main" \
+            release dists/stable > dists/stable/Release
+
+          if [[ -n "${APT_GPG_PRIVATE_KEY:-}" ]]; then
+            printf '%s\n' "$APT_GPG_PRIVATE_KEY" | gpg --batch --import
+            gpg --batch --yes --armor --detach-sign -o dists/stable/Release.gpg dists/stable/Release
+            gpg --batch --yes --clearsign -o dists/stable/InRelease dists/stable/Release
+          fi
+
+          touch .nojekyll
+          git add .nojekyll pool dists
+          if ! git diff --cached --quiet; then
+            git commit -m "apt: publish fughetta-service ${VERSION}"
+            git push origin gh-pages
+          fi
+
+  publish-homebrew:
+    needs: [prepare, publish-release]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download Homebrew formula
+        uses: actions/download-artifact@v8
+        with:
+          name: release-macos-arm64
+          path: macos
+
+      - name: Push formula to Homebrew tap
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          HOMEBREW_TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || 'FantasticFugue/homebrew-tap' }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${HOMEBREW_TAP_TOKEN:-}" ]]; then
+            echo "::notice::Skipping Homebrew tap push because secrets.HOMEBREW_TAP_TOKEN is not configured."
+            exit 0
+          fi
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/${HOMEBREW_TAP_REPO}.git" tap
+          mkdir -p tap/Formula
+          cp macos/fughetta-service.rb tap/Formula/fughetta-service.rb
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/fughetta-service.rb
+          if ! git diff --cached --quiet; then
+            git commit -m "fughetta-service ${VERSION}"
+            git push
+          fi
+
+  publish-winget:
+    needs: [prepare, publish-release]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download WinGet manifests
+        uses: actions/download-artifact@v8
+        with:
+          name: release-windows-x64
+          path: windows
+
+      - name: Submit PR to microsoft/winget-pkgs
+        env:
+          GH_TOKEN: ${{ secrets.WINGET_TOKEN }}
+          WINGET_PKGS_FORK: ${{ vars.WINGET_PKGS_FORK || format('{0}/winget-pkgs', github.repository_owner) }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${GH_TOKEN:-}" ]]; then
+            echo "::notice::Skipping WinGet PR submission because secrets.WINGET_TOKEN is not configured."
+            exit 0
+          fi
+          git clone --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/${WINGET_PKGS_FORK}.git" winget-pkgs
+          cd winget-pkgs
+          git remote add upstream https://github.com/microsoft/winget-pkgs.git
+          git fetch --depth 1 upstream master
+          branch="fughetta-service-${VERSION}"
+          git checkout -B "$branch" upstream/master
+          dest="manifests/f/FantasticFugue/FughettaService/${VERSION}"
+          mkdir -p "$dest"
+          cp ../windows/winget/*.yaml "$dest/"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$dest"
+          git commit -m "New version: FantasticFugue.FughettaService version ${VERSION}"
+          git push --force origin "$branch"
+          fork_owner="${WINGET_PKGS_FORK%%/*}"
+          gh pr create \
+            --repo microsoft/winget-pkgs \
+            --base master \
+            --head "${fork_owner}:${branch}" \
+            --title "New version: FantasticFugue.FughettaService version ${VERSION}" \
+            --body "Automated WinGet manifest submission for Fughetta Service ${VERSION}."

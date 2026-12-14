@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <DisableImplicitFSharpCoreReference>true</DisableImplicitFSharpCoreReference>
+    <NuGetAudit>false</NuGetAudit>
+    <AssemblyName>fughetta-fsharp</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../host/fughetta-clr.fsproj" />
+    <Reference Include="FSharp.Core" HintPath="$(MSBuildToolsPath)/FSharp/FSharp.Core.dll" />
+    <Reference Include="FSharp.Compiler.Service" HintPath="$(MSBuildToolsPath)/FSharp/FSharp.Compiler.Service.dll" />
+    <Compile Include="Program.fs" />
+  </ItemGroup>
+</Project>

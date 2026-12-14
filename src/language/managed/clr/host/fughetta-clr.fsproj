@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <DisableImplicitFSharpCoreReference>true</DisableImplicitFSharpCoreReference>
+    <NuGetAudit>false</NuGetAudit>
+    <AssemblyName>fughetta-clr</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="FSharp.Core" HintPath="$(MSBuildToolsPath)/FSharp/FSharp.Core.dll" />
+    <Compile Include="Json.fs" />
+    <Compile Include="Compilation.fs" />
+  </ItemGroup>
+</Project>

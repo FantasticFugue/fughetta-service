@@ -1,0 +1,19 @@
+
+PackageIdentifier: FantasticFugue.FughettaService
+PackageVersion: @VERSION@
+PackageLocale: en-US
+Publisher: FantasticFugue
+PublisherUrl: https://github.com/FantasticFugue/fughetta-service
+PackageName: Fughetta Service
+PackageUrl: https://github.com/FantasticFugue/fughetta-service
+License: MPL-2.0
+LicenseUrl: https://github.com/FantasticFugue/fughetta-service/blob/main/LICENSE
+ShortDescription: Workspace source, semantic analysis, and build service.
+Description: Fughetta serves local projects over HTTP and MCP, providing CRDT-backed editing, syntax scopes, semantic analysis, and incremental builds.
+Tags:
+  - mcp
+  - build
+  - compiler
+  - developer-tools
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

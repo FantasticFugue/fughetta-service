@@ -1,0 +1,15 @@
+{
+  "server": {
+    "http_bind": "127.0.0.1",
+    "http_port": 8080,
+    "storage": "@STATE@",
+    "auth": { "workspace": "default" }
+  },
+  "tools": {
+    "fughetta-kotlin": "@PREFIX@/libexec/fughetta-service/kotlin/fughetta-kotlin.jar",
+    "fughetta-scala": "@PREFIX@/libexec/fughetta-service/scala/fughetta-scala.jar",
+    "fughetta-csharp": "@PREFIX@/libexec/fughetta-service/csharp/fughetta-csharp.dll",
+    "fughetta-fsharp": "@PREFIX@/libexec/fughetta-service/fsharp/fughetta-fsharp.dll",
+    "cloudflared": "@PREFIX@/libexec/fughetta-service/cloudflared@EXE@"
+  }
+}

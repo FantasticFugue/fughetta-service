@@ -1,0 +1,6 @@
+set(PLATFORM_FAMILY posix)
+set(SYSTEM_BINDING sys)
+set(SYSTEM_UNITS posix/sys)
+set(PLATFORM_MODULES posix/descriptor posix/posix)
+set(PLATFORM_IMPLEMENTATION posix/uname posix/sigwait posix/create posix/flush)
+set(GRADLE_LAUNCHERS gradle)

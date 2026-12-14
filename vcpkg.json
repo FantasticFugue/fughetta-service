@@ -1,0 +1,41 @@
+{
+    "dependencies": [
+        "ada-url",
+        "argparse",
+        {"name": "libzip", "default-features": false},
+        "re2",
+        "roaring",
+        "c-ares",
+        "asio",
+        "bext-ut",
+        {
+            "name": "llvm",
+            "default-features": false,
+            "features": [
+                "clang",
+                "enable-rtti",
+                {"name": "target-x86", "platform": "x64"},
+                {"name": "target-aarch64", "platform": "arm64"}
+            ]
+        },
+        {"name": "libgit2", "default-features": false, "features": ["pcre2"]},
+        "llhttp",
+        "nghttp2",
+        "nghttp3",
+        "libsodium",
+        {"name": "spdlog", "default-features": false},
+        "openssl",
+        "pugixml",
+        "sqlite3",
+        "libpq",
+        "stdexec",
+        "tree-sitter",
+        "wolfssl",
+        "zstd",
+        "yyjson",
+        {
+            "name": "liburing",
+            "platform": "linux"
+        }
+    ]
+}
